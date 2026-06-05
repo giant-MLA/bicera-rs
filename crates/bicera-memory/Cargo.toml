@@ -1,0 +1,22 @@
+[package]
+name        = "bicera-memory"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Long-term memory graph of observations, lineage, and social influence."
+
+[dependencies]
+bicera-core   = { workspace = true }
+bicera-sandbox = { workspace = true }
+serde         = { workspace = true }
+serde_json    = { workspace = true }
+thiserror     = { workspace = true }
+anyhow        = { workspace = true }
+ahash         = { workspace = true }
+indexmap      = { workspace = true }
+petgraph      = { workspace = true }
+rand          = { workspace = true }
+ordered-float = { workspace = true }
+tracing       = { workspace = true }
+parking_lot   = { workspace = true }

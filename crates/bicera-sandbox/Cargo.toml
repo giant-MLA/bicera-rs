@@ -1,0 +1,19 @@
+[package]
+name        = "bicera-sandbox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Deterministic symbolic sandbox judge for BICERA traits."
+
+[dependencies]
+bicera-core    = { workspace = true }
+serde          = { workspace = true }
+serde_json     = { workspace = true }
+thiserror      = { workspace = true }
+anyhow         = { workspace = true }
+ahash          = { workspace = true }
+indexmap       = { workspace = true }
+rand           = { workspace = true }
+ordered-float  = { workspace = true }
+tracing        = { workspace = true }

@@ -1,0 +1,45 @@
+{
+  "match": {
+    "seed": 3203386014,
+    "max_rounds": 25,
+    "ethics": {
+      "max_rounds": 200,
+      "max_genome_length": 64,
+      "max_tools_per_round": 8,
+      "max_consecutive_failures": 16
+    }
+  },
+  "pathogen": {
+    "id": 1,
+    "name": "pathogen",
+    "seed_size": 6,
+    "ga": {
+      "population_size": 24,
+      "tournament_size": 3,
+      "crossover_rate": 0.7,
+      "mutation_rate": 0.05,
+      "insert_rate": 0.05,
+      "delete_rate": 0.02,
+      "elitism": 2,
+      "max_len": 32,
+      "min_len": 1
+    },
+    "seed": 3405705229
+  },
+  "immune": {
+    "id": 2,
+    "name": "immune",
+    "ga": {
+      "population_size": 24,
+      "tournament_size": 3,
+      "crossover_rate": 0.7,
+      "mutation_rate": 0.10,
+      "insert_rate": 0.05,
+      "delete_rate": 0.02,
+      "elitism": 2,
+      "max_len": 16,
+      "min_len": 1
+    },
+    "seed": 1592506607
+  }
+}

@@ -1,0 +1,26 @@
+[package]
+name        = "bicera-defender"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Immune agent that analyses pathogens and repurposes their genomes into benign tools."
+
+[dependencies]
+bicera-core    = { workspace = true }
+bicera-sandbox = { workspace = true }
+bicera-memory  = { workspace = true }
+bicera-wetware = { workspace = true }
+bicera-attacker = { workspace = true }
+serde          = { workspace = true }
+serde_json     = { workspace = true }
+thiserror      = { workspace = true }
+anyhow         = { workspace = true }
+ahash          = { workspace = true }
+indexmap       = { workspace = true }
+rand           = { workspace = true }
+rand_distr     = { workspace = true }
+ordered-float  = { workspace = true }
+tracing        = { workspace = true }
+parking_lot    = { workspace = true }
+petgraph       = { workspace = true }

@@ -1,0 +1,22 @@
+[package]
+name        = "bicera-wetware"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Wetware: genetic algorithms, ant colony optimization, particle swarm optimization."
+
+[dependencies]
+bicera-core   = { workspace = true }
+serde         = { workspace = true }
+serde_json    = { workspace = true }
+thiserror     = { workspace = true }
+anyhow        = { workspace = true }
+ahash         = { workspace = true }
+indexmap      = { workspace = true }
+rand          = { workspace = true }
+rand_distr    = { workspace = true }
+ordered-float = { workspace = true }
+tracing       = { workspace = true }
+parking_lot   = { workspace = true }
+petgraph      = { workspace = true }

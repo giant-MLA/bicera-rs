@@ -1,0 +1,24 @@
+[package]
+name        = "bicera-attacker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pathogen RL-style agent that generates symbolic trait genomes."
+
+[dependencies]
+bicera-core    = { workspace = true }
+bicera-sandbox = { workspace = true }
+bicera-memory  = { workspace = true }
+bicera-wetware = { workspace = true }
+serde          = { workspace = true }
+serde_json     = { workspace = true }
+thiserror      = { workspace = true }
+anyhow         = { workspace = true }
+ahash          = { workspace = true }
+indexmap       = { workspace = true }
+rand           = { workspace = true }
+rand_distr     = { workspace = true }
+ordered-float  = { workspace = true }
+tracing        = { workspace = true }
+parking_lot    = { workspace = true }

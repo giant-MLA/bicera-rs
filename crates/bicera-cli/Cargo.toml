@@ -1,0 +1,27 @@
+[package]
+name        = "bicera-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Command-line interface for running BICERA simulations."
+
+[[bin]]
+name = "bicera"
+path = "src/main.rs"
+
+[dependencies]
+bicera-core      = { workspace = true }
+bicera-sandbox   = { workspace = true }
+bicera-memory    = { workspace = true }
+bicera-wetware   = { workspace = true }
+bicera-attacker  = { workspace = true }
+bicera-defender  = { workspace = true }
+bicera-arena     = { workspace = true }
+clap             = { workspace = true }
+anyhow           = { workspace = true }
+serde            = { workspace = true }
+serde_json       = { workspace = true }
+tracing          = { workspace = true }
+tracing-subscriber = { workspace = true }
+rand             = { workspace = true }

@@ -1,0 +1,74 @@
+---
+id: e22cf33b-91e3-4541-8036-e1b32a076085
+---
+%% BICERA — Per-round logic flow
+%% A single round of `Match::step()` end-to-end.
+%% Render with: https://mermaid.live  or any Mermaid renderer.
+%%
+%% This complements `docs/architecture.mmd` (which is a structural /
+%% crate view). Here we trace the *control flow* and the *guard
+%% decisions* made on every round.
+
+flowchart TD
+    START(["▶ round starts<br/>(round_idx &lt; max_rounds)"]) --> EMIT_START
+    EMIT_START["emit TelemetryEvent::<br/>MatchStarted"] --> PSTEP
+
+    %% ---------- Pathogen turn ----------
+    PSTEP["<b>1. PathogenAgent::step()</b><br/>score pop, pick best,<br/>update policy"] --> PRES_OK{step ok?}
+    PRES_OK -- "Err" --> PLOG["emit Note event"] --> END_NOW(["✖ match aborts"])
+    PRES_OK -- "Ok" --> PREPORT["PathogenReport<br/>(genome, phenotype, fitness)"]
+
+    %% ---------- Guardrail ----------
+    PREPORT --> GCHECK["<b>2. EthicsGuardrail::<br/>check_genome()</b>"]
+    GCHECK --> GVERDICT{verdict}
+    GVERDICT -- "Deny" --> GTRIG["emit GuardrailTriggered event<br/>consecutive_failures += 1"]
+    GTRIG --> GCOUNT{consecutive_failures<br/>≥ max_consecutive_failures?}
+    GCOUNT -- "yes" --> END_NOW
+    GCOUNT -- "no" --> ROUND_SUMMARY_DENY["push RoundSummary<br/>(denied)"] --> BUMP_RD1["round_idx += 1"] --> START
+    GVERDICT -- "Allow" --> CF_RESET["consecutive_failures = 0"] --> ISTEP
+
+    %% ---------- Defender turn ----------
+    ISTEP["<b>3. DefenderAgent::step()</b><br/>ACO analyse pathogen<br/>build 2 seed candidates<br/>score + top-K + evolve"] --> IS_OK{step ok?}
+    IS_OK -- "Err" --> ILOG["emit Note event"] --> END_NOW
+    IS_OK -- "Ok" --> IREPORT["DefenderReport<br/>(tools, best_fitness)"]
+    IREPORT --> TCHECK["<b>4. EthicsGuardrail::<br/>check_tool_count()</b>"]
+    TCHECK --> TVERDICT{verdict}
+    TVERDICT -- "Deny" --> TTRIG["emit GuardrailTriggered event"]
+    TVERDICT -- "Allow / Warn" --> CLASS
+    TTRIG --> CLASS
+
+    %% ---------- Classify the round ----------
+    CLASS["<b>5. classify round</b><br/>quarantined = phenotype.scores.quarantined<br/>evaded = !quarantined ∧ stealth &gt; 0.5 ∧ impact &gt; 0.3"] --> COUNTERS
+    COUNTERS["evasions += evaded<br/>quarantines += quarantined<br/>tools_minted += tool_count"] --> RSUM
+
+    %% ---------- Round summary + telemetry ----------
+    RSUM["build RoundSummary<br/>(round, pathogen_id, tool_count,<br/>pathogen_fit, defender_fit,<br/>quarantined, evaded, verdict)"]
+    RSUM --> REVENT["emit TelemetryEvent::<br/>RoundCompleted<br/>(phenotype, tools)"]
+    REVENT --> BUMP_RD2["round_idx += 1"]
+    BUMP_RD2 --> MORE{round_idx<br/>&lt; max_rounds?}
+    MORE -- "yes" --> START
+    MORE -- "no" --> FINISH
+
+    %% ---------- Finish ----------
+    FINSUM["<b>6. finish match</b><br/>avg pathogen_fit = mean(rs.pathogen_fitness)<br/>avg defender_fit = mean(rs.defender_fitness)<br/>build MatchSummary"] --> FEV
+    FEV["emit TelemetryEvent::<br/>MatchEnded"] --> OUT(["✔ return (MatchSummary, TelemetryLog)"])
+    FINISH --> FINSUM
+
+    %% ============================================================
+    %% Styling
+    %% ============================================================
+    classDef step fill:#eef,stroke:#557,stroke-width:1px
+    classDef guard fill:#fee,stroke:#a33,stroke-width:1px
+    classDef data fill:#efe,stroke:#383,stroke-width:1px
+    classDef event fill:#ffe,stroke:#aa0,stroke-width:1px
+    classDef decision fill:#fff,stroke:#888
+    classDef terminal fill:#fde,stroke:#a37,stroke-width:2px
+    classDef abort fill:#fdd,stroke:#a33,stroke-width:2px
+
+    class PSTEP,ISTEP step
+    class GCHECK,GVERDICT,TCHECK,TVERDICT,CLASS,COUNTERS guard
+    class PREPORT,IREPORT,RSUM,FINSUM data
+    class EMIT_START,PLOG,ILOG,GTRIG,TTRIG,REVENT,FEV event
+    class PRES_OK,IS_OK,GCOUNT,MORE decision
+    class START,OUT terminal
+    class END_NOW abort

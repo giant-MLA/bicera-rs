@@ -1,0 +1,22 @@
+[package]
+name        = "bicera-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Core types for BICERA: symbolic traits, genomes, phenotypes, fitness."
+
+[dependencies]
+serde         = { workspace = true }
+serde_json    = { workspace = true }
+thiserror     = { workspace = true }
+anyhow        = { workspace = true }
+indexmap      = { workspace = true }
+ahash         = { workspace = true }
+ordered-float = { workspace = true }
+rand          = { workspace = true }
+parking_lot   = { workspace = true }
+tracing       = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

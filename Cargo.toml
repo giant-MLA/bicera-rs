@@ -1,0 +1,52 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/bicera-core",
+    "crates/bicera-sandbox",
+    "crates/bicera-memory",
+    "crates/bicera-wetware",
+    "crates/bicera-attacker",
+    "crates/bicera-defender",
+    "crates/bicera-arena",
+    "crates/bicera-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Makubi/bicera-rs"
+description = "Bio-Digital Co-Evolutionary Repurposing Architecture — a research simulation framework."
+authors = ["BICERA contributors"]
+
+[workspace.dependencies]
+bicera-core      = { path = "crates/bicera-core" }
+bicera-sandbox   = { path = "crates/bicera-sandbox" }
+bicera-memory    = { path = "crates/bicera-memory" }
+bicera-wetware   = { path = "crates/bicera-wetware" }
+bicera-attacker  = { path = "crates/bicera-attacker" }
+bicera-defender  = { path = "crates/bicera-defender" }
+bicera-arena     = { path = "crates/bicera-arena" }
+
+rand        = "0.8"
+rand_distr  = "0.4"
+serde       = { version = "1.0", features = ["derive"] }
+serde_json  = "1.0"
+thiserror   = "1.0"
+anyhow      = "1.0"
+tracing     = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap        = { version = "4.4", features = ["derive"] }
+indexmap    = { version = "2.2", features = ["serde"] }
+ahash       = "0.8"
+parking_lot = "0.12"
+ordered-float = "4.2"
+petgraph    = "0.6"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = false
+strip = "symbols"

@@ -1,0 +1,118 @@
+---
+id: a1e0d784-20f1-4466-be96-2c9ca565f17a
+---
+%% BICERA — Architecture
+%% Crate map + data flow for a single match.
+%% Render with: https://mermaid.live  or any Mermaid renderer.
+%%
+%% This diagram mirrors the ASCII art in `docs/architecture.md` and the
+%% crate map in `README.md`. It is intentionally split into four
+%% subgraphs so a single diagram tells the whole story:
+%%
+%%   1. Crate dependency layers (foundation → agents → arena)
+%%   2. The match loop (the only block that mutates state)
+%%   3. The pathogen / immune agents and what they own
+%%   4. The wetware toolbox shared by both agents
+
+flowchart TB
+    %% ============================================================
+    %% Layer 1 — Foundation crates
+    %% ============================================================
+    subgraph FOUNDATION["Foundation crates (shared vocabulary)"]
+        direction TB
+        CORE["<b>bicera-core</b><br/>Trait, Genome, Phenotype,<br/>Tool, Fitness, IDs,<br/>Telemetry, DeterministicRng"]
+        SANDBOX["<b>bicera-sandbox</b><br/>SymbolicSandbox, Policy,<br/>CombinationRules, Observation"]
+        MEMORY["<b>bicera-memory</b><br/>MemoryGraph, LineageTracker,<br/>InfluenceStore"]
+    end
+
+    %% ============================================================
+    %% Layer 2 — Wetware (algorithms)
+    %% ============================================================
+    subgraph WETWARE["<b>bicera-wetware</b> — bio-inspired algorithms"]
+        direction LR
+        GA["<b>ga</b><br/>Tournament · SinglePoint<br/>PointMutation · StripHarmful"]
+        PSO["<b>pso</b><br/>ParticleSwarm<br/>(c_cog, c_soc, inertia)"]
+        ACO["<b>aco</b><b> + </b><b>cfg</b><br/>AntColony over CfgGraph<br/>(pheromone × heuristic)"]
+    end
+
+    %% ============================================================
+    %% Layer 3 — Agents
+    %% ============================================================
+    subgraph AGENTS["Long-lived agents"]
+        direction TB
+        PATHOGEN["<b>PathogenAgent</b><br/>(bicera-attacker)<br/>population · PathogenPolicy<br/>seed: stealer / ransomware /<br/>trojan / worm / evasive filler"]
+        IMMUNE["<b>DefenderAgent</b><br/>(bicera-defender)<br/>population · DefenderPolicy<br/>seed: scanner / hasher /<br/>quarantine / inspector"]
+    end
+
+    %% ============================================================
+    %% Layer 4 — The arena (the match loop)
+    %% ============================================================
+    subgraph ARENA["<b>bicera-arena</b> — co-evolutionary match loop"]
+        direction TB
+        MATCH["<b>Match</b><br/>step() per round<br/>emit TelemetryLog + MatchReport"]
+        GUARD["<b>EthicsGuardrail</b><br/>max_rounds · max_genome_length<br/>forbidden combos · failure cap"]
+    end
+
+    %% ============================================================
+    %% Layer 5 — The user-facing binary
+    %% ============================================================
+    CLI["<b>bicera</b> CLI<br/>run · demo · inspect · version"]
+
+    %% ============================================================
+    %% Edges — crate dependencies
+    %% ============================================================
+    SANDBOX --> CORE
+    MEMORY --> CORE
+    MEMORY --> SANDBOX
+    WETWARE --> CORE
+    PATHOGEN --> WETWARE
+    PATHOGEN --> SANDBOX
+    PATHOGEN --> MEMORY
+    PATHOGEN --> CORE
+    IMMUNE --> WETWARE
+    IMMUNE --> SANDBOX
+    IMMUNE --> MEMORY
+    IMMUNE --> CORE
+    MATCH --> PATHOGEN
+    MATCH --> IMMUNE
+    MATCH --> SANDBOX
+    MATCH --> CORE
+    GUARD --> MATCH
+    CLI --> MATCH
+
+    %% ============================================================
+    %% Per-round data flow (highlighted in colour)
+    %% ============================================================
+    PATHOGEN -- "1. step(): pick best Genome" --> G1["Genome"]
+    G1 -- "2. judge()" --> SANDBOX
+    SANDBOX -- "Phenotype + Scores" --> MATCH
+    G1 -- "3a. analyse() over CFG" --> ACO
+    ACO -- "3b. keep / strip indices" --> IMMUNE
+    IMMUNE -- "3c. seed (keep-only) + seed (StripHarmful)" --> G2["Candidate Genomes"]
+    G2 -- "judge() × pop" --> SANDBOX
+    G2 -- "3d. GA repair + recombine" --> GA
+    GA -- "child Genomes" --> IMMUNE
+    IMMUNE -- "4. mint Tools" --> MATCH
+    PATHOGEN -. "tune weights + rates" .-> PSO
+    IMMUNE -. "tune weights" .-> PSO
+    MATCH -- "Telemetry event" --> MEMORY
+    MEMORY -. "influence nudges next policy" .-> PATHOGEN
+    MEMORY -. "influence nudges next policy" .-> IMMUNE
+    MATCH -- "summary + report" --> CLI
+
+    %% ============================================================
+    %% Styling
+    %% ============================================================
+    classDef foundation fill:#eef,stroke:#557,stroke-width:1px
+    classDef wetware fill:#efe,stroke:#575,stroke-width:1px
+    classDef agent fill:#fee,stroke:#755,stroke-width:1px
+    classDef arena fill:#ffe,stroke:#aa0,stroke-width:2px
+    classDef cli fill:#fde,stroke:#a37,stroke-width:1px
+    classDef flow fill:#fff,stroke:#888,stroke-dasharray: 4 3
+
+    class CORE,SANDBOX,MEMORY foundation
+    class WETWARE,GA,PSO,ACO wetware
+    class PATHOGEN,IMMUNE agent
+    class ARENA,MATCH,GUARD arena
+    class CLI cli
+    class G1,G2 flow
