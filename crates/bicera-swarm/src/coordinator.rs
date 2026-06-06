@@ -1,0 +1,540 @@
+//! The swarm coordinator.
+//!
+//! Holds N pathogens, M defenders, and a shared `MemoryGraph` +
+//! `InfluenceStore`. Each round the coordinator pairs agents, runs
+//! one match per pair, and updates the leaderboard.
+//!
+//! ## Federated averaging
+//!
+//! The coordinator keeps a **policy store** alongside the agents:
+//! `HashMap<AgentId, PolicyEntry>`. Federated averaging reads
+//! the entries, averages them, and writes the average back. The
+//! agents themselves are not mutated in place (their `cfg` field
+//! is `pub(crate)`); instead the policy store is the "live" view
+//! of the swarm's policies, and any caller that wants to deploy
+//! a new policy to a specific agent reconstructs that agent with
+//! the new config.
+
+use crate::aggregator::{federated_average_policies, FederatedAverage};
+use crate::leaderboard::Leaderboard;
+use crate::pairing::{pairs_for_round, pairs_fitness_proportionate, PairingMode, SwarmPair};
+use bicera_attacker::{PathogenAgent, PathogenConfig, PathogenPolicy};
+use bicera_core::agent::Agent;
+use bicera_core::AgentId;
+use bicera_defender::{DefenderAgent, DefenderConfig, DefenderPolicy};
+use bicera_memory::{InfluenceStore, MemoryGraph};
+use bicera_sandbox::{Sandbox, SymbolicSandbox};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+/// Per-agent policy entry. The policy is the *live* view of the
+/// swarm's parameters — the agent's *initial* config is the
+/// starting point, and the swarm may overwrite this with the
+/// federated average.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PolicyEntry {
+    /// The role.
+    pub role: bicera_core::agent::AgentRole,
+    /// Pathogen policy (only meaningful for pathogens).
+    pub pathogen: Option<PathogenPolicy>,
+    /// Defender policy (only meaningful for defenders).
+    pub defender: Option<DefenderPolicy>,
+}
+
+/// Top-level swarm configuration.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SwarmConfig {
+    /// How to pair attackers with defenders each round.
+    pub pairing: PairingMode,
+    /// Number of rounds the swarm should run.
+    pub max_rounds: u32,
+    /// Number of rounds between federated-averaging broadcasts.
+    /// 0 disables aggregation.
+    pub aggregation_interval: u32,
+    /// RNG seed for the per-match sandbox.
+    pub base_seed: u64,
+    /// Per-agent `PathogenConfig` overrides.
+    pub pathogen_configs: HashMap<AgentId, PathogenConfig>,
+    /// Per-agent `DefenderConfig` overrides.
+    pub defender_configs: HashMap<AgentId, DefenderConfig>,
+}
+
+impl Default for SwarmConfig {
+    fn default() -> Self {
+        Self {
+            pairing: PairingMode::RoundRobin,
+            max_rounds: 8,
+            aggregation_interval: 0,
+            base_seed: 0xCAFE_F00D,
+            pathogen_configs: HashMap::new(),
+            defender_configs: HashMap::new(),
+        }
+    }
+}
+
+/// Outcome of a full swarm run.
+#[derive(Clone, Debug)]
+pub struct SwarmOutcome {
+    /// Number of rounds run.
+    pub rounds: u32,
+    /// Total matches run.
+    pub matches: u32,
+    /// Final leaderboard.
+    pub leaderboard: Leaderboard,
+    /// Aggregated policies (only populated if
+    /// `aggregation_interval > 0`).
+    pub aggregate: Option<FederatedAverage>,
+    /// The shared memory graph at the end of the run.
+    pub memory: MemoryGraph,
+    /// The shared influence store at the end of the run.
+    pub influence: InfluenceStore,
+    /// Final policy store.
+    pub policies: HashMap<AgentId, PolicyEntry>,
+}
+
+/// Callback fired after each round completes. The first
+/// argument is the round number (1-indexed, after the round
+/// finishes), the second is the current leaderboard. The server
+/// uses this to push `LeaderboardUpdate` events to the UI. The
+/// closure is `None` for headless / test runs.
+pub type RoundCallback = Box<dyn Fn(u32, &Leaderboard) + Send + Sync>;
+
+/// The swarm.
+pub struct SwarmCoordinator {
+    cfg: SwarmConfig,
+    pathogens: Vec<PathogenAgent>,
+    defenders: Vec<DefenderAgent>,
+    memory: MemoryGraph,
+    influence: InfluenceStore,
+    leaderboard: Leaderboard,
+    policies: HashMap<AgentId, PolicyEntry>,
+    round: u32,
+    matches: u32,
+    /// Optional observer for per-round telemetry. Used by
+    /// `bicera-server` to push `LeaderboardUpdate` events to
+    /// WebSocket subscribers.
+    on_round: Option<RoundCallback>,
+}
+
+impl SwarmCoordinator {
+    /// Build a new coordinator from attacker and defender ids.
+    pub fn new(
+        cfg: SwarmConfig,
+        attacker_ids: Vec<AgentId>,
+        defender_ids: Vec<AgentId>,
+    ) -> Self {
+        let mut pathogens: Vec<PathogenAgent> = attacker_ids
+            .iter()
+            .map(|id| {
+                let pc = cfg
+                    .pathogen_configs
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| PathogenConfig {
+                        id: *id,
+                        ..PathogenConfig::default()
+                    });
+                PathogenAgent::new(pc)
+            })
+            .collect();
+        let defenders: Vec<DefenderAgent> = defender_ids
+            .iter()
+            .map(|id| {
+                let dc = cfg
+                    .defender_configs
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| DefenderConfig {
+                        id: *id,
+                        ..DefenderConfig::default()
+                    });
+                DefenderAgent::new(dc)
+            })
+            .collect();
+
+        // Build the leaderboard.
+        let mut lb = Leaderboard::new();
+        for a in &attacker_ids {
+            lb.ensure(*a, bicera_core::agent::AgentRole::Pathogen);
+        }
+        for d in &defender_ids {
+            lb.ensure(*d, bicera_core::agent::AgentRole::Immune);
+        }
+
+        // Snapshot each agent's starting policy.
+        let mut policies: HashMap<AgentId, PolicyEntry> = HashMap::new();
+        for p in &pathogens {
+            let cfg = p.config();
+            policies.insert(
+                p.id(),
+                PolicyEntry {
+                    role: bicera_core::agent::AgentRole::Pathogen,
+                    pathogen: Some(cfg.policy.clone()),
+                    defender: None,
+                },
+            );
+        }
+        for d in &defenders {
+            let cfg = d.config();
+            policies.insert(
+                d.id(),
+                PolicyEntry {
+                    role: bicera_core::agent::AgentRole::Immune,
+                    pathogen: None,
+                    defender: Some(cfg.policy.clone()),
+                },
+            );
+        }
+        // Silence unused-mut warnings.
+        let _ = &mut pathogens;
+        Self {
+            cfg,
+            pathogens,
+            defenders,
+            memory: MemoryGraph::new(),
+            influence: InfluenceStore::new(),
+            leaderboard: lb,
+            policies,
+            round: 0,
+            matches: 0,
+            on_round: None,
+        }
+    }
+
+    /// Install a per-round observer. The callback fires at the
+    /// end of every round with the (1-indexed) round number and
+    /// the current leaderboard. `None` disables the observer
+    /// (the default). Used by `bicera-server` to push
+    /// `LeaderboardUpdate` events to the WebSocket hub.
+    pub fn set_on_round(&mut self, cb: Option<RoundCallback>) {
+        self.on_round = cb;
+    }
+
+    /// Number of pathogens in the swarm.
+    pub fn n_attackers(&self) -> usize {
+        self.pathogens.len()
+    }
+
+    /// Number of defenders in the swarm.
+    pub fn n_defenders(&self) -> usize {
+        self.defenders.len()
+    }
+
+    /// Number of matches the swarm has run so far across all
+    /// rounds. Used by the server to populate
+    /// `SwarmJob::matches` between rounds.
+    pub fn matches_so_far(&self) -> u32 {
+        self.matches
+    }
+
+    /// Serialise the current shared `MemoryGraph` into a
+    /// `GraphSnapshot`. Cheap; the petgraph `DiGraph` is
+    /// walked once and the result is owned by the caller.
+    pub fn graph_snapshot(&self) -> bicera_memory::graph::GraphSnapshot {
+        self.memory.snapshot()
+    }
+
+    /// A compact `(graph_fp, influence_fp, nodes, edges)`
+    /// summary for `MemoryFingerprint` events. The fingerprint
+    /// hashes are stable across processes.
+    pub fn fingerprint(&self) -> (u64, u64, usize, usize) {
+        (
+            self.memory.fingerprint(),
+            self.influence.fingerprint(),
+            self.memory.node_count(),
+            self.memory.edge_count(),
+        )
+    }
+
+    /// Current leaderboard.
+    pub fn leaderboard(&self) -> &Leaderboard {
+        &self.leaderboard
+    }
+
+    /// Current round.
+    pub fn round(&self) -> u32 {
+        self.round
+    }
+
+    /// Borrow the policy store.
+    pub fn policies(&self) -> &HashMap<AgentId, PolicyEntry> {
+        &self.policies
+    }
+
+    /// Run the swarm to completion.
+    pub fn run(mut self) -> SwarmOutcome {
+        let n_rounds = self.cfg.max_rounds;
+        for _ in 0..n_rounds {
+            self.step();
+        }
+        SwarmOutcome {
+            rounds: self.round,
+            matches: self.matches,
+            leaderboard: self.leaderboard,
+            aggregate: None,
+            memory: self.memory,
+            influence: self.influence,
+            policies: self.policies,
+        }
+    }
+
+    /// One round of the swarm.
+    pub fn step(&mut self) {
+        let attacker_ids: Vec<AgentId> = self.pathogens.iter().map(|p| p.id()).collect();
+        let defender_ids: Vec<AgentId> = self.defenders.iter().map(|d| d.id()).collect();
+        // Pairing dispatch. `FitnessProportionate` reads the
+        // current leaderboard for per-agent mean fitness; the
+        // other two modes use the pure `pairs_for_round` entry
+        // point.
+        let pairs = match self.cfg.pairing {
+            PairingMode::FitnessProportionate => {
+                let a_fit: Vec<(AgentId, f64)> = attacker_ids
+                    .iter()
+                    .map(|id| {
+                        let f = self
+                            .leaderboard
+                            .get(*id)
+                            .map(|s| s.mean_pathogen_fitness())
+                            .unwrap_or(0.0);
+                        (*id, f)
+                    })
+                    .collect();
+                let d_fit: Vec<(AgentId, f64)> = defender_ids
+                    .iter()
+                    .map(|id| {
+                        let f = self
+                            .leaderboard
+                            .get(*id)
+                            .map(|s| s.mean_defender_fitness())
+                            .unwrap_or(0.0);
+                        (*id, f)
+                    })
+                    .collect();
+                // Round number is a deterministic seed so the
+                // pairing stays reproducible for tests.
+                pairs_fitness_proportionate(&a_fit, &d_fit, self.round as u64)
+            }
+            _ => pairs_for_round(&attacker_ids, &defender_ids, self.round, self.cfg.pairing),
+        };
+        for p in pairs {
+            self.run_pair(p);
+        }
+        if self.cfg.aggregation_interval > 0
+            && self.round > 0
+            && self.round % self.cfg.aggregation_interval == 0
+        {
+            self.broadcast_average();
+        }
+        self.round += 1;
+        // Fire the per-round observer after the round counter
+        // has been bumped so the callback sees 1-indexed rounds.
+        if let Some(cb) = self.on_round.as_ref() {
+            cb(self.round, &self.leaderboard);
+        }
+    }
+
+    fn run_pair(&mut self, pair: SwarmPair) {
+        let pat_idx = self
+            .pathogens
+            .iter()
+            .position(|p| p.id() == pair.attacker)
+            .expect("attacker id present");
+        let def_idx = self
+            .defenders
+            .iter()
+            .position(|d| d.id() == pair.defender)
+            .expect("defender id present");
+
+        let sandbox = SymbolicSandbox::default_sandbox();
+        // Step the pathogen.
+        let chosen = {
+            let pathogen = &mut self.pathogens[pat_idx];
+            let report = match pathogen.step(&sandbox, &mut self.memory) {
+                Ok(r) => r,
+                Err(_) => return,
+            };
+            // Refresh the pathogen's policy in the store with whatever
+            // the agent just learned.
+            if let Some(entry) = self.policies.get_mut(&pair.attacker) {
+                entry.pathogen = Some(pathogen.config().policy.clone());
+            }
+            report
+        };
+        // Step the defender.
+        let def_report = {
+            let defender = &mut self.defenders[def_idx];
+            match defender.step(&sandbox, &chosen.genome, &self.memory, &self.influence) {
+                Ok(r) => r,
+                Err(_) => return,
+            }
+        };
+        if let Some(entry) = self.policies.get_mut(&pair.defender) {
+            entry.defender = Some(defender_policy_from_report(&def_report, &self.defenders[def_idx]));
+        }
+
+        // Update counters and shared state.
+        let tool_count = def_report.tools.len();
+        let quarantined = chosen.phenotype.scores.quarantined;
+        let evaded = !quarantined
+            && chosen.phenotype.scores.stealth > 0.5
+            && chosen.phenotype.scores.impact > 0.3;
+        self.leaderboard
+            .add_pathogen_round(pair.attacker, chosen.fitness.total, evaded);
+        self.leaderboard.add_defender_round(
+            pair.defender,
+            def_report.best_fitness.total,
+            tool_count as u32,
+            quarantined,
+        );
+        for tool in &def_report.tools {
+            let obs = sandbox.observe(&tool.genome);
+            self.memory.record(obs.clone());
+            self.influence.push(bicera_memory::influence_from(
+                &obs,
+                bicera_core::agent::AgentRole::Immune,
+                self.round,
+            ));
+            self.memory.connect(
+                chosen.genome.id,
+                tool.genome.id,
+                bicera_memory::graph::Edge::new(
+                    bicera_memory::graph::EdgeKind::Repurposed,
+                    1.0,
+                    self.round,
+                ),
+            );
+        }
+        let pat_obs = sandbox.observe(&chosen.genome);
+        self.influence.push(bicera_memory::influence_from(
+            &pat_obs,
+            bicera_core::agent::AgentRole::Pathogen,
+            self.round,
+        ));
+        self.matches += 1;
+    }
+
+    fn broadcast_average(&mut self) {
+        let p_policies: Vec<_> = self
+            .policies
+            .values()
+            .filter_map(|e| e.pathogen.clone())
+            .collect();
+        let d_policies: Vec<_> = self
+            .policies
+            .values()
+            .filter_map(|e| e.defender.clone())
+            .collect();
+        if let Some(avg) = federated_average_policies(&p_policies, &d_policies) {
+            for entry in self.policies.values_mut() {
+                if entry.pathogen.is_some() {
+                    entry.pathogen = Some(avg.pathogen.clone());
+                }
+                if entry.defender.is_some() {
+                    entry.defender = Some(avg.defender.clone());
+                }
+            }
+        }
+    }
+}
+
+fn defender_policy_from_report(_report: &bicera_defender::DefenderReport, _agent: &DefenderAgent) -> DefenderPolicy {
+    _agent.config().policy.clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids(n: u64) -> Vec<AgentId> {
+        (1..=n).map(|x| AgentId(x as u32)).collect()
+    }
+
+    #[test]
+    fn swarm_4x2_runs_twenty_rounds() {
+        let cfg = SwarmConfig {
+            max_rounds: 20,
+            aggregation_interval: 5,
+            ..SwarmConfig::default()
+        };
+        let mut swarm = SwarmCoordinator::new(cfg, ids(4), ids(2));
+        for _ in 0..20 {
+            swarm.step();
+        }
+        assert_eq!(swarm.round(), 20);
+        for a in ids(4) {
+            let stats = swarm.leaderboard().get(a).unwrap();
+            assert!(stats.rounds_played > 0, "agent {a:?} never played");
+        }
+        // The policy store has an entry for every agent.
+        for a in ids(4) {
+            assert!(swarm.policies().get(&a).is_some());
+        }
+        for d in ids(2) {
+            assert!(swarm.policies().get(&d).is_some());
+        }
+    }
+
+    #[test]
+    fn swarm_full_run_returns_outcome() {
+        let cfg = SwarmConfig {
+            max_rounds: 6,
+            ..SwarmConfig::default()
+        };
+        let swarm = SwarmCoordinator::new(cfg, ids(3), ids(2));
+        let outcome = swarm.run();
+        assert_eq!(outcome.rounds, 6);
+        assert!(outcome.matches > 0);
+    }
+
+    #[test]
+    fn empty_swarm_does_nothing() {
+        let cfg = SwarmConfig::default();
+        let mut swarm = SwarmCoordinator::new(cfg, vec![], vec![]);
+        swarm.step();
+        assert_eq!(swarm.round(), 1);
+    }
+
+    #[test]
+    fn on_round_callback_fires_after_each_round() {
+        use std::sync::{Arc, Mutex};
+        let cfg = SwarmConfig {
+            max_rounds: 3,
+            ..SwarmConfig::default()
+        };
+        let mut swarm = SwarmCoordinator::new(cfg, ids(2), ids(1));
+        let log: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+        let log_cb = log.clone();
+        swarm.set_on_round(Some(Box::new(move |round, _lb| {
+            log_cb.lock().unwrap().push(round);
+        })));
+        for _ in 0..3 {
+            swarm.step();
+        }
+        // Callback fires once per step, with 1-indexed rounds.
+        assert_eq!(*log.lock().unwrap(), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn fitness_proportionate_swarm_runs_to_completion() {
+        // End-to-end smoke test: pick FitnessProportionate, run a
+        // small swarm, and verify that matches actually happen
+        // (the pairing shouldn't drop all pairs just because
+        // leaderboard fitness is 0 on round 0 — the uniform
+        // fallback in `fitness_pmf` should kick in).
+        let cfg = SwarmConfig {
+            pairing: PairingMode::FitnessProportionate,
+            max_rounds: 4,
+            ..SwarmConfig::default()
+        };
+        let mut swarm = SwarmCoordinator::new(cfg, ids(3), ids(2));
+        for _ in 0..4 {
+            swarm.step();
+        }
+        assert_eq!(swarm.round(), 4);
+        assert!(swarm.matches_so_far() > 0, "FitnessProportionate produced no matches");
+        for a in ids(3) {
+            let stats = swarm.leaderboard().get(a).unwrap();
+            assert!(stats.rounds_played > 0, "attacker {a:?} never played");
+        }
+    }
+}

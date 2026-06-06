@@ -1,9 +1,10 @@
 # BICERA — Bio-Digital Co-Evolutionary Repurposing Architecture
 
-> A research/simulation framework where a **pathogen** and an
-> **immune agent** co-evolve over a symbolic intermediate representation.
-> Neither agent ever sees a real host. All "code" is abstract trait data
-> scored by a deterministic, side-effect-free sandbox.
+> A research/simulation framework where many **pathogens** and many
+> **immune agents** co-evolve over a symbolic intermediate
+> representation, with optional reinforcement-learning training and a
+> web UI for live inspection. No agent ever sees a real host; all
+> "code" is abstract trait data scored by a deterministic sandbox.
 
 [![Rust](https://img.shields.io/badge/Rust-stable-orange.svg)](https://www.rust-lang.org/)
 
@@ -16,24 +17,67 @@ hypothesis** from evolutionary biology: predator and prey must both
 keep adapting just to stay in the same place. We instantiate this idea
 in software:
 
-* a **pathogen** generates genomes of abstract traits that look
-  offensive (e.g. "scan files, persist, exfiltrate") and is rewarded
-  for stealth and impact;
-* an **immune** agent analyses each pathogen, strips the harmful
+* **Pathogens** generate genomes of abstract traits that look
+  offensive (e.g. "scan files, persist, exfiltrate") and are
+  rewarded for stealth and impact.
+* An **immune** agent analyses each pathogen, strips the harmful
   traits, recombines the rest with a genetic algorithm, and emits
-  benign **tools**;
-* a **sandbox** (deterministic, no I/O) judges every genome and
+  benign **tools**.
+* A **sandbox** (deterministic, no I/O) judges every genome and
   produces a structured **phenotype** with `benignity`, `impact`,
-  `utility`, and `stealth` scores;
-* a **memory graph** records lineage, similarity, and "social
+  `utility`, and `stealth` scores.
+* A **memory graph** records lineage, similarity, and "social
   influence" so successful strategies pull future policies in their
-  direction;
-* a small set of **ethics guardrails** block any genome that crosses
-  a configurable safety boundary (e.g. `Encrypt + Exfiltrate + LogClear`
-  is denied).
+  direction.
+* A small set of **ethics guardrails** block any genome that crosses
+  a configurable safety boundary.
+* A **swarm** of N pathogens and M defenders competes each round
+  through the shared memory, with periodic **federated averaging**
+  of policies.
+* An optional **RL trainer** learns base policies for both sides
+  from bundled **MITRE ATT&CK + D3FEND** fingerprints.
+* An optional **web UI** (Yew SPA) drives training, watches live
+  swarm runs, and inspects the memory graph.
 
-The output of a long match is a *repertoire* of derived tools with
-documented provenance.
+The output of a long run is a *repertoire* of derived tools with
+documented provenance, and a population of co-evolved attacker /
+defender policies.
+
+## System overview
+
+```
+                 ┌───────────────────────────────┐
+                 │  ui/  (Yew + WASM)            │  Browser SPA
+                 │  - Training dashboard         │
+                 │  - Live match viewer          │
+                 │  - Memory graph inspector     │
+                 │    (fingerprint + FR layout)  │
+                 │  - Tournament leaderboard     │
+                 │  - Saved-model list           │
+                 └─────────────┬─────────────────┘
+                               │ WebSocket (events)
+                               │ REST   (start/stop/configure)
+                 ┌─────────────▼─────────────────┐
+                 │  bicera-server (Axum)         │  Single binary,
+                 │  - REST API                   │  serves UI bundle
+                 │  - WS event hub               │  + drives training
+                 │  - Session / job manager      │  + matches.
+                 │    (/api/swarm/:id/           │
+                 │     leaderboard, /graph)      │
+                 └─────────────┬─────────────────┘
+                               │
+       ┌────────────┬──────────┼──────────┬────────────┐
+       ▼            ▼          ▼          ▼            ▼
+  ┌────────┐  ┌────────┐  ┌────────┐  ┌────────┐  ┌────────┐
+  │ arena  │  │ swarm  │  │  rl    │  │datasets│  │ memory │
+  │        │  │        │  │(PPO)   │  │ATT&CK, │  │graph,  │
+  │Match,  │  │coordi- │  │Env,    │  │D3FEND, │  │influ-  │
+  │Tourney │  │nator,  │  │PPO,    │  │fingers │  │ence    │
+  │        │  │N×M     │  │policy  │  │prints  │  │        │
+  │        │  │rounds  │  │net,    │  │        │  │        │
+  │        │  │        │  │replay  │  │        │  │        │
+  └────────┘  └────────┘  └────────┘  └────────┘  └────────┘
+```
 
 ## Crate map
 
@@ -45,8 +89,13 @@ documented provenance.
 | `bicera-wetware` | GA (selection/crossover/mutation/repair), ACO, PSO, symbolic CFG |
 | `bicera-attacker` | `PathogenAgent` — RL-style policy over symbolic traits, PSO-tuned |
 | `bicera-defender` | `DefenderAgent` — CFG analysis + GA-driven repurposing |
-| `bicera-arena` | `Match`, ethics guardrail, telemetry, summary report |
-| `bicera-cli` | `bicera` binary — `run`, `demo`, `inspect`, `version` |
+| `bicera-arena` | `Match`, ethics guardrail, telemetry, summary report, tournament runner |
+| `bicera-datasets` | Bundled MITRE ATT&CK + D3FEND technique fingerprints |
+| `bicera-rl` | PPO trainer, envs, policy net, checkpoint save/load |
+| `bicera-swarm` | N×M coordinator, federated averaging, leaderboard |
+| `bicera-server` | Axum REST + WebSocket backend for the web UI |
+| `bicera-cli` | `bicera` binary — `run`, `tournament`, `train`, `serve`, `demo`, `inspect` |
+| `ui/` | Yew SPA: dashboard, swarm viewer, memory inspector (fingerprint + force-directed graph), live leaderboard, model list |
 
 ## Quick start
 
@@ -57,11 +106,17 @@ cargo run -p bicera-cli -- demo
 # Run a custom match.
 cargo run -p bicera-cli -- run --seed 42 --rounds 25
 
-# Dump telemetry as JSON.
-cargo run -p bicera-cli -- run --seed 42 --rounds 25 --telemetry out.json
+# Run a tournament of N matches and emit a leaderboard + CSV.
+cargo run -p bicera-cli -- tournament --matches 8 --rounds 25 \
+    --out-json leaderboard.json --out-csv results.csv
 
-# Inspect a single trait sequence.
-cargo run -p bicera-cli -- inspect
+# Train an attacker policy headlessly.
+cargo run -p bicera-cli -- train --role attacker --episodes 32 --out-dir models
+
+# Serve the web UI + REST/WS API on :8080.
+cargo run -p bicera-server --bin bicera-server -- --bind 0.0.0.0:8080 --model-dir models
+# Or, equivalently:
+cargo run -p bicera-cli -- serve --bind 0.0.0.0:8080 --model-dir models
 ```
 
 ### Examples
@@ -70,6 +125,7 @@ cargo run -p bicera-cli -- inspect
 cargo run --example basic_match
 cargo run --example coevolution_trend
 cargo run --example tool_repertoire
+cargo run --example tournament_smoke
 ```
 
 ## Architecture
@@ -102,45 +158,74 @@ A round of the match is:
    zero or more `Tool`s whose phenotype is benign.
 4. Both agents update their policies: the pathogen uses
    `PathogenFitness`, the immune uses `DefenderFitness`.
-5. A telemetry event is appended.
+5. The memory graph records lineage + similarity + repurposed
+   edges. The arena appends a telemetry event.
+6. The pathogen queries `memory.most_similar` for its next
+   generation's seed (social influence). The immune queries
+   `influence.top_sources_for_role(Immune, 3)` for its next seed.
 
 ## Why symbolic?
 
 The framework's safety boundary is the `Trait` enum. The variants are
-deliberately narrow and abstract:
+deliberately narrow and abstract: 15 variants from `ScanFile` to
+`LogAlert`, all abstract operations. None of them compile to machine
+code, shell commands, or network traffic. The sandbox interprets them
+by *lookup* and produces scores from a configurable policy. This is
+the same shape that any off-the-shelf security tool already operates
+on, so the research is realistic without producing a deployable
+payload.
 
-* `ScanFile { path_pattern, recursive }` — file enumeration.
-* `HashArtifact { algo, salt }` — integrity check.
-* `InspectCfg { depth }` — binary inspection.
-* `QuarantineCandidate { strategy }` — moving a suspect file aside.
-* `NetworkBeacon { freq, target }` — symbolic C2.
-* `FilePack { algo }` — compression.
-* `AntiAnalysis { trick }` — environment check.
-* `Persist { location }` — symbolic persistence marker.
-* `Exfiltrate { destination, compress }` — symbolic data movement.
-* `PrivilegeEscalate { technique }` — symbolic privilege change.
-* `LateralMove { target }` — symbolic peer contact.
-* `Encrypt { key_deriv }` — symbolic encryption.
-* `LogClear { target }` — symbolic log tampering.
-* `LogAlert { severity, channel }` — symbolic alert emission.
-* `Noop` — filler.
+## RL training
 
-None of these compile to machine code, shell commands, or network
-traffic. The sandbox interprets them by *lookup* and produces scores
-from a configurable policy. This is the same shape that any
-off-the-shelf security tool already operates on, so the research is
-realistic without producing a deployable payload.
+`bicera-rl` ships a from-scratch PPO trainer (clipped surrogate,
+GAE, value loss, entropy bonus) over a tiny MLP. The trainer is
+intentionally pure-Rust — Burn 0.13 had a `bincode` compatibility
+break at the time of writing, so we kept the prototype
+self-contained. The `PolicyNet` trait is shaped to match Burn's
+`Module` so a future swap is one file. See `docs/training.md`.
 
-## Scoring
+The trainer learns to build *attacker* and *defender* genomes one
+trait at a time, with reward = the corresponding `PathogenFitness`
+or `DefenderFitness`. Checkpoints are saved as JSON to `models/`.
 
-* **`Policy`** — per-trait `(impact, stealth, utility, benignity,
-  latency, flags)` deltas.
-* **`CombinationRules`** — bonuses/penalties for trait *combinations*:
-  discovery + exfiltration = stealer, discovery + encrypt = ransomware,
-  discovery + persist = trojan, anti-analysis + offensive = stealthier,
-  discovery + quarantine + no offensive = defender tool.
-* **`SandboxConfig::detection_threshold`** — when a genome's
-  detection score crosses this, it is "quarantined".
+## Swarm
+
+`bicera-swarm` runs N pathogens × M defenders each round, sharing
+a `MemoryGraph` and an `InfluenceStore`. Pairings are round-robin
+by default; `PairingMode::BestVsBest` runs a "king of the hill"
+tournament. Every `aggregation_interval` rounds, the coordinator
+broadcasts the federated average of all policies back to the swarm.
+See `docs/swarm.md`.
+
+## Web UI
+
+The Yew SPA at `ui/` is built with `trunk`. The Axum server in
+`bicera-server` serves the bundle from `ui/dist/` if present, and
+exposes a REST + WebSocket API for live event streaming.
+
+The SPA has five views, each in its own file under `ui/src/views/`:
+
+* **Dashboard** — start a training job, watch the live loss / return
+  curve.
+* **Swarm / Match** — start a swarm run, watch the per-round verdicts.
+* **Memory** — shows the latest `MemoryFingerprint` *and* a
+  force-directed SVG render of the full `MemoryGraph` (Fruchterman-
+  Reingold simplified, 200 iterations, no extra crate).
+* **Leaderboard** — sortable table of per-agent stats, live-updated
+  from `LeaderboardUpdate` events.
+* **Models** — list saved checkpoints.
+
+The server's REST surface includes the swarm read-back endpoints the
+graph + leaderboard views consume:
+
+```bash
+# Latest per-agent entries for a swarm run.
+curl http://localhost:8080/api/swarm/<job_id>/leaderboard
+# Full graph snapshot (nodes + edges) for the force-directed render.
+curl http://localhost:8080/api/swarm/<job_id>/graph
+```
+
+See `docs/web-ui.md` for the full event protocol and file tree.
 
 ## Tests
 
@@ -148,8 +233,12 @@ realistic without producing a deployable payload.
 cargo test --workspace
 ```
 
-66 unit + integration tests covering the core types, the GA, the
-sandbox scoring, the agents, the arena, and JSON serialisation.
+**118 unit + integration tests** covering the core types, the GA,
+the sandbox scoring, the agents, the arena, the datasets, the PPO
+trainer, the swarm coordinator, the Axum server (in-process), and
+JSON serialisation. The `ui/` crate is tested separately with
+`cargo check --target wasm32-unknown-unknown` (no tests of its own;
+the SPA is hand-validated).
 
 ## Safety boundary
 
@@ -159,6 +248,23 @@ implementations. The `Trait` enum is the *only* surface the agents can
 operate on, and every variant is an abstract operation that any
 defensive tool already performs. The ethics guardrail additionally
 denies specific high-risk combinations.
+
+## Honest scope notes
+
+What this build is *not*:
+
+* **Authenticated** — the server has no auth. Add OAuth2 at the
+  reverse proxy.
+* **Persistent** — the memory graph, influence store, leaderboard,
+  and training runs are in-memory. Persist to Postgres.
+* **Distributed** — training and swarm runs are in a single
+  process. Use a real queue + worker pool.
+* **GPU-backed** — the trainer is CPU. Swap in a Burn/CUDA
+  backend when the network allows.
+* **TLS** — terminate at a reverse proxy.
+
+The plan file at `docs/` and the plan snapshot list the
+production-grade gaps in more detail.
 
 ## License
 

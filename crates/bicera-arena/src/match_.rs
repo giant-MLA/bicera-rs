@@ -2,9 +2,12 @@
 
 use crate::ethics::{EthicsConfig, EthicsGuardrail, GuardrailVerdict};
 use bicera_attacker::PathogenAgent;
+use bicera_core::agent::AgentRole;
 use bicera_core::id::MatchId;
 use bicera_core::telemetry::{Event, EventKind, TelemetryLog};
 use bicera_defender::DefenderAgent;
+use bicera_memory::graph::{Edge, EdgeKind};
+use bicera_memory::{influence_from, InfluenceStore, MemoryGraph};
 use bicera_sandbox::Sandbox;
 use serde::{Deserialize, Serialize};
 
@@ -80,12 +83,19 @@ pub struct Match {
     immune: DefenderAgent,
     guardrail: EthicsGuardrail,
     log: TelemetryLog,
+    #[allow(dead_code)]
     rounds: Vec<RoundSummary>,
     tools_minted: usize,
     evasions: u32,
     quarantines: u32,
     consecutive_failures: u32,
     round_idx: u32,
+    /// Long-term graph shared between both agents. The arena owns it
+    /// and threads `&mut` / `&` to the agent `step()` calls.
+    memory: MemoryGraph,
+    /// Long-term influence book-keeping. The arena writes to it; the
+    /// defender reads from it.
+    influence: InfluenceStore,
 }
 
 impl Match {
@@ -111,12 +121,24 @@ impl Match {
             quarantines: 0,
             consecutive_failures: 0,
             round_idx: 0,
+            memory: MemoryGraph::new(),
+            influence: InfluenceStore::new(),
         }
     }
 
     /// Borrow the in-flight telemetry log.
     pub fn log(&self) -> &TelemetryLog {
         &self.log
+    }
+
+    /// Borrow the long-term memory graph.
+    pub fn memory(&self) -> &MemoryGraph {
+        &self.memory
+    }
+
+    /// Borrow the influence store.
+    pub fn influence(&self) -> &InfluenceStore {
+        &self.influence
     }
 
     /// Run a single round; returns the per-round summary.
@@ -133,7 +155,7 @@ impl Match {
         }
 
         // 1. Pathogen step.
-        let report = match self.pathogen.step(self.sandbox.as_ref()) {
+        let report = match self.pathogen.step(self.sandbox.as_ref(), &mut self.memory) {
             Ok(r) => r,
             Err(e) => {
                 self.log.push(Event {
@@ -172,7 +194,12 @@ impl Match {
         self.consecutive_failures = 0;
 
         // 3. Immune step.
-        let def_report = match self.immune.step(self.sandbox.as_ref(), &report.genome) {
+        let def_report = match self.immune.step(
+            self.sandbox.as_ref(),
+            &report.genome,
+            &self.memory,
+            &self.influence,
+        ) {
             Ok(r) => r,
             Err(e) => {
                 self.log.push(Event {
@@ -218,9 +245,32 @@ impl Match {
             body: EventKind::RoundCompleted {
                 round: bicera_core::id::RoundId { match_id: self.match_id, round: self.round_idx },
                 pathogen_phenotype: report.phenotype,
-                tools: def_report.tools,
+                tools: def_report.tools.clone(),
             },
         });
+
+        // 7. Record this round's observations in the shared memory
+        //    graph. The pathogen records its own chosen obs internally
+        //    (so it can query it next round for social influence), but
+        //    the defender's tools are recorded here. We also push one
+        //    influence edge per observation so the defender can find
+        //    the most successful past tool in future rounds.
+        for tool in &def_report.tools {
+            let tool_obs = self.sandbox.observe(&tool.genome);
+            self.memory.record(tool_obs.clone());
+            self.influence.push(influence_from(&tool_obs, AgentRole::Immune, self.round_idx));
+            self.memory.connect(
+                report.genome.id,
+                tool.genome.id,
+                Edge::new(EdgeKind::Repurposed, 1.0, self.round_idx),
+            );
+        }
+        // The pathogen-side influence edge is also pushed here so the
+        // totals are complete. (The pathogen records its own obs in
+        // `step()` so it can do similarity lookups; we mirror the
+        // influence here for symmetry / telemetry consumers.)
+        let pathogen_obs = self.sandbox.observe(&report.genome);
+        self.influence.push(influence_from(&pathogen_obs, AgentRole::Pathogen, self.round_idx));
 
         self.round_idx += 1;
         Some(round)
@@ -228,6 +278,15 @@ impl Match {
 
     /// Run the match to completion and return a summary.
     pub fn run(mut self) -> (MatchSummary, TelemetryLog) {
+        let (summary, log) = self.run_in_place();
+        (summary, log)
+    }
+
+    /// Run the match to completion, leaving the `Match` (and its
+    /// memory + influence stores) intact so callers can inspect the
+    /// final state. Returns the same `(MatchSummary, TelemetryLog)` as
+    /// [`Match::run`].
+    pub fn run_in_place(&mut self) -> (MatchSummary, TelemetryLog) {
         let mut rounds_detail = Vec::new();
         while let Some(s) = self.step() {
             rounds_detail.push(s);
@@ -264,6 +323,6 @@ impl Match {
                 ),
             },
         });
-        (summary, self.log)
+        (summary, std::mem::take(&mut self.log))
     }
 }

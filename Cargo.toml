@@ -9,6 +9,10 @@ members = [
     "crates/bicera-defender",
     "crates/bicera-arena",
     "crates/bicera-cli",
+    "crates/bicera-datasets",
+    "crates/bicera-rl",
+    "crates/bicera-swarm",
+    "crates/bicera-server",
 ]
 
 [workspace.package]
@@ -28,6 +32,10 @@ bicera-wetware   = { path = "crates/bicera-wetware" }
 bicera-attacker  = { path = "crates/bicera-attacker" }
 bicera-defender  = { path = "crates/bicera-defender" }
 bicera-arena     = { path = "crates/bicera-arena" }
+bicera-datasets  = { path = "crates/bicera-datasets" }
+bicera-rl        = { path = "crates/bicera-rl" }
+bicera-swarm     = { path = "crates/bicera-swarm" }
+bicera-server    = { path = "crates/bicera-server" }
 
 rand        = "0.8"
 rand_distr  = "0.4"
@@ -43,6 +51,17 @@ ahash       = "0.8"
 parking_lot = "0.12"
 ordered-float = "4.2"
 petgraph    = "0.6"
+rayon       = "1.10"
+# Server / async
+tokio       = { version = "1", features = ["full"] }
+axum        = "0.7"
+tower       = "0.4"
+tower-http  = { version = "0.5", features = ["cors", "fs", "trace"] }
+# WebSockets via axum's built-in support
+uuid        = { version = "1", features = ["v4", "serde"] }
+# RL: pure-Rust PPO implementation (see `docs/training.md` for why we
+# did not pull in Burn). A `PolicyNet` trait abstracts the network so
+# a Burn backend can be swapped in later.
 
 [profile.release]
 opt-level = 3
@@ -50,3 +69,6 @@ lto = "thin"
 codegen-units = 1
 debug = false
 strip = "symbols"
+
+[profile.dev]
+opt-level = 1

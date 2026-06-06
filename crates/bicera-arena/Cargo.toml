@@ -26,3 +26,4 @@ tracing          = { workspace = true }
 parking_lot      = { workspace = true }
 tracing-subscriber = { workspace = true }
 clap             = { workspace = true }
+rayon            = { workspace = true }

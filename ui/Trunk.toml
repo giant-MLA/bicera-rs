@@ -1,0 +1,8 @@
+[build]
+target = "index.html"
+dist = "dist"
+# No additional features; we depend on the default Yew toolchain.
+
+[serve]
+port = 8080
+address = "0.0.0.0"

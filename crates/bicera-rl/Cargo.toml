@@ -1,0 +1,25 @@
+[package]
+name        = "bicera-rl"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Reinforcement-learning trainers for BICERA agents (pure-Rust PPO with a swappable backend trait)."
+
+[dependencies]
+bicera-core      = { workspace = true }
+bicera-sandbox   = { workspace = true }
+bicera-datasets  = { workspace = true }
+serde            = { workspace = true }
+serde_json       = { workspace = true }
+thiserror        = { workspace = true }
+anyhow           = { workspace = true }
+rand             = { workspace = true }
+rand_distr       = { workspace = true }
+tracing          = { workspace = true }
+indexmap         = { workspace = true }
+
+[dev-dependencies]
+bicera-attacker  = { workspace = true }
+bicera-defender  = { workspace = true }
+bicera-memory    = { workspace = true }

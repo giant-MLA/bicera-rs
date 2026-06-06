@@ -1,0 +1,39 @@
+[package]
+name        = "bicera-ui"
+version     = "0.1.0"
+edition     = "2021"
+description = "Browser-based dashboard, match viewer, and memory inspector for BICERA."
+license     = "MIT OR Apache-2.0"
+
+# Yew/trunk projects have their own Cargo layout and live
+# outside the workspace. Mark this crate as its own
+# workspace root so `cargo` from the parent workspace
+# doesn't try to claim it.
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+yew         = { version = "0.21", features = ["csr"] }
+yew-agent   = "0.3"
+gloo        = "0.11"
+gloo-net    = "0.5"
+gloo-storage = "0.3"
+gloo-timers = "0.3"
+serde       = { version = "1.0", features = ["derive"] }
+serde_json  = "1.0"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys      = "0.3"
+log         = "0.4"
+console_error_panic_hook = "0.1"
+# gloo-history 0.2 transitively pulls in getrandom 0.2, which
+# needs the "js" feature for wasm32-unknown-unknown builds.
+# Declaring it as a direct dep with the feature unifies the
+# version. See https://docs.rs/getrandom/#webassembly-support.
+getrandom   = { version = "0.2", features = ["js"] }
+
+[dependencies.web-sys]
+version = "0.3"
+features = ["Window", "Document", "WebSocket", "MessageEvent", "HtmlInputElement", "HtmlSelectElement", "Element"]

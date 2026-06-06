@@ -1,7 +1,7 @@
 //! `bicera` — the command-line interface.
 
 use anyhow::{Context, Result};
-use bicera_arena::{run_match, MatchConfig};
+use bicera_arena::{run_match, run_tournament, MatchConfig, TournamentConfig};
 use bicera_attacker::{PathogenAgent, PathogenConfig};
 use bicera_defender::{DefenderAgent, DefenderConfig};
 use bicera_sandbox::{Sandbox, SymbolicSandbox};
@@ -32,6 +32,51 @@ enum Cmd {
     },
     /// Run a quick demo with sane defaults.
     Demo,
+    /// Run a tournament of N matches and emit a leaderboard.
+    Tournament {
+        /// Base RNG seed. Per-match seeds are `base_seed + i`.
+        #[arg(long, default_value_t = 0xBEEF_C0DE)]
+        seed: u64,
+        /// Number of matches to run (when `--seeds` is empty).
+        #[arg(long, default_value_t = 8)]
+        matches: usize,
+        /// Rounds per match.
+        #[arg(long, default_value_t = 25)]
+        rounds: u32,
+        /// Run matches in parallel on the rayon thread pool.
+        #[arg(long)]
+        parallel: bool,
+        /// Write a JSON leaderboard to this path.
+        #[arg(long)]
+        out_json: Option<PathBuf>,
+        /// Write a per-match CSV to this path.
+        #[arg(long)]
+        out_csv: Option<PathBuf>,
+    },
+    /// Train an attacker or defender policy headlessly.
+    Train {
+        /// Which role to train.
+        #[arg(long, value_parser = ["attacker", "defender"])]
+        role: String,
+        /// Number of PPO rollouts to run.
+        #[arg(long, default_value_t = 32)]
+        episodes: usize,
+        /// Directory to write the checkpoint into.
+        #[arg(long, default_value = "models")]
+        out_dir: PathBuf,
+    },
+    /// Serve the web UI + REST/WS API.
+    Serve {
+        /// Address to bind on.
+        #[arg(long, default_value = "0.0.0.0:8080")]
+        bind: String,
+        /// Directory for model checkpoints.
+        #[arg(long, default_value = "models")]
+        model_dir: PathBuf,
+        /// Directory containing the Yew SPA bundle.
+        #[arg(long)]
+        ui_dir: Option<PathBuf>,
+    },
     /// Inspect a specific trait / genome / score computation.
     Inspect,
     /// Print the version and exit.
@@ -69,8 +114,99 @@ fn main() -> Result<()> {
                     r.round, r.pathogen_fitness, r.defender_fitness, r.tool_count, r.verdict);
             }
         }
+        Cmd::Tournament { seed, matches, rounds, parallel, out_json, out_csv } => {
+            let cfg = TournamentConfig {
+                base_seed: seed,
+                seeds: Vec::new(),
+                matches,
+                max_rounds: rounds,
+                ethics: bicera_arena::EthicsConfig::default(),
+                parallel,
+                output_json: out_json.clone(),
+                output_csv: out_csv.clone(),
+            };
+            let res = run_tournament(&cfg);
+            println!("tournament:");
+            println!("  matches run         : {}", res.entries.len());
+            println!("  mean pathogen fit   : {:.3}", res.mean_pathogen_fitness);
+            println!("  mean defender fit   : {:.3}", res.mean_defender_fitness);
+            println!("  mean evasions       : {:.2}", res.mean_evasions);
+            println!("  mean tools / match  : {:.2}", res.mean_tools);
+            if let Some(s) = res.best_defender_seed {
+                println!("  best defender seed  : 0x{:x}", s);
+            }
+            if let Some(s) = res.best_pathogen_seed {
+                println!("  best pathogen seed  : 0x{:x}", s);
+            }
+            if let Some(p) = &out_json {
+                println!("leaderboard JSON     : {}", p.display());
+            }
+            if let Some(p) = &out_csv {
+                println!("per-match CSV        : {}", p.display());
+            }
+        }
         Cmd::Inspect => {
             inspect();
+        }
+        Cmd::Train { role, episodes, out_dir } => {
+            let role_enum = match role.as_str() {
+                "attacker" => bicera_rl::TrainRole::Attacker,
+                "defender" => bicera_rl::TrainRole::Defender,
+                _ => unreachable!(),
+            };
+            let cfg = bicera_rl::TrainConfig {
+                role: role_enum,
+                episodes,
+                ppo: bicera_rl::PpoConfig {
+                    rollout_len: 32,
+                    num_epochs: 2,
+                    minibatch_size: 8,
+                    ..bicera_rl::PpoConfig::default()
+                },
+                net: bicera_rl::NetConfig {
+                    input_dim: 17,
+                    hidden_dim: 4,
+                    action_dim: 16,
+                    seed: 0xC0DE,
+                },
+                seed: 0xFEED,
+            };
+            let out = match role_enum {
+                bicera_rl::TrainRole::Attacker => bicera_rl::train_attacker(cfg, &out_dir)?,
+                bicera_rl::TrainRole::Defender => bicera_rl::train_defender(cfg, &out_dir)?,
+            };
+            println!("training:");
+            println!("  role            : {}", role);
+            println!("  rollouts        : {}", out.rollouts);
+            println!("  checkpoint      : {}", out.checkpoint_path.display());
+            println!("  mean return (last): {:.3}", out.stats.last().map(|s| s.mean_return).unwrap_or(0.0));
+        }
+        Cmd::Serve { bind, model_dir, ui_dir } => {
+            // bicera-server has its own binary too; this is a
+            // convenience subcommand that re-exports it.
+            println!("starting bicera-server on {bind}");
+            println!("model dir: {}", model_dir.display());
+            if let Some(ui) = &ui_dir {
+                println!("ui dir   : {}", ui.display());
+            } else {
+                println!("ui dir   : (none — API only)");
+            }
+            let _addr: std::net::SocketAddr = bind.parse()?;
+            let model_dir = model_dir.canonicalize().unwrap_or(model_dir);
+            std::fs::create_dir_all(&model_dir)?;
+            // Spawn the server. The server binary is in
+            // bicera-server; we re-enter through a child process
+            // so the cli and the server stay independently
+            // versioned. If you want the server in-process, use
+            // `bicera-server` directly.
+            let mut cmd = std::process::Command::new(env!("CARGO"));
+            cmd.arg("run").arg("-q").arg("-p").arg("bicera-server").arg("--bin").arg("bicera-server")
+                .arg("--").arg("--bind").arg(&bind).arg("--model-dir").arg(&model_dir);
+            if let Some(ui) = &ui_dir {
+                cmd.arg("--ui-dir").arg(ui);
+            }
+            let status = cmd.status().with_context(|| "spawn bicera-server")?;
+            std::process::exit(status.code().unwrap_or(1));
         }
         Cmd::Version => {
             println!("bicera {}", env!("CARGO_PKG_VERSION"));

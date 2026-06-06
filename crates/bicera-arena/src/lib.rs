@@ -20,8 +20,10 @@ pub mod ethics;
 pub mod match_;
 pub mod report;
 pub mod runner;
+pub mod tournament;
 
 pub use ethics::{EthicsConfig, EthicsGuardrail, GuardrailVerdict};
 pub use match_::{Match, MatchConfig, MatchSummary, RoundSummary};
 pub use report::MatchReport;
 pub use runner::{run_match, RunOutcome};
+pub use tournament::{run_tournament, TournamentConfig, TournamentEntry, TournamentResult};

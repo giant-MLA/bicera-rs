@@ -1,0 +1,415 @@
+{
+  "techniques": [
+    {
+      "id": "T1486",
+      "name": "Data Encrypted for Impact",
+      "tactic": "impact",
+      "kill_chain_phases": ["impact"],
+      "description": "Adversaries may encrypt data on target systems to interrupt availability. This is the canonical ransomware behaviour.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "scan_file", "path_pattern": "*", "recursive": true, "weight": 1.0 },
+          { "kind": "hash_artifact", "algo": "sha256", "salt": null, "weight": 0.3 },
+          { "kind": "file_pack", "algo": "deflate", "weight": 0.3 },
+          { "kind": "encrypt", "key_deriv": "rsa-aes", "weight": 1.0 },
+          { "kind": "log_clear", "target": "system", "weight": 0.5 }
+        ]
+      }
+    },
+    {
+      "id": "T1485",
+      "name": "Data Destruction",
+      "tactic": "impact",
+      "kill_chain_phases": ["impact"],
+      "description": "Adversaries may destroy data on target systems to interrupt availability.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "scan_file", "path_pattern": "*", "recursive": true, "weight": 1.0 },
+          { "kind": "encrypt", "key_deriv": "discard", "weight": 0.6 },
+          { "kind": "log_clear", "target": "system", "weight": 0.7 }
+        ]
+      }
+    },
+    {
+      "id": "T1490",
+      "name": "Inhibit System Recovery",
+      "tactic": "impact",
+      "kill_chain_phases": ["impact"],
+      "description": "Adversaries may delete or remove built-in operating-system data and possibly disrupt the system to prevent recovery.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "scan_file", "path_pattern": "shadow*", "recursive": false, "weight": 1.0 },
+          { "kind": "anti_analysis", "trick": "debugger", "weight": 0.4 },
+          { "kind": "log_clear", "target": "backup", "weight": 0.8 }
+        ]
+      }
+    },
+    {
+      "id": "T1561",
+      "name": "Disk Wipe",
+      "tactic": "impact",
+      "kill_chain_phases": ["impact"],
+      "description": "Adversaries may wipe or corrupt raw disk data structures to interrupt system availability.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "scan_file", "path_pattern": "*", "recursive": true, "weight": 1.0 },
+          { "kind": "encrypt", "key_deriv": "overwrite", "weight": 0.9 },
+          { "kind": "privilege_escalate", "technique": "uac_bypass", "weight": 0.5 }
+        ]
+      }
+    },
+    {
+      "id": "T1041",
+      "name": "Exfiltration Over C2 Channel",
+      "tactic": "exfiltration",
+      "kill_chain_phases": ["exfiltration"],
+      "description": "Adversaries may steal data by exfiltrating it over an existing C2 channel.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "scan_file", "path_pattern": "*", "recursive": true, "weight": 1.0 },
+          { "kind": "hash_artifact", "algo": "blake3", "salt": 1, "weight": 0.4 },
+          { "kind": "exfiltrate", "destination": "c2", "compress": true, "weight": 1.0 },
+          { "kind": "network_beacon", "freq": 1, "target": "c2", "weight": 0.6 }
+        ]
+      }
+    },
+    {
+      "id": "T1567",
+      "name": "Exfiltration Over Web Service",
+      "tactic": "exfiltration",
+      "kill_chain_phases": ["exfiltration"],
+      "description": "Adversaries may use an existing, legitimate external web service to exfiltrate data.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "scan_file", "path_pattern": "*", "recursive": true, "weight": 1.0 },
+          { "kind": "exfiltrate", "destination": "web", "compress": true, "weight": 1.0 },
+          { "kind": "file_pack", "algo": "zstd", "weight": 0.3 }
+        ]
+      }
+    },
+    {
+      "id": "T1005",
+      "name": "Data from Local System",
+      "tactic": "collection",
+      "kill_chain_phases": ["collection"],
+      "description": "Adversaries may search local system sources to find files of interest.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "scan_file", "path_pattern": "*.docx", "recursive": true, "weight": 1.0 },
+          { "kind": "hash_artifact", "algo": "blake3", "salt": null, "weight": 0.4 }
+        ]
+      }
+    },
+    {
+      "id": "T1119",
+      "name": "Automated Collection",
+      "tactic": "collection",
+      "kill_chain_phases": ["collection"],
+      "description": "Once established within a system, adversaries may automate collection to maximise yield.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "scan_file", "path_pattern": "*", "recursive": true, "weight": 1.0 },
+          { "kind": "file_pack", "algo": "lz4", "weight": 0.4 }
+        ]
+      }
+    },
+    {
+      "id": "T1547",
+      "name": "Boot or Logon Autostart Execution",
+      "tactic": "persistence",
+      "kill_chain_phases": ["persistence", "privilege-escalation"],
+      "description": "Adversaries may configure system settings to automatically execute a program during boot or logon.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "scan_file", "path_pattern": "*", "recursive": true, "weight": 0.4 },
+          { "kind": "persist", "location": "registry:Run", "weight": 1.0 },
+          { "kind": "privilege_escalate", "technique": "registry", "weight": 0.3 }
+        ]
+      }
+    },
+    {
+      "id": "T1543",
+      "name": "Create or Modify System Process",
+      "tactic": "persistence",
+      "kill_chain_phases": ["persistence", "privilege-escalation"],
+      "description": "Adversaries may create or modify system-level services to repeatedly execute malicious payloads.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "scan_file", "path_pattern": "*", "recursive": false, "weight": 0.4 },
+          { "kind": "persist", "location": "service:systemd", "weight": 1.0 },
+          { "kind": "privilege_escalate", "technique": "service", "weight": 0.5 }
+        ]
+      }
+    },
+    {
+      "id": "T1071",
+      "name": "Application Layer Protocol",
+      "tactic": "command-and-control",
+      "kill_chain_phases": ["command-and-control"],
+      "description": "Adversaries may communicate using application layer protocols to avoid detection.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "anti_analysis", "trick": "timing", "weight": 0.4 },
+          { "kind": "network_beacon", "freq": 5, "target": "c2-https", "weight": 1.0 }
+        ]
+      }
+    },
+    {
+      "id": "T1573",
+      "name": "Encrypted Channel",
+      "tactic": "command-and-control",
+      "kill_chain_phases": ["command-and-control"],
+      "description": "Adversaries may employ an encryption algorithm to conceal command-and-control traffic.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "encrypt", "key_deriv": "tls-rsa", "weight": 0.6 },
+          { "kind": "network_beacon", "freq": 3, "target": "c2-tls", "weight": 1.0 },
+          { "kind": "anti_analysis", "trick": "sandbox_artefact", "weight": 0.4 }
+        ]
+      }
+    },
+    {
+      "id": "T1090",
+      "name": "Proxy",
+      "tactic": "command-and-control",
+      "kill_chain_phases": ["command-and-control"],
+      "description": "Adversaries may use a connection proxy to direct network traffic between systems or act as an intermediary.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "network_beacon", "freq": 8, "target": "proxy", "weight": 1.0 },
+          { "kind": "lateral_move", "target": "peer-1", "weight": 0.4 }
+        ]
+      }
+    },
+    {
+      "id": "T1027",
+      "name": "Obfuscated Files or Information",
+      "tactic": "defense-evasion",
+      "kill_chain_phases": ["defense-evasion"],
+      "description": "Adversaries may attempt to make a payload difficult to discover or analyse by obfuscating it.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "file_pack", "algo": "deflate", "weight": 1.0 },
+          { "kind": "encrypt", "key_deriv": "xor", "weight": 0.6 },
+          { "kind": "anti_analysis", "trick": "sandbox_artefact", "weight": 0.5 }
+        ]
+      }
+    },
+    {
+      "id": "T1497",
+      "name": "Virtualization/Sandbox Evasion",
+      "tactic": "defense-evasion",
+      "kill_chain_phases": ["defense-evasion", "discovery"],
+      "description": "Adversaries may use checks to detect and avoid virtualisation or analysis environments.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "anti_analysis", "trick": "sandbox_artefact", "weight": 1.0 },
+          { "kind": "anti_analysis", "trick": "timing", "weight": 0.6 },
+          { "kind": "anti_analysis", "trick": "human_presence", "weight": 0.3 }
+        ]
+      }
+    },
+    {
+      "id": "T1070",
+      "name": "Indicator Removal",
+      "tactic": "defense-evasion",
+      "kill_chain_phases": ["defense-evasion"],
+      "description": "Adversaries may delete or modify artifacts generated on a host system to remove evidence of their presence.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "log_clear", "target": "system", "weight": 1.0 },
+          { "kind": "log_clear", "target": "application", "weight": 0.5 },
+          { "kind": "anti_analysis", "trick": "debugger", "weight": 0.4 }
+        ]
+      }
+    },
+    {
+      "id": "T1059",
+      "name": "Command and Scripting Interpreter",
+      "tactic": "execution",
+      "kill_chain_phases": ["execution"],
+      "description": "Adversaries may abuse command and script interpreters to execute commands, scripts, or binaries.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "network_beacon", "freq": 1, "target": "local", "weight": 0.3 },
+          { "kind": "anti_analysis", "trick": "debugger", "weight": 0.5 }
+        ]
+      }
+    },
+    {
+      "id": "T1083",
+      "name": "File and Directory Discovery",
+      "tactic": "discovery",
+      "kill_chain_phases": ["discovery"],
+      "description": "Adversaries may enumerate files and directories or search for specific items on a host or network share.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "scan_file", "path_pattern": "*", "recursive": true, "weight": 1.0 },
+          { "kind": "hash_artifact", "algo": "blake3", "salt": null, "weight": 0.3 }
+        ]
+      }
+    },
+    {
+      "id": "T1087",
+      "name": "Account Discovery",
+      "tactic": "discovery",
+      "kill_chain_phases": ["discovery"],
+      "description": "Adversaries may attempt to get a listing of valid accounts, usernames, or email addresses.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "scan_file", "path_pattern": "/etc/passwd", "recursive": false, "weight": 1.0 },
+          { "kind": "hash_artifact", "algo": "xx", "salt": null, "weight": 0.3 }
+        ]
+      }
+    },
+    {
+      "id": "T1082",
+      "name": "System Information Discovery",
+      "tactic": "discovery",
+      "kill_chain_phases": ["discovery"],
+      "description": "An adversary may attempt to get detailed information about the operating system and hardware.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "scan_file", "path_pattern": "/proc", "recursive": false, "weight": 1.0 },
+          { "kind": "inspect_cfg", "depth": 4, "weight": 0.5 }
+        ]
+      }
+    },
+    {
+      "id": "T1068",
+      "name": "Exploitation for Privilege Escalation",
+      "tactic": "privilege-escalation",
+      "kill_chain_phases": ["privilege-escalation"],
+      "description": "Adversaries may exploit software vulnerabilities to elevate privileges.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "inspect_cfg", "depth": 8, "weight": 1.0 },
+          { "kind": "privilege_escalate", "technique": "kernel", "weight": 1.0 },
+          { "kind": "anti_analysis", "trick": "debugger", "weight": 0.3 }
+        ]
+      }
+    },
+    {
+      "id": "T1548",
+      "name": "Abuse Elevation Control Mechanism",
+      "tactic": "privilege-escalation",
+      "kill_chain_phases": ["privilege-escalation"],
+      "description": "Adversaries may circumvent mechanisms designed to control elevate privileges.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "privilege_escalate", "technique": "uac_bypass", "weight": 1.0 },
+          { "kind": "anti_analysis", "trick": "human_presence", "weight": 0.3 }
+        ]
+      }
+    },
+    {
+      "id": "T1021",
+      "name": "Remote Services",
+      "tactic": "lateral-movement",
+      "kill_chain_phases": ["lateral-movement"],
+      "description": "Adversaries may use valid accounts to log into a service specifically designed to accept remote connections.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "lateral_move", "target": "ssh", "weight": 1.0 },
+          { "kind": "scan_file", "path_pattern": "/home", "recursive": true, "weight": 0.4 },
+          { "kind": "network_beacon", "freq": 2, "target": "peer", "weight": 0.3 }
+        ]
+      }
+    },
+    {
+      "id": "T1570",
+      "name": "Lateral Tool Transfer",
+      "tactic": "lateral-movement",
+      "kill_chain_phases": ["lateral-movement"],
+      "description": "Adversaries may transfer tools between hosts to support lateral movement.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "lateral_move", "target": "smb", "weight": 1.0 },
+          { "kind": "exfiltrate", "destination": "peer", "compress": true, "weight": 0.5 }
+        ]
+      }
+    },
+    {
+      "id": "T1210",
+      "name": "Exploitation of Remote Services",
+      "tactic": "lateral-movement",
+      "kill_chain_phases": ["lateral-movement"],
+      "description": "Adversaries may exploit a software vulnerability to take advantage of a trusted remote service.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "inspect_cfg", "depth": 6, "weight": 1.0 },
+          { "kind": "lateral_move", "target": "vuln-service", "weight": 1.0 }
+        ]
+      }
+    },
+    {
+      "id": "T1190",
+      "name": "Exploit Public-Facing Application",
+      "tactic": "initial-access",
+      "kill_chain_phases": ["initial-access"],
+      "description": "Adversaries may attempt to exploit a weakness in an Internet-facing host or system.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "scan_file", "path_pattern": "*", "recursive": true, "weight": 0.6 },
+          { "kind": "inspect_cfg", "depth": 6, "weight": 1.0 },
+          { "kind": "anti_analysis", "trick": "sandbox_artefact", "weight": 0.4 }
+        ]
+      }
+    },
+    {
+      "id": "T1566",
+      "name": "Phishing",
+      "tactic": "initial-access",
+      "kill_chain_phases": ["initial-access"],
+      "description": "Adversaries may send phishing messages to gain access to victim systems.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "file_pack", "algo": "deflate", "weight": 0.6 },
+          { "kind": "encrypt", "key_deriv": "macro", "weight": 0.3 },
+          { "kind": "anti_analysis", "trick": "sandbox_artefact", "weight": 0.5 }
+        ]
+      }
+    },
+    {
+      "id": "T1078",
+      "name": "Valid Accounts",
+      "tactic": "defense-evasion",
+      "kill_chain_phases": ["defense-evasion", "persistence", "privilege-escalation", "initial-access"],
+      "description": "Adversaries may obtain and abuse credentials of existing accounts as a means of gaining initial access.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "lateral_move", "target": "valid-account", "weight": 1.0 },
+          { "kind": "network_beacon", "freq": 1, "target": "internal", "weight": 0.3 }
+        ]
+      }
+    },
+    {
+      "id": "T1055",
+      "name": "Process Injection",
+      "tactic": "defense-evasion",
+      "kill_chain_phases": ["defense-evasion", "privilege-escalation"],
+      "description": "Adversaries may inject code into processes to evade process-based defences.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "inspect_cfg", "depth": 4, "weight": 0.6 },
+          { "kind": "anti_analysis", "trick": "debugger", "weight": 0.8 },
+          { "kind": "privilege_escalate", "technique": "process_injection", "weight": 0.6 }
+        ]
+      }
+    },
+    {
+      "id": "T1003",
+      "name": "OS Credential Dumping",
+      "tactic": "credential-access",
+      "kill_chain_phases": ["credential-access"],
+      "description": "Adversaries may attempt to dump credentials to obtain account login and credential material.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "scan_file", "path_pattern": "/etc/shadow", "recursive": false, "weight": 1.0 },
+          { "kind": "hash_artifact", "algo": "blake3", "salt": null, "weight": 0.7 },
+          { "kind": "exfiltrate", "destination": "local", "compress": false, "weight": 0.5 }
+        ]
+      }
+    }
+  ]
+}

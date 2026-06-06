@@ -13,16 +13,35 @@ id: a1e0d784-20f1-4466-be96-2c9ca565f17a
 %%   2. The match loop (the only block that mutates state)
 %%   3. The pathogen / immune agents and what they own
 %%   4. The wetware toolbox shared by both agents
+%%
+%% Chapter-2 note: the structural shape of the diagram is
+%% unchanged from Chapter 1, but the *contents* under each
+%% block are upgraded:
+%%   - bicera-datasets is now a first-class foundation crate
+%%     (it carries the trait embeddings and the MITRE/D3FEND
+%%     fingerprints)
+%%   - bicera-rl / bicera-swarm / bicera-server are added
+%%     (the RL trainer, the swarm coordinator, and the REST/WS
+%%     server)
+%%   - the wetware layer's tuner is now `cmaes` (CMA-ES) with
+%%     `pso` kept for ablation; `ga.repair` gains
+%%     `SubstituteHarmful`
+%%   - memory uses embedding-cosine for similarity (was
+%%     tag-Jaccard)
+%%   - the guardrail is data-driven (Arc<dyn ForbiddenSet>)
+%% See `docs/architecture.md` "Recent changes (Chapter 2)" for
+%% the full list.
 
 flowchart TB
     %% ============================================================
     %% Layer 1 — Foundation crates
     %% ============================================================
-    subgraph FOUNDATION["Foundation crates (shared vocabulary)"]
+    subgraph FOUNDATION["Foundation crates (shared vocabulary + data)"]
         direction TB
         CORE["<b>bicera-core</b><br/>Trait, Genome, Phenotype,<br/>Tool, Fitness, IDs,<br/>Telemetry, DeterministicRng"]
         SANDBOX["<b>bicera-sandbox</b><br/>SymbolicSandbox, Policy,<br/>CombinationRules, Observation"]
-        MEMORY["<b>bicera-memory</b><br/>MemoryGraph, LineageTracker,<br/>InfluenceStore"]
+        MEMORY["<b>bicera-memory</b><br/>MemoryGraph, LineageTracker,<br/>InfluenceStore<br/>(similarity = embedding-cosine)"]
+        DATASETS["<b>bicera-datasets</b><br/>MITRE ATT&CK + D3FEND,<br/>learned 4-dim trait embeddings<br/>(co-occurrence → SVD)"]
     end
 
     %% ============================================================
@@ -30,8 +49,9 @@ flowchart TB
     %% ============================================================
     subgraph WETWARE["<b>bicera-wetware</b> — bio-inspired algorithms"]
         direction LR
-        GA["<b>ga</b><br/>Tournament · SinglePoint<br/>PointMutation · StripHarmful"]
-        PSO["<b>pso</b><br/>ParticleSwarm<br/>(c_cog, c_soc, inertia)"]
+        GA["<b>ga</b><br/>Tournament · SinglePoint<br/>PointMutation · StripHarmful<br/><b>· SubstituteHarmful</b>"]
+        CMAES["<b>cmaes</b><b> (default tuner)</b><br/>CmaEs, CmaEsParams<br/>mean + σ + dim×dim C"]
+        PSO["<b>pso</b> <i>(kept for ablation)</i><br/>ParticleSwarm<br/>(c_cog, c_soc, inertia)"]
         ACO["<b>aco</b><b> + </b><b>cfg</b><br/>AntColony over CfgGraph<br/>(pheromone × heuristic)"]
     end
 
@@ -40,23 +60,34 @@ flowchart TB
     %% ============================================================
     subgraph AGENTS["Long-lived agents"]
         direction TB
-        PATHOGEN["<b>PathogenAgent</b><br/>(bicera-attacker)<br/>population · PathogenPolicy<br/>seed: stealer / ransomware /<br/>trojan / worm / evasive filler"]
-        IMMUNE["<b>DefenderAgent</b><br/>(bicera-defender)<br/>population · DefenderPolicy<br/>seed: scanner / hasher /<br/>quarantine / inspector"]
+        PATHOGEN["<b>PathogenAgent</b><br/>(bicera-attacker)<br/>population · PathogenPolicy<br/>seed: stealer / ransomware /<br/>trojan / worm / evasive filler<br/><b>CMA-ES tuner</b>"]
+        IMMUNE["<b>DefenderAgent</b><br/>(bicera-defender)<br/>population · DefenderPolicy<br/>seed: scanner / hasher /<br/>quarantine / inspector<br/><b>Seed C: ε-greedy / softmax</b>"]
     end
 
     %% ============================================================
-    %% Layer 4 — The arena (the match loop)
+    %% Layer 4 — The arena (the match loop + swarm + tournament)
     %% ============================================================
-    subgraph ARENA["<b>bicera-arena</b> — co-evolutionary match loop"]
+    subgraph ARENA["<b>bicera-arena</b> — match loop + safety + tournament"]
         direction TB
         MATCH["<b>Match</b><br/>step() per round<br/>emit TelemetryLog + MatchReport"]
-        GUARD["<b>EthicsGuardrail</b><br/>max_rounds · max_genome_length<br/>forbidden combos · failure cap"]
+        GUARD["<b>EthicsGuardrail</b><br/>max_rounds · max_genome_length<br/><b>Arc&lt;dyn ForbiddenSet&gt;</b> · failure cap"]
+        TOURNAMENT["<b>tournament</b> (sub-module)<br/>run_tournament + serial-vs-parallel<br/>fingerprint CI check"]
+    end
+
+    %% ============================================================
+    %% Layer 4b — Orchestration on top of the arena
+    %% ============================================================
+    subgraph ORCH["Multi-agent + RL + server"]
+        direction TB
+        SWARM["<b>bicera-swarm</b><br/>SwarmCoordinator, Leaderboard,<br/><b>aggregator</b> (fitness-weighted + momentum),<br/><b>PairingMode::FitnessProportionate</b>"]
+        RL["<b>bicera-rl</b><br/>PPO + <b>analytical backprop</b> (FD as debug),<br/>17-dim bag-of-traits state,<br/>DensePolicyNet, checkpoints"]
+        SERVER["<b>bicera-server</b><br/>REST + WS hub, telemetry,<br/>graph snapshots, leaderboard"]
     end
 
     %% ============================================================
     %% Layer 5 — The user-facing binary
     %% ============================================================
-    CLI["<b>bicera</b> CLI<br/>run · demo · inspect · version"]
+    CLI["<b>bicera</b> CLI<br/>run · demo · tournament · inspect · version"]
 
     %% ============================================================
     %% Edges — crate dependencies
@@ -64,6 +95,8 @@ flowchart TB
     SANDBOX --> CORE
     MEMORY --> CORE
     MEMORY --> SANDBOX
+    MEMORY --> DATASETS
+    DATASETS --> CORE
     WETWARE --> CORE
     PATHOGEN --> WETWARE
     PATHOGEN --> SANDBOX
@@ -77,8 +110,21 @@ flowchart TB
     MATCH --> IMMUNE
     MATCH --> SANDBOX
     MATCH --> CORE
+    MATCH --> MEMORY
     GUARD --> MATCH
+    TOURNAMENT --> MATCH
+    SWARM --> MATCH
+    SWARM --> PATHOGEN
+    SWARM --> IMMUNE
+    SWARM --> MEMORY
+    RL --> WETWARE
+    RL --> CORE
+    SERVER --> SWARM
+    SERVER --> RL
+    SERVER --> CORE
     CLI --> MATCH
+    CLI --> TOURNAMENT
+    CLI --> RL
 
     %% ============================================================
     %% Per-round data flow (highlighted in colour)
@@ -90,15 +136,25 @@ flowchart TB
     ACO -- "3b. keep / strip indices" --> IMMUNE
     IMMUNE -- "3c. seed (keep-only) + seed (StripHarmful)" --> G2["Candidate Genomes"]
     G2 -- "judge() × pop" --> SANDBOX
-    G2 -- "3d. GA repair + recombine" --> GA
+    G2 -- "3d. GA repair (Strip / Substitute) + recombine" --> GA
     GA -- "child Genomes" --> IMMUNE
     IMMUNE -- "4. mint Tools" --> MATCH
-    PATHOGEN -. "tune weights + rates" .-> PSO
-    IMMUNE -. "tune weights" .-> PSO
+    PATHOGEN -. "tune weights + rates" .-> CMAES
+    IMMUNE -. "tune weights" .-> CMAES
+    IMMUNE -. "Seed C: top-k softmax over influence" .-> MEMORY
+    PATHOGEN -. "embed-cosine most_similar" .-> MEMORY
+    MEMORY -. "embeddings from" .-> DATASETS
     MATCH -- "Telemetry event" --> MEMORY
     MEMORY -. "influence nudges next policy" .-> PATHOGEN
     MEMORY -. "influence nudges next policy" .-> IMMUNE
     MATCH -- "summary + report" --> CLI
+    GUARD -. "check_genome() · data-driven" .-> MATCH
+    TOURNAMENT -. "serial == parallel (CI)" .-> MATCH
+    SWARM -. "pairing + federated avg (weighted+momentum)" .-> MATCH
+    RL -. "optional offline trainer" .-> PATHOGEN
+    RL -. "optional offline trainer" .-> IMMUNE
+    SERVER -. "REST + WS" .-> SWARM
+    SERVER -. "REST + WS" .-> RL
 
     %% ============================================================
     %% Styling
@@ -107,12 +163,14 @@ flowchart TB
     classDef wetware fill:#efe,stroke:#575,stroke-width:1px
     classDef agent fill:#fee,stroke:#755,stroke-width:1px
     classDef arena fill:#ffe,stroke:#aa0,stroke-width:2px
+    classDef orch fill:#fed,stroke:#a73,stroke-width:1px
     classDef cli fill:#fde,stroke:#a37,stroke-width:1px
     classDef flow fill:#fff,stroke:#888,stroke-dasharray: 4 3
 
-    class CORE,SANDBOX,MEMORY foundation
-    class WETWARE,GA,PSO,ACO wetware
+    class CORE,SANDBOX,MEMORY,DATASETS foundation
+    class WETWARE,GA,CMAES,PSO,ACO wetware
     class PATHOGEN,IMMUNE agent
-    class ARENA,MATCH,GUARD arena
+    class ARENA,MATCH,GUARD,TOURNAMENT arena
+    class ORCH,SWARM,RL,SERVER orch
     class CLI cli
     class G1,G2 flow

@@ -1,0 +1,19 @@
+[package]
+name        = "bicera-datasets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Bundled MITRE ATT&CK + D3FEND technique corpora mapped to BICERA Trait fingerprints."
+
+[dependencies]
+bicera-core      = { workspace = true }
+serde            = { workspace = true }
+serde_json       = { workspace = true }
+thiserror        = { workspace = true }
+anyhow           = { workspace = true }
+indexmap         = { workspace = true }
+rand             = { workspace = true }
+
+[dev-dependencies]
+bicera-sandbox   = { workspace = true }

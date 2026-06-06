@@ -1,0 +1,26 @@
+[package]
+name        = "bicera-swarm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "N×M swarm coordination, federated averaging, and per-agent leaderboards for BICERA."
+
+[dependencies]
+bicera-core      = { workspace = true }
+bicera-sandbox   = { workspace = true }
+bicera-memory    = { workspace = true }
+bicera-wetware   = { workspace = true }
+bicera-attacker  = { workspace = true }
+bicera-defender  = { workspace = true }
+bicera-arena     = { workspace = true }
+serde            = { workspace = true }
+serde_json       = { workspace = true }
+thiserror        = { workspace = true }
+anyhow           = { workspace = true }
+rand             = { workspace = true }
+rayon            = { workspace = true }
+tracing          = { workspace = true }
+indexmap         = { workspace = true }
+ahash            = { workspace = true }
+parking_lot      = { workspace = true }

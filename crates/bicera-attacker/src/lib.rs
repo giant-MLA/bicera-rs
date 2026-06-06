@@ -15,6 +15,6 @@ pub mod agent;
 pub mod policy;
 pub mod seed;
 
-pub use agent::{PathogenAgent, PathogenConfig, PathogenReport};
+pub use agent::{PathogenAgent, PathogenConfig, PathogenReport, SocialInfluenceParams};
 pub use policy::PathogenPolicy;
 pub use seed::{PathogenSeed, SeedKind};

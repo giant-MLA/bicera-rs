@@ -1,4 +1,13 @@
+# Build artifacts.
+# The leading slash anchors `/target` to the workspace root, so
+# nested `target/` directories (e.g. `ui/target/` for the wasm
+# bundle) are matched by the unanchored `target/` line below.
+# Without both, nested targets get accidentally committed.
+target/
 /target
+**/target/
+
+# Editor backups.
 **/*.rs.bk
 Cargo.lock.bak
 .DS_Store

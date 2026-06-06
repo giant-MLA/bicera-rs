@@ -1,0 +1,379 @@
+{
+  "techniques": [
+    {
+      "id": "D3-FCA",
+      "name": "File Creation Analysis",
+      "categories": ["Detect"],
+      "description": "Analyzes the creation of new files on a system to detect suspicious content.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "scan_file", "path_pattern": "*", "recursive": true, "weight": 1.0 },
+          { "kind": "hash_artifact", "algo": "blake3", "salt": null, "weight": 0.6 },
+          { "kind": "quarantine_candidate", "strategy": "hash_log_move", "weight": 0.5 },
+          { "kind": "log_alert", "severity": 5, "channel": "edr", "weight": 0.6 }
+        ]
+      }
+    },
+    {
+      "id": "D3-FA",
+      "name": "File Analysis",
+      "categories": ["Detect", "Analyze"],
+      "description": "Analyzes the contents of a file for indicators of maliciousness.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "scan_file", "path_pattern": "*", "recursive": true, "weight": 1.0 },
+          { "kind": "hash_artifact", "algo": "blake3", "salt": null, "weight": 0.6 },
+          { "kind": "inspect_cfg", "depth": 4, "weight": 0.5 },
+          { "kind": "log_alert", "severity": 4, "channel": "edr", "weight": 0.4 }
+        ]
+      }
+    },
+    {
+      "id": "D3-PSA",
+      "name": "Process Spawn Analysis",
+      "categories": ["Detect", "Analyze"],
+      "description": "Analyzes the arguments and parent/child relationships of process spawn events.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "inspect_cfg", "depth": 6, "weight": 1.0 },
+          { "kind": "log_alert", "severity": 5, "channel": "edr", "weight": 0.6 }
+        ]
+      }
+    },
+    {
+      "id": "D3-SFV",
+      "name": "System File Verification",
+      "categories": ["Detect", "Identify"],
+      "description": "Performs integrity checks on system files to detect tampering.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "scan_file", "path_pattern": "/bin", "recursive": false, "weight": 1.0 },
+          { "kind": "hash_artifact", "algo": "sha256", "salt": null, "weight": 0.9 },
+          { "kind": "log_alert", "severity": 6, "channel": "ids", "weight": 0.4 }
+        ]
+      }
+    },
+    {
+      "id": "D3-EFA",
+      "name": "Encrypted File Analysis",
+      "categories": ["Detect", "Analyze"],
+      "description": "Analyzes encrypted files for malicious indicators using metadata and entropy.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "scan_file", "path_pattern": "*.enc", "recursive": true, "weight": 1.0 },
+          { "kind": "hash_artifact", "algo": "blake3", "salt": null, "weight": 0.7 },
+          { "kind": "inspect_cfg", "depth": 3, "weight": 0.3 }
+        ]
+      }
+    },
+    {
+      "id": "D3-RTSD",
+      "name": "Remote Terminal Session Detection",
+      "categories": ["Detect"],
+      "description": "Detects remote terminal sessions that may indicate lateral movement.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "scan_file", "path_pattern": "/var/log", "recursive": true, "weight": 0.6 },
+          { "kind": "log_alert", "severity": 5, "channel": "siem", "weight": 1.0 }
+        ]
+      }
+    },
+    {
+      "id": "D3-NTA",
+      "name": "Network Traffic Analysis",
+      "categories": ["Detect", "Analyze"],
+      "description": "Analyzes network traffic to detect command-and-control or data exfiltration.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "network_beacon", "freq": 1, "target": "monitor", "weight": 0.4 },
+          { "kind": "log_alert", "severity": 6, "channel": "ids", "weight": 1.0 }
+        ]
+      }
+    },
+    {
+      "id": "D3-DNSTA",
+      "name": "DNS Traffic Analysis",
+      "categories": ["Detect", "Analyze"],
+      "description": "Analyzes DNS traffic patterns to detect command-and-control channels.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "network_beacon", "freq": 1, "target": "dns", "weight": 1.0 },
+          { "kind": "log_alert", "severity": 4, "channel": "siem", "weight": 0.6 }
+        ]
+      }
+    },
+    {
+      "id": "D3-IPDL",
+      "name": "Inbound Traffic Filtering",
+      "categories": ["Isolate", "Harden"],
+      "description": "Filters inbound traffic to a host to prevent unauthorised access.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "network_beacon", "freq": 0, "target": "drop", "weight": 1.0 },
+          { "kind": "log_alert", "severity": 7, "channel": "firewall", "weight": 0.5 }
+        ]
+      }
+    },
+    {
+      "id": "D3-OTF",
+      "name": "Outbound Traffic Filtering",
+      "categories": ["Isolate", "Harden"],
+      "description": "Restricts outbound network traffic to known-good destinations to prevent exfiltration.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "network_beacon", "freq": 0, "target": "drop", "weight": 1.0 },
+          { "kind": "exfiltrate", "destination": "denied", "compress": false, "weight": 0.3 },
+          { "kind": "log_alert", "severity": 7, "channel": "firewall", "weight": 0.5 }
+        ]
+      }
+    },
+    {
+      "id": "D3-QF",
+      "name": "Quarantine File",
+      "categories": ["Isolate"],
+      "description": "Moves a file suspected of being malicious to a secure location.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "scan_file", "path_pattern": "*", "recursive": true, "weight": 0.5 },
+          { "kind": "quarantine_candidate", "strategy": "hash_log_move", "weight": 1.0 }
+        ]
+      }
+    },
+    {
+      "id": "D3-DA",
+      "name": "Decoy Artifact",
+      "categories": ["Detect", "Deceive"],
+      "description": "Places decoy artifacts on a system to detect adversary presence.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "scan_file", "path_pattern": "/var/decoy", "recursive": false, "weight": 0.5 },
+          { "kind": "log_alert", "severity": 8, "channel": "siem", "weight": 1.0 }
+        ]
+      }
+    },
+    {
+      "id": "D3-EXC",
+      "name": "Executable Allowlisting",
+      "categories": ["Harden"],
+      "description": "Allows only a known set of executables to run on a system.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "scan_file", "path_pattern": "/usr/bin", "recursive": false, "weight": 0.5 },
+          { "kind": "hash_artifact", "algo": "blake3", "salt": null, "weight": 0.7 },
+          { "kind": "quarantine_candidate", "strategy": "move", "weight": 0.5 }
+        ]
+      }
+    },
+    {
+      "id": "D3-SCD",
+      "name": "System Call Analysis",
+      "categories": ["Detect", "Analyze"],
+      "description": "Analyzes system calls for patterns of exploitation or process injection.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "inspect_cfg", "depth": 8, "weight": 1.0 },
+          { "kind": "log_alert", "severity": 6, "channel": "edr", "weight": 0.7 }
+        ]
+      }
+    },
+    {
+      "id": "D3-PT",
+      "name": "Process Termination",
+      "categories": ["Evict"],
+      "description": "Terminates a process that has been identified as malicious.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "inspect_cfg", "depth": 4, "weight": 0.7 },
+          { "kind": "quarantine_candidate", "strategy": "hash_log_move", "weight": 0.6 },
+          { "kind": "log_alert", "severity": 7, "channel": "edr", "weight": 0.5 }
+        ]
+      }
+    },
+    {
+      "id": "D3-AL",
+      "name": "Account Locking",
+      "categories": ["Evict", "Harden"],
+      "description": "Locks a user account suspected of compromise to prevent further access.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "scan_file", "path_pattern": "/etc/passwd", "recursive": false, "weight": 0.4 },
+          { "kind": "log_alert", "severity": 5, "channel": "iam", "weight": 1.0 }
+        ]
+      }
+    },
+    {
+      "id": "D3-CH",
+      "name": "Credential Hardening",
+      "categories": ["Harden"],
+      "description": "Strengthens credential material on a system to prevent credential theft.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "hash_artifact", "algo": "sha256", "salt": 1, "weight": 1.0 },
+          { "kind": "log_alert", "severity": 4, "channel": "iam", "weight": 0.5 }
+        ]
+      }
+    },
+    {
+      "id": "D3-RFR",
+      "name": "Restore Files",
+      "categories": ["Restore"],
+      "description": "Restores files that have been tampered with or deleted from a backup.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "scan_file", "path_pattern": "*.bak", "recursive": true, "weight": 0.7 },
+          { "kind": "quarantine_candidate", "strategy": "move", "weight": 0.3 },
+          { "kind": "log_alert", "severity": 4, "channel": "ops", "weight": 0.4 }
+        ]
+      }
+    },
+    {
+      "id": "D3-ANET",
+      "name": "Administrative Network Activity Analysis",
+      "categories": ["Detect", "Analyze"],
+      "description": "Analyzes administrative network activity to detect lateral movement and privilege escalation.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "network_beacon", "freq": 1, "target": "admin", "weight": 1.0 },
+          { "kind": "log_alert", "severity": 7, "channel": "siem", "weight": 0.8 }
+        ]
+      }
+    },
+    {
+      "id": "D3-ICAM",
+      "name": "Identity and Access Management",
+      "categories": ["Harden"],
+      "description": "Enforces identity-based access controls across the environment.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "scan_file", "path_pattern": "/etc", "recursive": false, "weight": 0.4 },
+          { "kind": "log_alert", "severity": 5, "channel": "iam", "weight": 1.0 }
+        ]
+      }
+    },
+    {
+      "id": "D3-ISF",
+      "name": "Inbound Session Filtering",
+      "categories": ["Isolate"],
+      "description": "Filters inbound sessions to a host based on protocol and source.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "network_beacon", "freq": 0, "target": "drop", "weight": 1.0 },
+          { "kind": "log_alert", "severity": 6, "channel": "firewall", "weight": 0.6 }
+        ]
+      }
+    },
+    {
+      "id": "D3-USICA",
+      "name": "User Session Initiation Config Analysis",
+      "categories": ["Detect", "Analyze"],
+      "description": "Analyzes the configuration of newly initiated user sessions for malicious patterns.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "scan_file", "path_pattern": "/etc/profile*", "recursive": false, "weight": 1.0 },
+          { "kind": "log_alert", "severity": 5, "channel": "siem", "weight": 0.7 }
+        ]
+      }
+    },
+    {
+      "id": "D3-LFCA",
+      "name": "Local File Creation Analysis",
+      "categories": ["Detect"],
+      "description": "Analyzes files created on a local host for indicators of compromise.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "scan_file", "path_pattern": "/tmp", "recursive": true, "weight": 1.0 },
+          { "kind": "hash_artifact", "algo": "blake3", "salt": null, "weight": 0.6 },
+          { "kind": "log_alert", "severity": 4, "channel": "edr", "weight": 0.5 }
+        ]
+      }
+    },
+    {
+      "id": "D3-LECA",
+      "name": "Local Execution Context Analysis",
+      "categories": ["Analyze", "Detect"],
+      "description": "Analyzes the local execution context (env vars, working dir, parent) for anomalies.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "scan_file", "path_pattern": "/proc", "recursive": false, "weight": 0.6 },
+          { "kind": "inspect_cfg", "depth": 4, "weight": 0.7 },
+          { "kind": "log_alert", "severity": 5, "channel": "edr", "weight": 0.6 }
+        ]
+      }
+    },
+    {
+      "id": "D3-MBC",
+      "name": "Malicious Behavior Characterization",
+      "categories": ["Analyze"],
+      "description": "Characterises malicious behaviour by correlating multiple low-level events.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "scan_file", "path_pattern": "*", "recursive": true, "weight": 0.5 },
+          { "kind": "inspect_cfg", "depth": 6, "weight": 0.6 },
+          { "kind": "log_alert", "severity": 7, "channel": "siem", "weight": 0.8 }
+        ]
+      }
+    },
+    {
+      "id": "D3-NF",
+      "name": "Network Filtering",
+      "categories": ["Isolate"],
+      "description": "Filters network traffic at the host level based on policy.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "network_beacon", "freq": 0, "target": "drop", "weight": 1.0 },
+          { "kind": "log_alert", "severity": 5, "channel": "firewall", "weight": 0.4 }
+        ]
+      }
+    },
+    {
+      "id": "D3-RDS",
+      "name": "Resource Dependency Scanning",
+      "categories": ["Analyze"],
+      "description": "Scans software for dependencies and configurations that could be exploited.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "scan_file", "path_pattern": "package.json", "recursive": true, "weight": 1.0 },
+          { "kind": "hash_artifact", "algo": "blake3", "salt": null, "weight": 0.5 },
+          { "kind": "log_alert", "severity": 4, "channel": "ops", "weight": 0.4 }
+        ]
+      }
+    },
+    {
+      "id": "D3-SJA",
+      "name": "Scheduled Job Analysis",
+      "categories": ["Detect", "Analyze"],
+      "description": "Analyses scheduled jobs for malicious persistence indicators.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "scan_file", "path_pattern": "/etc/cron*", "recursive": false, "weight": 1.0 },
+          { "kind": "log_alert", "severity": 5, "channel": "edr", "weight": 0.7 }
+        ]
+      }
+    },
+    {
+      "id": "D3-SCF",
+      "name": "System Call Filtering",
+      "categories": ["Harden", "Isolate"],
+      "description": "Restricts which system calls a process is allowed to make.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "inspect_cfg", "depth": 4, "weight": 0.6 },
+          { "kind": "log_alert", "severity": 6, "channel": "edr", "weight": 0.6 }
+        ]
+      }
+    },
+    {
+      "id": "D3-SDM",
+      "name": "Shadow Driver Mapping",
+      "categories": ["Detect"],
+      "description": "Maps loaded kernel drivers against known-good signatures to detect rootkits.",
+      "fingerprint": {
+        "weights": [
+          { "kind": "scan_file", "path_pattern": "/sys/module", "recursive": false, "weight": 1.0 },
+          { "kind": "hash_artifact", "algo": "blake3", "salt": null, "weight": 0.7 },
+          { "kind": "log_alert", "severity": 6, "channel": "edr", "weight": 0.5 }
+        ]
+      }
+    }
+  ]
+}

@@ -8,18 +8,30 @@ id: e22cf33b-91e3-4541-8036-e1b32a076085
 %% This complements `docs/architecture.mmd` (which is a structural /
 %% crate view). Here we trace the *control flow* and the *guard
 %% decisions* made on every round.
+%%
+%% Chapter-2 note: the per-round control flow is unchanged from
+%% Chapter 1. The internals under each step are upgraded:
+%%   - PSTEP: CMA-ES tuner + embedding-cosine social influence
+%%   - GCHECK: data-driven `ForbiddenSet` (no longer hardcoded)
+%%   - ISTEP: Seed C now samples via `SocialInfluenceParams`
+%%     (Argmax / EpsilonGreedy / Softmax over the top-k
+%%     influence sources)
+%%   - RECORD: similarity edges in MemoryGraph use
+%%     embedding-cosine (was tag-Jaccard in Chapter 1)
+%% See `docs/architecture.md` "Recent changes (Chapter 2)" for
+%% the full list of internals upgrades.
 
 flowchart TD
     START(["▶ round starts<br/>(round_idx &lt; max_rounds)"]) --> EMIT_START
     EMIT_START["emit TelemetryEvent::<br/>MatchStarted"] --> PSTEP
 
     %% ---------- Pathogen turn ----------
-    PSTEP["<b>1. PathogenAgent::step()</b><br/>score pop, pick best,<br/>update policy"] --> PRES_OK{step ok?}
+    PSTEP["<b>1. PathogenAgent::step()</b><br/>score pop, pick best,<br/>CMA-ES tuner update,<br/>query memory.most_similar (cosine on 4-dim embeddings),<br/>inject influence into next gen"] --> PRES_OK{step ok?}
     PRES_OK -- "Err" --> PLOG["emit Note event"] --> END_NOW(["✖ match aborts"])
     PRES_OK -- "Ok" --> PREPORT["PathogenReport<br/>(genome, phenotype, fitness)"]
 
     %% ---------- Guardrail ----------
-    PREPORT --> GCHECK["<b>2. EthicsGuardrail::<br/>check_genome()</b>"]
+    PREPORT --> GCHECK["<b>2. EthicsGuardrail::<br/>check_genome()</b><br/>forbidden combos from Arc&lt;dyn ForbiddenSet&gt;"]
     GCHECK --> GVERDICT{verdict}
     GVERDICT -- "Deny" --> GTRIG["emit GuardrailTriggered event<br/>consecutive_failures += 1"]
     GTRIG --> GCOUNT{consecutive_failures<br/>≥ max_consecutive_failures?}
@@ -28,7 +40,7 @@ flowchart TD
     GVERDICT -- "Allow" --> CF_RESET["consecutive_failures = 0"] --> ISTEP
 
     %% ---------- Defender turn ----------
-    ISTEP["<b>3. DefenderAgent::step()</b><br/>ACO analyse pathogen<br/>build 2 seed candidates<br/>score + top-K + evolve"] --> IS_OK{step ok?}
+    ISTEP["<b>3. DefenderAgent::step()</b><br/>ACO analyse pathogen<br/>build 3 seed candidates<br/>(keep + strip + social-influence via SocialInfluenceParams: Argmax/EpsilonGreedy/Softmax over top-k)<br/>StripHarmful (or SubstituteHarmful) repair<br/>CMA-ES tuner update<br/>score + top-K + evolve"] --> IS_OK{step ok?}
     IS_OK -- "Err" --> ILOG["emit Note event"] --> END_NOW
     IS_OK -- "Ok" --> IREPORT["DefenderReport<br/>(tools, best_fitness)"]
     IREPORT --> TCHECK["<b>4. EthicsGuardrail::<br/>check_tool_count()</b>"]
@@ -44,7 +56,8 @@ flowchart TD
     %% ---------- Round summary + telemetry ----------
     RSUM["build RoundSummary<br/>(round, pathogen_id, tool_count,<br/>pathogen_fit, defender_fit,<br/>quarantined, evaded, verdict)"]
     RSUM --> REVENT["emit TelemetryEvent::<br/>RoundCompleted<br/>(phenotype, tools)"]
-    REVENT --> BUMP_RD2["round_idx += 1"]
+    REVENT --> RECORD["<b>7. memory record</b><br/>pathogen obs → MemoryGraph<br/>each tool obs → MemoryGraph<br/>push influence edges<br/>add Repurposed edges<br/>(similarity uses embedding-cosine)"]
+    RECORD --> BUMP_RD2["round_idx += 1"]
     BUMP_RD2 --> MORE{round_idx<br/>&lt; max_rounds?}
     MORE -- "yes" --> START
     MORE -- "no" --> FINISH
@@ -64,6 +77,7 @@ flowchart TD
     classDef decision fill:#fff,stroke:#888
     classDef terminal fill:#fde,stroke:#a37,stroke-width:2px
     classDef abort fill:#fdd,stroke:#a33,stroke-width:2px
+    classDef memory fill:#f0e,stroke:#a3a,stroke-width:1px
 
     class PSTEP,ISTEP step
     class GCHECK,GVERDICT,TCHECK,TVERDICT,CLASS,COUNTERS guard
@@ -71,4 +85,5 @@ flowchart TD
     class EMIT_START,PLOG,ILOG,GTRIG,TTRIG,REVENT,FEV event
     class PRES_OK,IS_OK,GCOUNT,MORE decision
     class START,OUT terminal
+    class RECORD memory
     class END_NOW abort

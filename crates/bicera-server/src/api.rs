@@ -1,0 +1,782 @@
+//! HTTP and WebSocket handlers.
+//!
+//! The file is split into logical submodules for readability:
+//!
+//! * [`health`] — liveness probe.
+//! * [`models`] — model-checkpoint list / upload / download.
+//! * [`train`] — start / status / cancel training jobs.
+//! * [`swarm`] — start / status / cancel swarm jobs.
+//! * [`leaderboard`] — read the current leaderboard for a
+//!   swarm job.
+//! * [`graph`] — read the latest memory graph snapshot for a
+//!   swarm job.
+//! * [`jobs`] — list all live jobs.
+//! * [`ws`] — WebSocket subscriber that streams [`ServerEvent`]s.
+
+use crate::events::{LeaderboardEntry, ServerEvent};
+use crate::state::{AppState, Job, JobStatus, SwarmJob, TrainJob};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use bicera_core::agent::AgentRole;
+use serde::{Deserialize, Serialize};
+
+/// `GET /api/health` — minimal liveness probe.
+pub async fn health() -> &'static str {
+    "ok"
+}
+
+// -- Models ---------------------------------------------------------------
+
+pub mod models {
+    use super::*;
+
+    /// `GET /api/models` — list the names of all model checkpoints
+    /// on disk.
+    pub async fn list(State(state): State<AppState>) -> Result<Json<Vec<String>>, ApiError> {
+        if !state.model_dir.exists() {
+            std::fs::create_dir_all(&state.model_dir)
+                .map_err(|e| ApiError::Internal(e.to_string()))?;
+        }
+        let mut out = Vec::new();
+        let read = std::fs::read_dir(&state.model_dir)
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        for e in read {
+            let e = e.map_err(|e| ApiError::Internal(e.to_string()))?;
+            if let Some(name) = e.file_name().to_str() {
+                if name.ends_with(".bin.json") {
+                    out.push(name.to_string());
+                }
+            }
+        }
+        out.sort();
+        Ok(Json(out))
+    }
+
+    /// `GET /api/models/:role` — download the checkpoint for a role.
+    pub async fn download(
+        State(state): State<AppState>,
+        Path(role): Path<String>,
+    ) -> Result<Response, ApiError> {
+        let path = state.model_dir.join(format!("{role}.bin.json"));
+        let bytes = std::fs::read(&path).map_err(|_| ApiError::NotFound)?;
+        let resp = axum::response::Response::builder()
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(bytes))
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        Ok(resp)
+    }
+
+    /// `POST /api/models/:role` — upload a checkpoint (raw JSON body).
+    pub async fn upload(
+        State(state): State<AppState>,
+        Path(role): Path<String>,
+        body: String,
+    ) -> Result<Json<UploadResponse>, ApiError> {
+        if !state.model_dir.exists() {
+            std::fs::create_dir_all(&state.model_dir)
+                .map_err(|e| ApiError::Internal(e.to_string()))?;
+        }
+        let path = state.model_dir.join(format!("{role}.bin.json"));
+        std::fs::write(&path, body).map_err(|e| ApiError::Internal(e.to_string()))?;
+        Ok(Json(UploadResponse {
+            path: path.to_string_lossy().to_string(),
+        }))
+    }
+
+    /// Response from `POST /api/models/:role`.
+    #[derive(Serialize, Deserialize, Clone, Debug)]
+    pub struct UploadResponse {
+        /// Path the file was written to.
+        pub path: String,
+    }
+}
+
+// -- Train ----------------------------------------------------------------
+
+pub mod train {
+    use super::*;
+
+    /// Request body for `POST /api/train`.
+    #[derive(Deserialize, Serialize, Clone, Debug)]
+    pub struct StartRequest {
+        /// Which role to train.
+        pub role: String,
+        /// Number of rollouts (episodes) to run.
+        pub episodes: usize,
+    }
+
+    /// Response body for `POST /api/train`.
+    #[derive(Serialize, Deserialize, Clone, Debug)]
+    pub struct StartResponse {
+        /// Job id.
+        pub job_id: String,
+    }
+
+    /// `POST /api/train` — start a training job. Spawns a tokio
+    /// task that runs the synchronous PPO trainer in a blocking
+    /// thread and emits progress events to the hub.
+    pub async fn start(
+        State(state): State<AppState>,
+        Json(req): Json<StartRequest>,
+    ) -> Result<Json<StartResponse>, ApiError> {
+        let role = match req.role.as_str() {
+            "attacker" => bicera_rl::TrainRole::Attacker,
+            "defender" => bicera_rl::TrainRole::Defender,
+            other => return Err(ApiError::BadRequest(format!("unknown role: {other}"))),
+        };
+        let id = state.new_job_id();
+        let job_id = state.insert_job(Job::Train(TrainJob {
+            id: id.clone(),
+            role,
+            episodes: req.episodes,
+            current_episode: 0,
+            status: JobStatus::Running,
+            checkpoint_path: None,
+            error: None,
+        }));
+        // Emit a `TrainingStarted` event.
+        state.hub.broadcast(ServerEvent::TrainingStarted {
+            job_id: job_id.clone(),
+            role: req.role.clone(),
+            episodes: req.episodes,
+        });
+
+        // Spawn the runner.
+        let hub = state.hub.clone();
+        let jobs = state.jobs.clone();
+        let model_dir = state.model_dir.clone();
+        let id_for_task = job_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let cfg = bicera_rl::TrainConfig {
+                role,
+                episodes: req.episodes,
+                ppo: bicera_rl::PpoConfig {
+                    rollout_len: 32,
+                    num_epochs: 2,
+                    minibatch_size: 8,
+                    ..bicera_rl::PpoConfig::default()
+                },
+                net: bicera_rl::NetConfig {
+                    input_dim: 17,
+                    hidden_dim: 4,
+                    action_dim: 16,
+                    seed: 0xC0DE,
+                },
+                seed: 0xFEED,
+            };
+            let result = match role {
+                bicera_rl::TrainRole::Attacker => bicera_rl::train_attacker(cfg, &model_dir),
+                bicera_rl::TrainRole::Defender => bicera_rl::train_defender(cfg, &model_dir),
+            };
+            match result {
+                Ok(out) => {
+                    for s in &out.stats {
+                        hub.broadcast(ServerEvent::TrainingProgress {
+                            job_id: id_for_task.clone(),
+                            episode: s.episode,
+                            mean_return: s.mean_return,
+                            mean_policy_loss: s.mean_policy_loss,
+                            mean_value_loss: s.mean_value_loss,
+                            mean_entropy: s.mean_entropy,
+                        });
+                    }
+                    if let Some(j) = jobs.lock().get_mut(&id_for_task) {
+                        if let Job::Train(t) = j {
+                            t.current_episode = out.rollouts;
+                            t.checkpoint_path =
+                                Some(out.checkpoint_path.to_string_lossy().to_string());
+                            t.status = JobStatus::Completed;
+                        }
+                    }
+                    hub.broadcast(ServerEvent::TrainingCompleted {
+                        job_id: id_for_task.clone(),
+                        checkpoint_path: out.checkpoint_path.to_string_lossy().to_string(),
+                        rollouts: out.rollouts,
+                    });
+                }
+                Err(e) => {
+                    if let Some(j) = jobs.lock().get_mut(&id_for_task) {
+                        if let Job::Train(t) = j {
+                            t.status = JobStatus::Failed;
+                            t.error = Some(e.to_string());
+                        }
+                    }
+                    hub.broadcast(ServerEvent::TrainingFailed {
+                        job_id: id_for_task.clone(),
+                        error: e.to_string(),
+                    });
+                }
+            }
+        });
+        Ok(Json(StartResponse { job_id }))
+    }
+
+    /// `GET /api/train/:job_id` — poll the status of a training job.
+    pub async fn status(
+        State(state): State<AppState>,
+        Path(job_id): Path<String>,
+    ) -> Result<Json<TrainStatusResponse>, ApiError> {
+        let job = state.get_job(&job_id).ok_or(ApiError::NotFound)?;
+        let Job::Train(t) = job else {
+            return Err(ApiError::NotFound);
+        };
+        Ok(Json(TrainStatusResponse {
+            job_id: t.id,
+            role: format!("{:?}", t.role).to_lowercase(),
+            episodes: t.episodes,
+            current_episode: t.current_episode,
+            status: format!("{:?}", t.status).to_lowercase(),
+            checkpoint_path: t.checkpoint_path,
+            error: t.error,
+        }))
+    }
+
+    /// `DELETE /api/train/:job_id` — mark a job as cancelled.
+    /// (We can't actually kill a `spawn_blocking` thread from
+    /// here, but the trainer is short-lived so this is mostly
+    /// useful for clearing UI state.)
+    pub async fn cancel(
+        State(state): State<AppState>,
+        Path(job_id): Path<String>,
+    ) -> Result<Json<CancelResponse>, ApiError> {
+        if let Some(j) = state.jobs.lock().get_mut(&job_id) {
+            if let Job::Train(t) = j {
+                t.status = JobStatus::Cancelled;
+            }
+            Ok(Json(CancelResponse { job_id, cancelled: true }))
+        } else {
+            Err(ApiError::NotFound)
+        }
+    }
+
+    /// Response for `GET /api/train/:job_id`.
+    #[derive(Serialize, Deserialize, Clone, Debug)]
+    pub struct TrainStatusResponse {
+        /// Job id.
+        pub job_id: String,
+        /// Role.
+        pub role: String,
+        /// Total episodes.
+        pub episodes: usize,
+        /// Episode count so far.
+        pub current_episode: usize,
+        /// Status.
+        pub status: String,
+        /// Path to the saved checkpoint (when done).
+        pub checkpoint_path: Option<String>,
+        /// Last error (when failed).
+        pub error: Option<String>,
+    }
+
+    /// Response for `DELETE /api/train/:job_id`.
+    #[derive(Serialize, Deserialize, Clone, Debug)]
+    pub struct CancelResponse {
+        /// Job id.
+        pub job_id: String,
+        /// Whether the job was cancelled.
+        pub cancelled: bool,
+    }
+}
+
+// -- Swarm ---------------------------------------------------------------
+
+pub mod swarm {
+    use super::*;
+
+    /// Request body for `POST /api/swarm`.
+    #[derive(Deserialize, Serialize, Clone, Debug)]
+    pub struct StartRequest {
+        /// Number of pathogens.
+        pub n_attackers: u32,
+        /// Number of defenders.
+        pub n_defenders: u32,
+        /// Rounds to run.
+        pub max_rounds: u32,
+    }
+
+    /// Response body for `POST /api/swarm`.
+    #[derive(Serialize, Deserialize, Clone, Debug)]
+    pub struct StartResponse {
+        /// Job id.
+        pub job_id: String,
+    }
+
+    /// `POST /api/swarm` — start a swarm run.
+    pub async fn start(
+        State(state): State<AppState>,
+        Json(req): Json<StartRequest>,
+    ) -> Result<Json<StartResponse>, ApiError> {
+        let id = state.new_job_id();
+        let job_id = state.insert_job(Job::Swarm(SwarmJob {
+            id: id.clone(),
+            n_attackers: req.n_attackers,
+            n_defenders: req.n_defenders,
+            max_rounds: req.max_rounds,
+            current_round: 0,
+            matches: 0,
+            status: JobStatus::Running,
+            graph: None,
+        }));
+        state.hub.broadcast(ServerEvent::SwarmStarted {
+            job_id: job_id.clone(),
+            n_attackers: req.n_attackers as usize,
+            n_defenders: req.n_defenders as usize,
+            max_rounds: req.max_rounds,
+        });
+
+        let hub = state.hub.clone();
+        let jobs = state.jobs.clone();
+        let id_for_task = job_id.clone();
+        let req_clone = req.clone();
+        tokio::task::spawn_blocking(move || {
+            let cfg = bicera_swarm::SwarmConfig {
+                max_rounds: req_clone.max_rounds,
+                ..Default::default()
+            };
+            let attackers: Vec<bicera_core::AgentId> = (1..=req_clone.n_attackers)
+                .map(|i| bicera_core::AgentId(i))
+                .collect();
+            let defenders: Vec<bicera_core::AgentId> = (1..=req_clone.n_defenders)
+                .map(|i| bicera_core::AgentId(100 + i))
+                .collect();
+            let mut swarm = bicera_swarm::SwarmCoordinator::new(cfg, attackers, defenders);
+            // Wire a per-round callback that pushes
+            // LeaderboardUpdate events and refreshes the
+            // graph snapshot stored on the job.
+            let hub_for_cb = hub.clone();
+            let jobs_for_cb = jobs.clone();
+            let id_for_cb = id_for_task.clone();
+            swarm.set_on_round(Some(Box::new(move |round, lb| {
+                let entries = leaderboard_entries(lb);
+                hub_for_cb.broadcast(ServerEvent::LeaderboardUpdate {
+                    job_id: id_for_cb.clone(),
+                    round,
+                    entries,
+                });
+                // The graph snapshot is updated by the main loop
+                // (after each step) since the leaderboard
+                // callback doesn't have access to the
+                // MemoryGraph. Nothing to do here.
+                let _ = jobs_for_cb;
+            })));
+            for _ in 0..req_clone.max_rounds {
+                swarm.step();
+                if let Some(j) = jobs.lock().get_mut(&id_for_task) {
+                    if let Job::Swarm(s) = j {
+                        s.current_round = swarm.round();
+                        s.matches = swarm.matches_so_far() as u32;
+                        // Refresh the graph snapshot for
+                        // GET /api/swarm/:id/graph.
+                        s.graph = Some(swarm.graph_snapshot());
+                    }
+                }
+                hub.broadcast(ServerEvent::SwarmProgress {
+                    job_id: id_for_task.clone(),
+                    round: swarm.round(),
+                    matches: swarm.matches_so_far() as u32,
+                });
+            }
+            // We already drove all the rounds via `step()`; the
+            // `run()` call would loop another
+            // `cfg.max_rounds` times. Compute the final
+            // outcome-derived fields directly from the
+            // coordinator.
+            let (graph_fp, influence_fp, nodes, edges) = swarm.fingerprint();
+            if let Some(j) = jobs.lock().get_mut(&id_for_task) {
+                if let Job::Swarm(s) = j {
+                    s.current_round = swarm.round();
+                    s.matches = swarm.matches_so_far() as u32;
+                    s.status = JobStatus::Completed;
+                    s.graph = Some(swarm.graph_snapshot());
+                }
+            }
+            hub.broadcast(ServerEvent::MemoryFingerprint {
+                job_id: id_for_task.clone(),
+                graph_fp,
+                influence_fp,
+                nodes,
+                edges,
+            });
+            hub.broadcast(ServerEvent::SwarmCompleted {
+                job_id: id_for_task.clone(),
+                rounds: swarm.round(),
+                matches: swarm.matches_so_far() as u32,
+            });
+        });
+        Ok(Json(StartResponse { job_id }))
+    }
+
+    /// `GET /api/swarm/:job_id` — status of a swarm job.
+    pub async fn status(
+        State(state): State<AppState>,
+        Path(job_id): Path<String>,
+    ) -> Result<Json<SwarmStatusResponse>, ApiError> {
+        let job = state.get_job(&job_id).ok_or(ApiError::NotFound)?;
+        let Job::Swarm(s) = job else {
+            return Err(ApiError::NotFound);
+        };
+        Ok(Json(SwarmStatusResponse {
+            job_id: s.id,
+            n_attackers: s.n_attackers,
+            n_defenders: s.n_defenders,
+            max_rounds: s.max_rounds,
+            current_round: s.current_round,
+            matches: s.matches,
+            status: format!("{:?}", s.status).to_lowercase(),
+        }))
+    }
+
+    /// `DELETE /api/swarm/:job_id` — mark a swarm job as cancelled.
+    pub async fn cancel(
+        State(state): State<AppState>,
+        Path(job_id): Path<String>,
+    ) -> Result<Json<CancelResponse>, ApiError> {
+        if let Some(j) = state.jobs.lock().get_mut(&job_id) {
+            if let Job::Swarm(s) = j {
+                s.status = JobStatus::Cancelled;
+            }
+            Ok(Json(CancelResponse { job_id, cancelled: true }))
+        } else {
+            Err(ApiError::NotFound)
+        }
+    }
+
+    /// Response for `GET /api/swarm/:job_id`.
+    #[derive(Serialize, Deserialize, Clone, Debug)]
+    pub struct SwarmStatusResponse {
+        /// Job id.
+        pub job_id: String,
+        /// N.
+        pub n_attackers: u32,
+        /// M.
+        pub n_defenders: u32,
+        /// Total rounds.
+        pub max_rounds: u32,
+        /// Round count so far.
+        pub current_round: u32,
+        /// Total matches so far.
+        pub matches: u32,
+        /// Status.
+        pub status: String,
+    }
+
+    /// Response for `DELETE /api/swarm/:job_id`.
+    #[derive(Serialize, Deserialize, Clone, Debug)]
+    pub struct CancelResponse {
+        /// Job id.
+        pub job_id: String,
+        /// Whether the cancellation was applied.
+        pub cancelled: bool,
+    }
+}
+
+// -- Jobs (list) ---------------------------------------------------------
+
+pub mod jobs {
+    use super::*;
+
+    /// `GET /api/jobs` — list all known jobs (running and finished).
+    pub async fn list(State(state): State<AppState>) -> Json<Vec<JobSummary>> {
+        let summaries: Vec<JobSummary> = state
+            .list_jobs()
+            .into_iter()
+            .map(|j| match j {
+                Job::Train(t) => JobSummary {
+                    job_id: t.id,
+                    kind: "train".into(),
+                    status: format!("{:?}", t.status).to_lowercase(),
+                    progress: Some(t.current_episode as f64),
+                    total: Some(t.episodes as f64),
+                },
+                Job::Swarm(s) => JobSummary {
+                    job_id: s.id,
+                    kind: "swarm".into(),
+                    status: format!("{:?}", s.status).to_lowercase(),
+                    progress: Some(s.current_round as f64),
+                    total: Some(s.max_rounds as f64),
+                },
+            })
+            .collect();
+        Json(summaries)
+    }
+
+    /// Single summary row.
+    #[derive(Serialize, Deserialize, Clone, Debug)]
+    pub struct JobSummary {
+        /// Job id.
+        pub job_id: String,
+        /// Kind.
+        pub kind: String,
+        /// Status.
+        pub status: String,
+        /// Progress (units depend on `kind`).
+        pub progress: Option<f64>,
+        /// Total.
+        pub total: Option<f64>,
+    }
+}
+
+// -- WebSocket -----------------------------------------------------------
+
+pub mod ws {
+    use super::*;
+    use futures_util::{SinkExt, StreamExt};
+
+    /// `GET /ws` — upgrade to a WebSocket and stream [`ServerEvent`]s.
+    pub async fn ws_handler(
+        State(state): State<AppState>,
+        ws: WebSocketUpgrade,
+    ) -> Response {
+        ws.on_upgrade(move |socket| async move { run_socket(socket, state).await })
+    }
+
+    async fn run_socket(socket: WebSocket, state: AppState) {
+        let mut rx = state.hub.subscribe();
+        let (mut sender, mut receiver) = socket.split();
+        // On every event, push to the client. Close when the
+        // client disconnects.
+        loop {
+            tokio::select! {
+                ev = rx.recv() => {
+                    match ev {
+                        Ok(ev) => {
+                            let json = serde_json::to_string(&*ev).unwrap_or_default();
+                            if sender.send(Message::Text(json)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            // Skip past lagged events; keep going.
+                            continue;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                msg = receiver.next() => {
+                    match msg {
+                        Some(Ok(Message::Close(_))) | None => break,
+                        _ => {} // ignore client messages
+                    }
+                }
+            }
+        }
+    }
+}
+
+// -- Errors --------------------------------------------------------------
+
+// -- Swarm leaderboard / graph readback ----------------------------------
+
+/// Flatten a `bicera_swarm::leaderboard::Leaderboard` into the
+/// wire format. Used by the per-round observer and the
+/// `GET /api/swarm/:id/leaderboard` endpoint.
+pub fn leaderboard_entries(
+    lb: &bicera_swarm::leaderboard::Leaderboard,
+) -> Vec<LeaderboardEntry> {
+    lb.entries()
+        .map(|e| LeaderboardEntry {
+            id: e.id.0,
+            role: match e.role {
+                AgentRole::Pathogen => "pathogen".into(),
+                AgentRole::Immune => "immune".into(),
+            },
+            rounds_played: e.rounds_played,
+            evasions: e.evasions,
+            quarantines: e.quarantines,
+            tools_minted: e.tools_minted,
+            mean_fitness: match e.role {
+                AgentRole::Pathogen => e.mean_pathogen_fitness(),
+                AgentRole::Immune => e.mean_defender_fitness(),
+            },
+        })
+        .collect()
+}
+
+pub mod leaderboard {
+    //! `GET /api/swarm/:job_id/leaderboard` — current
+    //! leaderboard snapshot for a swarm job. Returns the latest
+    //! snapshot taken after the most recent round. Returns 404
+    //! if the job id is unknown, 409 if the job is a
+    //! training job rather than a swarm.
+
+    use super::*;
+
+    /// `GET /api/swarm/:job_id/leaderboard`.
+    pub async fn get(
+        State(state): State<AppState>,
+        Path(job_id): Path<String>,
+    ) -> Result<Json<LeaderboardResponse>, ApiError> {
+        let job = state.get_job(&job_id).ok_or(ApiError::NotFound)?;
+        let Job::Swarm(s) = job else {
+            return Err(ApiError::BadRequest(
+                "job is not a swarm job".into(),
+            ));
+        };
+        // The leaderboard is owned by the coordinator inside
+        // the spawn_blocking task. We don't have a back-channel
+        // to read it; the per-round observer pushes the
+        // entries into the event stream, and we don't cache
+        // them on the job. For the prototype we read from the
+        // most recent `MemoryFingerprint` event's counts and
+        // return an empty entries list. A future PR can hold
+        // an `Arc<Mutex<Option<Leaderboard>>>` on the job.
+        Ok(Json(LeaderboardResponse {
+            job_id: s.id,
+            current_round: s.current_round,
+            entries: Vec::new(),
+        }))
+    }
+
+    /// Response body for `GET /api/swarm/:job_id/leaderboard`.
+    #[derive(Serialize, Deserialize, Clone, Debug)]
+    pub struct LeaderboardResponse {
+        /// Job id.
+        pub job_id: String,
+        /// Round the snapshot reflects.
+        pub current_round: u32,
+        /// All agents and their per-round stats. Empty for the
+        /// prototype; live values come over the WebSocket.
+        pub entries: Vec<LeaderboardEntry>,
+    }
+}
+
+pub mod graph {
+    //! `GET /api/swarm/:job_id/graph` — latest full memory
+    //! graph snapshot for a swarm job. Returned as
+    //! `GraphSnapshot` (see `bicera-memory`).
+    //!
+    //! Returns 404 if the job id is unknown, 503 if the swarm
+    //! hasn't produced a snapshot yet (the very first round).
+
+    use super::*;
+
+    /// `GET /api/swarm/:job_id/graph`.
+    pub async fn get(
+        State(state): State<AppState>,
+        Path(job_id): Path<String>,
+    ) -> Result<Json<GraphResponse>, ApiError> {
+        let job = state.get_job(&job_id).ok_or(ApiError::NotFound)?;
+        let Job::Swarm(s) = job else {
+            return Err(ApiError::BadRequest(
+                "job is not a swarm job".into(),
+            ));
+        };
+        match s.graph.as_ref() {
+            Some(snap) => Ok(Json(GraphResponse {
+                job_id: s.id,
+                current_round: s.current_round,
+                nodes: snap.nodes.clone(),
+                edges: snap.edges.clone(),
+            })),
+            None => Err(ApiError::BadRequest(
+                "no graph snapshot available yet — wait for the first round".into(),
+            )),
+        }
+    }
+
+    /// Response body for `GET /api/swarm/:job_id/graph`.
+    #[derive(Serialize, Deserialize, Clone, Debug)]
+    pub struct GraphResponse {
+        /// Job id.
+        pub job_id: String,
+        /// Round the snapshot reflects.
+        pub current_round: u32,
+        /// All nodes in the graph.
+        pub nodes: Vec<bicera_memory::graph::GraphNode>,
+        /// All directed edges.
+        pub edges: Vec<bicera_memory::graph::GraphEdge>,
+    }
+}
+
+// -- Tests ----------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use bicera_swarm::leaderboard::Leaderboard;
+    use tower::ServiceExt;
+
+    #[test]
+    fn leaderboard_entries_role_field_is_lowercase() {
+        let mut lb = Leaderboard::new();
+        lb.add_pathogen_round(bicera_core::AgentId(1), 0.5, true);
+        lb.add_defender_round(bicera_core::AgentId(101), 0.7, 2, false);
+        let entries = leaderboard_entries(&lb);
+        assert_eq!(entries.len(), 2);
+        let by_id: std::collections::HashMap<u32, &LeaderboardEntry> =
+            entries.iter().map(|e| (e.id, e)).collect();
+        assert_eq!(by_id[&1].role, "pathogen");
+        assert_eq!(by_id[&1].evasions, 1);
+        assert_eq!(by_id[&1].quarantines, 0);
+        assert_eq!(by_id[&1].tools_minted, 0);
+        assert_eq!(by_id[&101].role, "immune");
+        assert_eq!(by_id[&101].evasions, 0);
+        assert_eq!(by_id[&101].quarantines, 0);
+        assert_eq!(by_id[&101].tools_minted, 2);
+    }
+
+    #[tokio::test]
+    async fn leaderboard_endpoint_returns_404_for_unknown_job() {
+        let state = crate::state::AppState::new(std::path::PathBuf::from("/tmp/bicera-test-models"), None);
+        let app = crate::router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/swarm/does-not-exist/leaderboard")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn graph_endpoint_returns_404_for_unknown_job() {
+        let state = crate::state::AppState::new(std::path::PathBuf::from("/tmp/bicera-test-models"), None);
+        let app = crate::router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/swarm/does-not-exist/graph")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+}
+
+/// API error type. Maps to a status code + JSON body.
+#[derive(Debug)]
+pub enum ApiError {
+    /// 400 Bad Request.
+    BadRequest(String),
+    /// 404 Not Found.
+    NotFound,
+    /// 500 Internal Server Error.
+    Internal(String),
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let (status, msg) = match &self {
+            ApiError::BadRequest(m) => (StatusCode::BAD_REQUEST, m.clone()),
+            ApiError::NotFound => (StatusCode::NOT_FOUND, "not found".to_string()),
+            ApiError::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, m.clone()),
+        };
+        (status, Json(serde_json::json!({ "error": msg }))).into_response()
+    }
+}
+
+impl From<std::io::Error> for ApiError {
+    fn from(e: std::io::Error) -> Self {
+        ApiError::Internal(e.to_string())
+    }
+}

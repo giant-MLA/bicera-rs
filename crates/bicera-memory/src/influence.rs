@@ -37,6 +37,16 @@ impl InfluenceStore {
         Self::default()
     }
 
+    /// Number of edges currently in the store.
+    pub fn len(&self) -> usize {
+        self.edges.len()
+    }
+
+    /// Whether the store is empty.
+    pub fn is_empty(&self) -> bool {
+        self.edges.is_empty()
+    }
+
     /// Record an influence edge.
     pub fn push(&mut self, edge: InfluenceEdge) {
         if let Some(slot) = self.by_source.get_mut(&edge.source) {
@@ -78,6 +88,47 @@ impl InfluenceStore {
         v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         v.truncate(k);
         v
+    }
+
+    /// Top `k` sources filtered to a single [`AgentRole`], descending by
+    /// total influence mass for that role.
+    ///
+    /// This is the API the immune agent uses for "social influence" — it
+    /// asks "which prior genomes, when seen from the immune side, exerted
+    /// the most influence?" so it can seed the next round with one of
+    /// them.
+    pub fn top_sources_for_role(
+        &self,
+        role: bicera_core::agent::AgentRole,
+        k: usize,
+    ) -> Vec<(GenomeId, f64)> {
+        let mut by_src: IndexMap<GenomeId, f64> = IndexMap::new();
+        for e in &self.edges {
+            if e.role != role {
+                continue;
+            }
+            *by_src.entry(e.source).or_insert(0.0) += e.delta.abs();
+        }
+        let mut v: Vec<_> = by_src.into_iter().collect();
+        v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        v.truncate(k);
+        v
+    }
+
+    /// All source ids that have ever pushed an influence edge for `role`.
+    /// Used as a fallback when the caller wants the *set* of role-specific
+    /// sources rather than the top-K.
+    pub fn sources_for_role(
+        &self,
+        role: bicera_core::agent::AgentRole,
+    ) -> Vec<GenomeId> {
+        let mut seen: IndexMap<GenomeId, ()> = IndexMap::new();
+        for e in &self.edges {
+            if e.role == role {
+                seen.entry(e.source).or_insert(());
+            }
+        }
+        seen.into_keys().collect()
     }
 }
 
@@ -137,5 +188,34 @@ mod tests {
         a.push(influence_from(&obs(1, 0.5, 0.5), AgentRole::Immune, 0));
         b.push(influence_from(&obs(2, 0.5, 0.5), AgentRole::Immune, 0));
         assert_ne!(a.fingerprint(), b.fingerprint());
+    }
+
+    #[test]
+    fn top_sources_for_role_filters_by_role() {
+        let mut s = InfluenceStore::new();
+        // Two pathogen edges and one immune edge from genome 1.
+        s.push(influence_from(&obs(1, 0.2, 0.2), AgentRole::Pathogen, 0));
+        s.push(influence_from(&obs(1, 0.3, 0.3), AgentRole::Pathogen, 1));
+        s.push(influence_from(&obs(1, 0.9, 0.9), AgentRole::Immune, 2));
+        // A second genome, pathogen only — but with a high benignity that
+        // dampens its pathogen influence, so it ranks below genome 1.
+        s.push(influence_from(&obs(2, 0.8, 0.8), AgentRole::Pathogen, 3));
+
+        let top_p = s.top_sources_for_role(AgentRole::Pathogen, 5);
+        // Both genomes emitted pathogen edges, both rank.
+        assert_eq!(top_p.len(), 2);
+        // Genome 1 wins because its combined pathogen mass is greater
+        // (lower benignity → more influence).
+        assert_eq!(top_p[0].0, GenomeId(1));
+        assert!(top_p[0].1 > top_p[1].1);
+
+        let top_i = s.top_sources_for_role(AgentRole::Immune, 5);
+        // Only one immune edge exists, from genome 1.
+        assert_eq!(top_i.len(), 1);
+        assert_eq!(top_i[0].0, GenomeId(1));
+
+        // sources_for_role matches the same set.
+        let set_i = s.sources_for_role(AgentRole::Immune);
+        assert_eq!(set_i, vec![GenomeId(1)]);
     }
 }

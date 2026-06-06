@@ -16,6 +16,6 @@ pub mod influence;
 pub mod lineage;
 
 pub use graph::MemoryGraph;
-pub use influence::{InfluenceEdge, InfluenceStore};
+pub use influence::{influence_from, InfluenceEdge, InfluenceStore};
 pub use lineage::LineageTracker;
 pub use petgraph::graph::NodeIndex;
