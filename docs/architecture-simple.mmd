@@ -1,0 +1,126 @@
+---
+id: b7c0e1d4-3a8a-4b4f-9b8b-b0d1b4f6c2a1
+---
+%% BICERA — architecture (block diagram, not a flowchart).
+%% Render with: https://mermaid.live  or any Mermaid renderer.
+%%
+%% This is the structural view, in contrast to
+%% `architecture.mmd` (which is a flowchart of data flow) and
+%% `logic-flow.mmd` (which is a flowchart of the per-round
+%% control flow). Boxes group crates by *role*; arrows show
+%% compile-time dependencies (not runtime flow).
+%%
+%% Chapter-2 changes are visible: CMA-ES replaces PSO as the
+%% default tuner, `bicera-datasets` is now a first-class
+%% foundation crate (it carries the trait embeddings), and
+%% the orchestration crates (`bicera-swarm`, `bicera-rl`,
+%% `bicera-server`) sit on top of the agents + arena.
+
+block-beta
+    columns 3
+
+    %% ----- Foundation -----
+    block:F1["Foundation"]
+        columns 2
+        C1["bicera-core\nTrait, Genome,\nFitness, IDs"]
+        C2["bicera-sandbox\nSymbolicSandbox,\nObservation"]
+        C3["bicera-memory\nMemoryGraph,\nInfluenceStore"]
+        C4["bicera-datasets\nMITRE/D3FEND,\ntrait embeddings"]
+        C1 C2 C3 C4
+    end
+
+    %% ----- Algorithms -----
+    block:F2["Algorithms (bicera-wetware)"]
+        columns 4
+        A1["GA\nTournament, StripHarmful,\nSubstituteHarmful"]
+        A2["CMA-ES\ncmaes (default tuner)"]
+        A3["PSO\npso (kept for ablation)"]
+        A4["ACO + CFG\nAntColony over CfgGraph"]
+        A1 A2 A3 A4
+    end
+
+    %% ----- Agents -----
+    block:F3["Agents"]
+        columns 2
+        AG1["PathogenAgent\n(bicera-attacker)"]
+        AG2["DefenderAgent\n(bicera-defender)"]
+        AG1 AG2
+    end
+
+    %% ----- Arena -----
+    block:F4["Arena (bicera-arena)"]
+        columns 3
+        AR1["Match\nround loop,\nTelemetryLog"]
+        AR2["EthicsGuardrail\nArc&lt;dyn ForbiddenSet&gt;"]
+        AR3["Tournament\nserial-vs-parallel\nfingerprint check"]
+        AR1 AR2 AR3
+    end
+
+    %% ----- Orchestration (sits on top of arena + agents) -----
+    block:F5["Orchestration"]
+        columns 3
+        O1["bicera-swarm\nSwarmCoordinator,\nFitnessProportionate pairing,\nfederated avg (weighted + momentum)"]
+        O2["bicera-rl\nPPO + analytical backprop,\n17-dim bag-of-traits state"]
+        O3["bicera-server\nREST + WS hub,\ntelemetry, snapshots"]
+        O1 O2 O3
+    end
+
+    %% ----- User -----
+    block:F6["User"]
+        columns 1
+        U1["bicera CLI\nrun · demo · tournament\ninspect · version"]
+        U1
+    end
+
+    %% ----- Edges (compile-time deps + orchestration flow) -----
+    C2 --> C1
+    C3 --> C2
+    C3 --> C1
+    C4 --> C1
+    A1 --> C1
+    A2 --> C1
+    A3 --> C1
+    A4 --> C1
+    AG1 --> A1
+    AG1 --> A2
+    AG1 --> A3
+    AG1 --> A4
+    AG1 --> C2
+    AG1 --> C3
+    AG2 --> A1
+    AG2 --> A2
+    AG2 --> A3
+    AG2 --> A4
+    AG2 --> C2
+    AG2 --> C3
+    AR1 --> AG1
+    AR1 --> AG2
+    AR1 --> C2
+    AR2 --> AR1
+    AR3 --> AR1
+    O1 --> AR1
+    O1 --> AG1
+    O1 --> AG2
+    O1 --> C3
+    O2 --> A2
+    O2 --> C1
+    O3 --> O1
+    O3 --> O2
+    U1 --> AR1
+    U1 --> AR3
+    U1 --> O2
+
+    %% ----- Styling -----
+    classDef foundation fill:#eef,stroke:#557,stroke-width:1px
+    classDef algo fill:#efe,stroke:#575,stroke-width:1px
+    classDef agent fill:#fee,stroke:#755,stroke-width:1px
+    classDef arena fill:#ffe,stroke:#aa0,stroke-width:2px
+    classDef orch fill:#fed,stroke:#a73,stroke-width:1px
+    classDef user fill:#fde,stroke:#a37,stroke-width:1px
+
+    class F1 foundation
+    class F2 algo
+    class F3 agent
+    class F4 arena
+    class F5 orch
+    class F6 user
