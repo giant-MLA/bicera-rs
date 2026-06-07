@@ -76,18 +76,8 @@ classDiagram
     }
 
     %% ============================================================
-    %% Foundation internals (one class per major type)
+    %% Foundation internals (members per crate)
     %% ============================================================
-    classTrait Trait
-    classTrait Genome
-    classTrait Phenotype
-    classTrait Sandbox
-    classTrait Observation
-    classTrait MemoryGraph
-    classTrait InfluenceStore
-    classTrait TraitEmbeddings
-    classTrait MITRE_D3FEND
-
     bicera_core : Trait
     bicera_core : Genome
     bicera_core : Phenotype
@@ -101,7 +91,7 @@ classDiagram
     bicera_memory : InfluenceStore
     bicera_memory : LineageTracker
     bicera_datasets : TraitEmbeddings
-    bicera_datasets : MITRE / D3FEND corpora
+    bicera_datasets : MITRE, D3FEND corpora
 
     %% ============================================================
     %% Algorithms internals
@@ -124,13 +114,13 @@ classDiagram
     pathogen : population
     pathogen : GA evolve
     pathogen : CMA-ES tuner
-    pathogen : seeds: stealer / ransomware / trojan / worm
+    pathogen : seeds (stealer, ransomware, trojan, worm)
     pathogen : social influence (embedding-cosine)
     defender : population
     defender : GA evolve
     defender : CMA-ES tuner
-    defender : seeds: scanner / hasher / quarantine
-    defender : Seed C: softmax over top-k
+    defender : seeds (scanner, hasher, quarantine)
+    defender : Seed C softmax over top-k
     defender : SubstituteHarmful repair
 
     %% ============================================================
@@ -139,7 +129,7 @@ classDiagram
     match : step() per round
     match : TelemetryLog
     match : MatchReport
-    guard : Arc<dyn ForbiddenSet>
+    guard : Arc dyn ForbiddenSet
     guard : max_rounds
     guard : max_genome_length
     tournament : run_tournament
