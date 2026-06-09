@@ -154,7 +154,13 @@ impl Match {
             });
         }
 
-        // 1. Pathogen step.
+        // 1. Pathogen step. The returned report's `genome` is a
+        //    `ValidatedGenome` — the agent re-validated it through
+        //    its configured validator before producing the
+        //    report. The guardrail check below is now
+        //    defence-in-depth: it catches any future change that
+        //    weakens the gate (e.g. a forgotten `set_validator`
+        //    call by a downstream caller).
         let report = match self.pathogen.step(self.sandbox.as_ref(), &mut self.memory) {
             Ok(r) => r,
             Err(e) => {
@@ -166,8 +172,12 @@ impl Match {
             }
         };
 
-        // 2. Guardrail check.
-        if let GuardrailVerdict::Deny { code, reason } = self.guardrail.check_genome(&report.genome) {
+        // 2. Guardrail check. The genome is `ValidatedGenome`; we
+        //    pass `.inner()` to the existing guardrail API. The
+        //    check is expected to be Allow in normal operation
+        //    (the agent already validated) but a Deny here is a
+        //    real safety signal and gets logged.
+        if let GuardrailVerdict::Deny { code, reason } = self.guardrail.check_genome(report.genome.inner()) {
             self.log.push(Event {
                 step: self.round_idx as u64,
                 body: EventKind::GuardrailTriggered {
@@ -182,7 +192,7 @@ impl Match {
             self.round_idx += 1;
             return Some(RoundSummary {
                 round: self.round_idx - 1,
-                pathogen_genome_id: report.genome.id,
+                pathogen_genome_id: report.genome.inner().id,
                 tool_count: 0,
                 pathogen_fitness: report.fitness.total,
                 defender_fitness: 0.0,
@@ -193,10 +203,12 @@ impl Match {
         }
         self.consecutive_failures = 0;
 
-        // 3. Immune step.
+        // 3. Immune step. The defender takes `&Genome`; the
+        //    report's genome is a `ValidatedGenome` so we pass
+        //    `.inner()`.
         let def_report = match self.immune.step(
             self.sandbox.as_ref(),
-            &report.genome,
+            report.genome.inner(),
             &self.memory,
             &self.influence,
         ) {
@@ -230,7 +242,7 @@ impl Match {
         // 5. Round summary.
         let round = RoundSummary {
             round: self.round_idx,
-            pathogen_genome_id: report.genome.id,
+            pathogen_genome_id: report.genome.inner().id,
             tool_count,
             pathogen_fitness: report.fitness.total,
             defender_fitness: def_report.best_fitness.total,
@@ -260,7 +272,7 @@ impl Match {
             self.memory.record(tool_obs.clone());
             self.influence.push(influence_from(&tool_obs, AgentRole::Immune, self.round_idx));
             self.memory.connect(
-                report.genome.id,
+                report.genome.inner().id,
                 tool.genome.id,
                 Edge::new(EdgeKind::Repurposed, 1.0, self.round_idx),
             );
@@ -269,7 +281,7 @@ impl Match {
         // totals are complete. (The pathogen records its own obs in
         // `step()` so it can do similarity lookups; we mirror the
         // influence here for symmetry / telemetry consumers.)
-        let pathogen_obs = self.sandbox.observe(&report.genome);
+        let pathogen_obs = self.sandbox.observe(report.genome.inner());
         self.influence.push(influence_from(&pathogen_obs, AgentRole::Pathogen, self.round_idx));
 
         self.round_idx += 1;

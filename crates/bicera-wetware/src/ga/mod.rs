@@ -22,6 +22,7 @@ use bicera_core::fitness::Fitness;
 use bicera_core::genome::{Genome, Lineage, Operator};
 use bicera_core::id::{Generation, GenomeId};
 use bicera_core::ir::Trait;
+use bicera_core::validated::GenomeValidator;
 use bicera_core::{BiceraError, Result};
 
 /// Common configuration for a GA run.
@@ -78,6 +79,20 @@ pub trait GeneticOperator {
 }
 
 /// One step of GA evolution: pick parents, produce one child.
+///
+/// `validator`, when `Some`, is consulted after every mutation. A
+/// mutation that produces a forbidden genome is treated as if the
+/// operator had declined (the previous `child` is kept). The final
+/// child is also re-validated; if it fails, the first parent is
+/// returned as a fallback so the generation never produces an
+/// unvalidated genome when a validator is wired in.
+///
+/// Per the Chapter-three design (2026-06-09), the GA operators
+/// themselves remain validator-agnostic — coupling them to the
+/// `GenomeValidator` would mean every change to the
+/// `ForbiddenSet` JSON had to thread through operator
+/// signatures. The orchestration (`step` / `evolve`) owns the
+/// gate.
 pub fn step<F: Fitness, S: Selection, C: Crossover, M: Mutation, R: Repair>(
     params: &GaParams,
     selection: &S,
@@ -89,6 +104,7 @@ pub fn step<F: Fitness, S: Selection, C: Crossover, M: Mutation, R: Repair>(
     fitness: &[F],
     generation: Generation,
     agent: AgentId,
+    validator: Option<&dyn GenomeValidator>,
 ) -> Result<Genome> {
     if population.len() < 2 {
         return Err(BiceraError::InvalidGenome(
@@ -115,21 +131,30 @@ pub fn step<F: Fitness, S: Selection, C: Crossover, M: Mutation, R: Repair>(
         clone_genome(p1, generation, Operator::Seed, agent)?
     };
 
-    // 3. Mutation
+    // 3. Mutation — re-validate after each operator. A failed
+    //    validation means the operator's output is dropped (the
+    //    previous `child` is kept), so a forbidden mutation can't
+    //    contaminate the next mutation's input.
     let mut child = child;
     if rng.gen_bool(params.mutation_rate.max(0.0).min(1.0)) {
         if let Some(m) = mutation.apply_point(rng, &child)? {
-            child = m;
+            if passes(&m, validator) {
+                child = m;
+            }
         }
     }
     if rng.gen_bool(params.insert_rate) {
         if let Some(m) = mutation.apply_insert(rng, &child)? {
-            child = m;
+            if passes(&m, validator) {
+                child = m;
+            }
         }
     }
     if child.len() > params.min_len && rng.gen_bool(params.delete_rate) {
         if let Some(m) = mutation.apply_delete(rng, &child)? {
-            child = m;
+            if passes(&m, validator) {
+                child = m;
+            }
         }
     }
 
@@ -141,15 +166,27 @@ pub fn step<F: Fitness, S: Selection, C: Crossover, M: Mutation, R: Repair>(
         let trimmed = child.traits[..params.max_len].to_vec();
         let mut new_child = child;
         new_child.traits = trimmed;
+        if !passes(&new_child, validator) {
+            return Ok(p1.clone());
+        }
         return Ok(new_child);
     }
     if child.traits.is_empty() {
         return Err(BiceraError::InvalidGenome("child became empty".into()));
     }
+    // 6. Final validation. If a validator is wired in and the
+    //    final child fails, fall back to the first parent. The
+    //    alternative (return an error) would force the agent to
+    //    re-run the whole GA step, which is wasteful when the
+    //    parent is a known-valid genome.
+    if !passes(&child, validator) {
+        return Ok(p1.clone());
+    }
     Ok(child)
 }
 
-/// Run a full generation, returning a new population with elitism applied.
+/// Run a full generation, returning a new population with elitism
+/// applied. The `validator` is threaded through to [`step`].
 pub fn evolve<F: Fitness, S: Selection, C: Crossover, M: Mutation, R: Repair>(
     params: &GaParams,
     selection: &S,
@@ -161,6 +198,7 @@ pub fn evolve<F: Fitness, S: Selection, C: Crossover, M: Mutation, R: Repair>(
     fitness: Vec<F>,
     generation: Generation,
     agent: AgentId,
+    validator: Option<&dyn GenomeValidator>,
 ) -> Result<Vec<Genome>> {
     if population.is_empty() {
         return Ok(Vec::new());
@@ -193,10 +231,21 @@ pub fn evolve<F: Fitness, S: Selection, C: Crossover, M: Mutation, R: Repair>(
             &fitness,
             generation,
             agent,
+            validator,
         )?;
         next.push(child);
     }
     Ok(next)
+}
+
+/// `true` iff `genome` either has no validator wired in, or the
+/// validator approved it. Inlined to keep the GA inner loop fast.
+#[inline]
+fn passes(genome: &Genome, validator: Option<&dyn GenomeValidator>) -> bool {
+    match validator {
+        None => true,
+        Some(v) => v.check(genome).is_ok(),
+    }
 }
 
 /// Create a fresh genome id derived from a deterministic stream.
@@ -341,8 +390,73 @@ mod tests {
             fitness,
             Generation(1),
             AgentId(1),
+            None,
         )
         .unwrap();
         assert_eq!(next.len(), 8);
+    }
+
+    /// A validator that denies every genome whose tag set contains
+    /// `Impact`. The expectation is that a long evolve run still
+    /// produces a full population because rejected offspring fall
+    /// back to their first parent (a known-valid genome).
+    struct DenyImpact;
+    impl GenomeValidator for DenyImpact {
+        fn check(&self, g: &Genome) -> std::result::Result<(), bicera_core::validated::ValidationFailure> {
+            use bicera_core::ir::BehaviourTag;
+            if g.tags().iter().any(|t| matches!(t, BehaviourTag::Impact)) {
+                Err(bicera_core::validated::ValidationFailure::Denied { code: 7, reason: "impact tag".into() })
+            } else {
+                Ok(())
+            }
+        }
+        fn fingerprint(&self) -> u64 { 0x70_70_70_70 }
+    }
+
+    #[test]
+    fn evolve_with_rejecting_validator_still_fills_population() {
+        // The seeds are all benign (Noop) so the parent-fallback
+        // path inside `step` produces a valid population even when
+        // every mutation output is rejected by the validator.
+        // (A forbidden-seed test would test the wrong layer —
+        // forbidden seeds are rejected at admission, not at
+        // evolve time.)
+        let params = GaParams { population_size: 6, elitism: 1, mutation_rate: 1.0, ..Default::default() };
+        let pop = (0..6).map(|i| {
+            dummy_genome(
+                i,
+                vec![Trait::Noop],
+            )
+        }).collect::<Vec<_>>();
+        let fitness: Vec<_> = pop.iter().enumerate().map(|(i, _)| bicera_core::fitness::DefenderFitness {
+            utility: 0.5,
+            benignity: 0.9,
+            latency: 0.1,
+            total: 0.4 + (i as f64) * 0.01,
+        }).collect();
+        let mut rng = rand::rngs::StdRng::seed_from_u64(42);
+        let v = DenyImpact;
+        let next = evolve(
+            &params,
+            &Tournament,
+            &SinglePoint,
+            &PointMutation::default(),
+            &StripHarmful,
+            &mut rng,
+            pop,
+            fitness,
+            Generation(1),
+            AgentId(1),
+            Some(&v),
+        )
+        .unwrap();
+        assert_eq!(next.len(), 6);
+        // Every returned genome either is a parent (Noop) or
+        // — in the unlikely case a mutation flipped to something
+        // benign — passes the validator. None of them should
+        // *fail* the validator.
+        for g in &next {
+            assert!(v.check(g).is_ok(), "validator unexpectedly denied {:?}", g.summary());
+        }
     }
 }

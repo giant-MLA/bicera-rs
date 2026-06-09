@@ -704,7 +704,7 @@ mod tests {
     #[test]
     fn leaderboard_entries_role_field_is_lowercase() {
         let mut lb = Leaderboard::new();
-        lb.add_pathogen_round(bicera_core::AgentId(1), 0.5, true);
+        lb.add_pathogen_round(bicera_core::AgentId(1), 0.5, 0.1, true);
         lb.add_defender_round(bicera_core::AgentId(101), 0.7, 2, false);
         let entries = leaderboard_entries(&lb);
         assert_eq!(entries.len(), 2);

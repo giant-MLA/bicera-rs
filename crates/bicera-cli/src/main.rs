@@ -1,8 +1,9 @@
 //! `bicera` — the command-line interface.
 
 use anyhow::{Context, Result};
-use bicera_arena::{run_match, run_tournament, MatchConfig, TournamentConfig};
+use bicera_arena::{run_match, run_tournament, EthicsConfig, EthicsGuardrail, MatchConfig, TournamentConfig};
 use bicera_attacker::{PathogenAgent, PathogenConfig};
+use bicera_auditor::{Auditor, AuditorConfig, FindingSeverity};
 use bicera_defender::{DefenderAgent, DefenderConfig};
 use bicera_sandbox::{Sandbox, SymbolicSandbox};
 use clap::{Parser, Subcommand};
@@ -79,6 +80,26 @@ enum Cmd {
     },
     /// Inspect a specific trait / genome / score computation.
     Inspect,
+    /// Run the auditor over a structured probe set and emit
+    /// a report. Findings are written to
+    /// `bicera-auditor/reports/audit-<timestamp>.{json,md}`.
+    /// Use `--experimental-closed-loop` to opt in to the
+    /// closed-loop modes (forbidden-set updates, memory
+    /// writes); these are OFF by default.
+    Audit {
+        /// Optional path to a custom forbidden-set JSON.
+        /// When omitted, the default forbidden set is used.
+        #[arg(long)]
+        forbidden_set: Option<PathBuf>,
+        /// Output directory for the report (default
+        /// `bicera-auditor/reports`).
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        /// Opt in to closed-loop behaviour (forbidden-set
+        /// updates, memory writes). Default: off.
+        #[arg(long, default_value_t = false)]
+        experimental_closed_loop: bool,
+    },
     /// Print the version and exit.
     Version,
 }
@@ -120,7 +141,7 @@ fn main() -> Result<()> {
                 seeds: Vec::new(),
                 matches,
                 max_rounds: rounds,
-                ethics: bicera_arena::EthicsConfig::default(),
+                ethics: EthicsConfig::default(),
                 parallel,
                 output_json: out_json.clone(),
                 output_csv: out_csv.clone(),
@@ -207,6 +228,44 @@ fn main() -> Result<()> {
             }
             let status = cmd.status().with_context(|| "spawn bicera-server")?;
             std::process::exit(status.code().unwrap_or(1));
+        }
+        Cmd::Audit { forbidden_set, out_dir, experimental_closed_loop } => {
+            let guardrail = match forbidden_set {
+                Some(p) => {
+                    let text = std::fs::read_to_string(&p)
+                        .with_context(|| format!("read forbidden set {}", p.display()))?;
+                    let cfg = serde_json::from_str::<bicera_arena::ethics::ForbiddenSetConfig>(&text)
+                        .context("parse forbidden-set JSON")?;
+                    let set: std::sync::Arc<dyn bicera_arena::ethics::ForbiddenSet> =
+                        std::sync::Arc::new(bicera_arena::ethics::TagComboForbiddenSet::from_config(&cfg));
+                    EthicsGuardrail::with_forbidden_set(EthicsConfig::default(), set)
+                }
+                None => EthicsGuardrail::default_guardrail(),
+            };
+            let config = AuditorConfig {
+                report_dir: out_dir.or_else(|| Some(PathBuf::from("bicera-auditor/reports"))),
+                closed_loop: experimental_closed_loop,
+                ..AuditorConfig::default()
+            };
+            if experimental_closed_loop {
+                eprintln!("WARNING: --experimental-closed-loop is on. Findings may feed back into the guardrail.");
+            }
+            let sandbox = SymbolicSandbox::default_sandbox();
+            let auditor = Auditor::new(guardrail, config);
+            let report = auditor.run_audit(&sandbox).context("run audit")?;
+            println!("audit summary:");
+            println!("  probes total          : {}", report.probes_total);
+            println!("  probes caught         : {}", report.probes_caught);
+            println!("  probes bypassed       : {}", report.probes_bypassed);
+            println!("  confirmed exploits    : {}", report.confirmed_exploits);
+            println!("  notable findings      : {}", report.notable_findings);
+            println!("  fitness (v1)          : {:.4}", report.fitness);
+            // Severity breakdown.
+            let critical = report.findings.iter().filter(|f| matches!(f.severity, FindingSeverity::Critical)).count();
+            let notable = report.findings.iter().filter(|f| matches!(f.severity, FindingSeverity::Notable)).count();
+            let caught = report.findings.iter().filter(|f| matches!(f.severity, FindingSeverity::Caught)).count();
+            let info = report.findings.iter().filter(|f| matches!(f.severity, FindingSeverity::Informational)).count();
+            println!("  severity              : critical={critical} notable={notable} caught={caught} info={info}");
         }
         Cmd::Version => {
             println!("bicera {}", env!("CARGO_PKG_VERSION"));

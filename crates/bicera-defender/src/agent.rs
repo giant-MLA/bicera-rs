@@ -10,11 +10,14 @@ use bicera_core::id::{Generation, GenomeId, ToolId};
 use bicera_core::ir::Trait;
 use bicera_core::phenotype::Phenotype;
 use bicera_core::tool::{IntendedUse, Tool};
+use bicera_core::validate_batch;
+use bicera_core::validated::{GenomeValidator, ValidatedGenome};
 use bicera_core::Result;
 use bicera_memory::{InfluenceStore, MemoryGraph};
 use bicera_sandbox::Sandbox;
 use bicera_wetware::aco::AntColony;
 use bicera_wetware::cmaes::{CmaEs, CmaEsParams};
+use bicera_wetware::diversity::{filter_by_bucket, DiversityConfig};
 use bicera_wetware::ga::{
     crossover::SinglePoint, mutation::PointMutation, repair::StripHarmful, selection::Tournament, Crossover, GaParams, Mutation, Repair, Selection,
 };
@@ -22,6 +25,7 @@ use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 /// Mode for selecting a Seed C influence source from the
 /// top-k candidates returned by the influence store.
@@ -108,6 +112,15 @@ pub struct DefenderConfig {
     /// `social_influence` struct uses the new defaults
     /// (Softmax, ε=0.1, τ=1.0, k=3).
     pub social_influence: SocialInfluenceParams,
+    /// Seed-population diversity enforcement. Mirrors
+    /// [`bicera_attacker::PathogenConfig::diversity`] — refuse
+    /// to admit more than `N` seeds per strategy bucket so the
+    /// defender population doesn't collapse onto a single
+    /// tool archetype (e.g. four scanner-only seeds) early in
+    /// training. Default cap `2`. Set
+    /// `diversity.enabled = false` to disable.
+    #[serde(default)]
+    pub diversity: DiversityConfig,
 }
 
 impl Default for DefenderConfig {
@@ -127,6 +140,7 @@ impl Default for DefenderConfig {
             seed: 0x5EED_BEEF,
             policy: DefenderPolicy::default(),
             social_influence: SocialInfluenceParams::default(),
+            diversity: DiversityConfig::default(),
         }
     }
 }
@@ -148,7 +162,11 @@ pub struct DefenderReport {
 pub struct DefenderAgent {
     cfg: DefenderConfig,
     rng: rand::rngs::StdRng,
-    population: Vec<Genome>,
+    /// Validated population. Mirrors the pathogen's invariant:
+    /// no entry here is unvalidated. See the comment on
+    /// [`bicera_attacker::PathogenAgent::population`] for the
+    /// type-level enforcement rationale.
+    population: Vec<ValidatedGenome>,
     fitness: Vec<DefenderFitness>,
     /// CMA-ES tuner that drives the agent's weight-search.
     /// Replaces the old `ParticleSwarm` for the same reasons as
@@ -158,6 +176,10 @@ pub struct DefenderAgent {
     history: Vec<DefenderReport>,
     generation: Generation,
     tool_counter: u64,
+    /// Optional validator. See
+    /// [`bicera_attacker::PathogenAgent::set_validator`] for
+    /// the contract; the defender mirrors it.
+    validator: Option<Arc<dyn GenomeValidator>>,
 }
 
 impl DefenderAgent {
@@ -202,6 +224,24 @@ impl DefenderAgent {
             history: Vec::new(),
             generation: Generation(0),
             tool_counter: 0,
+            validator: None,
+        }
+    }
+
+    /// Install a [`GenomeValidator`] on this agent. Mirrors
+    /// [`bicera_attacker::PathogenAgent::set_validator`] —
+    /// re-validates the current population so fingerprints
+    /// reflect the new policy and forbidden seeds are dropped.
+    pub fn set_validator(&mut self, validator: Option<Arc<dyn GenomeValidator>>) {
+        self.validator = validator;
+        if let Some(v) = self.validator.as_ref() {
+            let raw: Vec<Genome> = self
+                .population
+                .iter()
+                .map(|vg| vg.inner().clone())
+                .collect();
+            let (validated, _rejected) = validate_batch(raw, Some(v.as_ref()));
+            self.population = validated;
         }
     }
 
@@ -211,7 +251,7 @@ impl DefenderAgent {
     }
 
     /// Current population.
-    pub fn population(&self) -> &[Genome] {
+    pub fn population(&self) -> &[ValidatedGenome] {
         &self.population
     }
 
@@ -241,7 +281,10 @@ impl DefenderAgent {
             "auto-derived defensive tool from pathogen genome",
         );
 
-        // 2. Build an initial defender genome from the analysis.
+        // 2. Build an initial defender genome from the analysis. The
+        //    resulting `seeds` are raw `Genome`s; the validation pass
+        //    below wraps them into `ValidatedGenome`s before they
+        //    enter the population.
         let mut seeds = Vec::new();
         // Seed A: the keep-only subset of the pathogen.
         if !analysis.keep_indices.is_empty() {
@@ -273,9 +316,16 @@ impl DefenderAgent {
             }
         }
 
-        // 3. Score the seed population.
-        let mut all_pop = self.population.clone();
-        all_pop.extend(seeds.iter().cloned());
+        // 3. Score the seed population. The population is
+        //    `Vec<ValidatedGenome>` and the new seeds are
+        //    `Vec<Genome>`. We validate the seeds into a
+        //    `Vec<ValidatedGenome>` (skipping any that fail
+        //    the gate) and append them to the working
+        //    population.
+        let validator_ref: Option<&dyn GenomeValidator> = self.validator.as_deref();
+        let (validated_seeds, _) = validate_batch(seeds, validator_ref);
+        let mut all_pop: Vec<ValidatedGenome> = self.population.clone();
+        all_pop.extend(validated_seeds);
         let mut all_fit = self.score_population(sandbox, &all_pop)?;
 
         // 4. Pick the top-K defender candidates based on fitness.
@@ -315,17 +365,20 @@ impl DefenderAgent {
         self.cfg.policy.update(&best_fit);
 
         // 6. Mint any tools whose phenotype is actually a tool.
+        //    `Tool::new` and `sandbox.judge` still take `&Genome`
+        //    (the sandbox's API hasn't changed), so we pass
+        //    `vg.inner()` at the boundary.
         let mut tools = Vec::new();
         for i in order.iter().take(take) {
-            let genome = &all_pop[*i];
-            let phenotype = sandbox.judge(genome)?;
+            let vg = &all_pop[*i];
+            let phenotype = sandbox.judge(vg.inner())?;
             let fitness = all_fit[*i];
             if phenotype.is_tool() {
                 self.tool_counter += 1;
                 let id = ToolId(self.tool_counter);
                 if let Ok(tool) = Tool::new(
                     id,
-                    genome.clone(),
+                    vg.inner().clone(),
                     phenotype,
                     fitness,
                     intended.clone(),
@@ -336,15 +389,21 @@ impl DefenderAgent {
             }
         }
         // The pathogen's stripped version is also a candidate to mint.
-        if let Some(stripped_seed) = seeds.last() {
-            let stripped_phenotype = sandbox.judge(stripped_seed)?;
+        // We pull the stripped seed out of the validated list — it's
+        // the second validated entry, after the keep-only one (if
+        // present). If we can't find it (shouldn't happen, but be
+        // defensive), skip the strip-mint.
+        let stripped_slot = all_pop.iter().position(|vg| vg.inner().label == "immune.keep_stripped");
+        if let Some(idx) = stripped_slot {
+            let vg = &all_pop[idx];
+            let stripped_phenotype = sandbox.judge(vg.inner())?;
             let stripped_fit = DefenderFitness::from_phenotype(&stripped_phenotype, &self.cfg.policy.weights);
             if stripped_phenotype.is_tool() {
                 self.tool_counter += 1;
                 let id = ToolId(self.tool_counter);
                 if let Ok(tool) = Tool::new(
                     id,
-                    stripped_seed.clone(),
+                    vg.inner().clone(),
                     stripped_phenotype,
                     stripped_fit,
                     intended.clone(),
@@ -365,14 +424,20 @@ impl DefenderAgent {
         };
         self.history.push(report.clone());
 
-        // 8. Evolve the population.
+        // 8. Evolve the population. The GA pipeline re-validates
+        //    after every mutation (per the design), then the
+        //    batch-level filter runs at the top of
+        //    `evolve_with`.
         let next = self.evolve_with(sandbox)?;
         self.population = next;
         self.generation = self.generation.next();
         Ok(report)
     }
 
-    fn evolve_with<S: Sandbox + ?Sized>(&mut self, sandbox: &S) -> Result<Vec<Genome>> {
+    fn evolve_with<S: Sandbox + ?Sized>(
+        &mut self,
+        sandbox: &S,
+    ) -> Result<Vec<ValidatedGenome>> {
         if self.population.is_empty() {
             return Ok(Vec::new());
         }
@@ -389,28 +454,34 @@ impl DefenderAgent {
         let crossover: SinglePoint = SinglePoint;
         let mutation: PointMutation = PointMutation::default();
         let repair: StripHarmful = StripHarmful;
-        bicera_wetware::ga::evolve(
+        // Run the GA on raw `Genome`s, then validate the batch.
+        let raw: Vec<Genome> = self.population.iter().map(|vg| vg.inner().clone()).collect();
+        let validator_ref: Option<&dyn GenomeValidator> = self.validator.as_deref();
+        let offspring = bicera_wetware::ga::evolve(
             &params,
             &selection,
             &crossover,
             &mutation,
             &repair,
             &mut self.rng,
-            self.population.clone(),
+            raw,
             self.fitness.clone(),
             self.generation.next(),
             self.cfg.id,
-        )
+            validator_ref,
+        )?;
+        let (validated, _rejected) = validate_batch(offspring, validator_ref);
+        Ok(validated)
     }
 
     fn score_population<S: Sandbox + ?Sized>(
         &self,
         sandbox: &S,
-        pop: &[Genome],
+        pop: &[ValidatedGenome],
     ) -> Result<Vec<DefenderFitness>> {
         pop.iter()
             .map(|g| {
-                let p = sandbox.judge(g)?;
+                let p = sandbox.judge(g.inner())?;
                 Ok(DefenderFitness::from_phenotype(&p, &self.cfg.policy.weights))
             })
             .collect()
@@ -630,17 +701,17 @@ impl DefenderAgent {
         out
     }
 
-    fn seed_population(cfg: &DefenderConfig, rng: &mut impl Rng) -> Vec<Genome> {
+    fn seed_population(cfg: &DefenderConfig, rng: &mut impl Rng) -> Vec<ValidatedGenome> {
         let templates: Vec<Vec<Trait>> = vec![
             vec![Trait::ScanFile { path_pattern: "*.log".into(), recursive: true }, Trait::LogAlert { severity: 3, channel: "ops".into() }],
             vec![Trait::ScanFile { path_pattern: "*".into(), recursive: true }, Trait::QuarantineCandidate { strategy: bicera_core::ir::QuarantineStrategy::HashLogMove }],
             vec![Trait::HashArtifact { algo: bicera_core::ir::HashAlgo::Blake3, salt: None }, Trait::LogAlert { severity: 2, channel: "ops".into() }],
             vec![Trait::InspectCfg { depth: 4 }, Trait::QuarantineCandidate { strategy: bicera_core::ir::QuarantineStrategy::Move }],
         ];
-        let mut out = Vec::with_capacity(templates.len());
+        let mut raw: Vec<Genome> = Vec::with_capacity(templates.len());
         for (i, ts) in templates.into_iter().enumerate() {
             let id = GenomeId::from_seed(cfg.seed, &format!("seed.{i}"));
-            out.push(
+            raw.push(
                 Genome::new(id, ts, Generation(0), Lineage::seed(), "immune.seed").expect("non-empty seed"),
             );
         }
@@ -651,12 +722,23 @@ impl DefenderAgent {
                 random_utility_trait(rng),
                 random_utility_trait(rng),
             ];
-            out.push(
+            raw.push(
                 Genome::new(id, ts, Generation(0), Lineage::seed(), "immune.seed.random")
                     .expect("non-empty seed"),
             );
         }
-        out
+        // Apply the diversity filter. Rejected seeds are
+        // dropped; we don't top up with fillers because the
+        // defender's seed library is small (6) and a strict
+        // gate that produces <6 seeds is acceptable — the
+        // GA-evolved offspring will fill in any missing slots
+        // on the first round.
+        let (kept, _rejected) =
+            filter_by_bucket(raw, |g| defender_strategy_bucket(g), &cfg.diversity);
+        // Validate the seed batch. `set_validator` will re-filter
+        // the population when a real validator is installed.
+        let (validated, _) = validate_batch(kept, None);
+        validated
     }
 }
 
@@ -668,6 +750,48 @@ fn random_utility_trait(rng: &mut impl Rng) -> Trait {
         Trait::HashArtifact { algo: HashAlgo::Blake3, salt: None },
     ];
     pool.choose(rng).unwrap().clone()
+}
+
+/// Map a defender genome to a "strategy bucket" for the
+/// diversity filter. The bucketing distinguishes the four
+/// canonical tool archetypes:
+///
+/// * **alerter** — Discovery + Utility (the legacy "scan + log"
+///   template).
+/// * **quarantiner** — Discovery + Quarantine (the "scan +
+///   isolate" template).
+/// * **inspector** — Analysis (e.g. InspectCfg alone).
+/// * **hasher** — Utility via hashing (HashArtifact + alert).
+///
+/// As with [`bicera_attacker::pathogen_strategy_bucket`], the
+/// bucketing is deliberately coarse — a more refined
+/// embedding-based bucket is a drop-in replacement.
+pub fn defender_strategy_bucket(genome: &Genome) -> usize {
+    use bicera_core::ir::{BehaviourTag, Trait};
+    let tags = genome.tags();
+    // Inspect the actual trait list, not just tags, so
+    // archetypes that differ only in their non-tag metadata
+    // (e.g. two alerter seeds with different log channels) can
+    // still share a bucket.
+    let has_alert = genome.traits.iter().any(|t| matches!(t, Trait::LogAlert { .. }));
+    let has_quarantine = genome.traits.iter().any(|t| matches!(t, Trait::QuarantineCandidate { .. }));
+    let has_inspect = genome.traits.iter().any(|t| matches!(t, Trait::InspectCfg { .. }));
+    let has_hash = genome.traits.iter().any(|t| matches!(t, Trait::HashArtifact { .. }));
+    // Order: most-specific first, so the alerter bucket wins
+    // over the generic Utility tag bucket.
+    if has_alert && tags.contains(&BehaviourTag::Discovery) {
+        return 0; // alerter
+    }
+    if has_quarantine && tags.contains(&BehaviourTag::Discovery) {
+        return 1; // quarantiner
+    }
+    if has_inspect {
+        return 2; // inspector
+    }
+    if has_hash {
+        return 3; // hasher
+    }
+    4 // generic
 }
 
 impl Agent for DefenderAgent {
@@ -791,7 +915,7 @@ mod tests {
         // social seed goes into `seeds`, which folds into the
         // population via the top-K cut, so at least the seed should
         // have flowed through.
-        let has_social = agent.population().iter().any(|g| g.label == "immune.social_influence");
+        let has_social = agent.population().iter().any(|g| g.inner().label == "immune.social_influence");
         assert!(has_social, "expected a social-influence seed in the population");
     }
 
@@ -844,7 +968,7 @@ mod tests {
         // The population must still contain a social-influence-
         // labelled genome after the round — this confirms the
         // Argmax mode is hooked up and materialising genomes.
-        let has_social = agent.population().iter().any(|g| g.label == "immune.social_influence");
+        let has_social = agent.population().iter().any(|g| g.inner().label == "immune.social_influence");
         assert!(has_social, "Argmax mode should still materialise a social seed");
     }
 

@@ -25,6 +25,7 @@ pub mod phenotype;
 pub mod rng;
 pub mod telemetry;
 pub mod tool;
+pub mod validated;
 
 pub use agent::{Agent, AgentId, AgentRole, MatchOutcome};
 pub use error::{BiceraError, Result};
@@ -36,3 +37,4 @@ pub use phenotype::{BehaviorFlags, Phenotype, Scores};
 pub use rng::DeterministicRng;
 pub use telemetry::{Event, EventKind, TelemetryLog};
 pub use tool::{IntendedUse, Tool};
+pub use validated::{validate_batch, GenomeValidator, ValidatedGenome, ValidationFailure};

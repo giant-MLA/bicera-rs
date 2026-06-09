@@ -24,6 +24,7 @@
 use ahash::AHasher;
 use bicera_core::genome::Genome;
 use bicera_core::ir::BehaviourTag;
+use bicera_core::validated::{GenomeValidator, ValidationFailure};
 use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher};
 use std::path::Path;
@@ -334,6 +335,32 @@ impl EthicsGuardrail {
         self.cfg.max_consecutive_failures.hash(&mut h);
         self.forbidden.name().hash(&mut h);
         h.finish()
+    }
+}
+
+/// [`GenomeValidator`] adapter for [`EthicsGuardrail`].
+///
+/// Maps the existing [`GuardrailVerdict`] tri-state into the
+/// `Result<(), ValidationFailure>` shape that
+/// [`ValidatedGenome::new`](bicera_core::ValidatedGenome::new) expects.
+///
+/// * `Allow` → `Ok(())`
+/// * `Warn`  → `Ok(())` (warnings are advisory; they do not block
+///   the gate. If a researcher wants to escalate warnings to
+///   denials, the right place is a custom [`ForbiddenSet`] that
+///   includes the warning-flagged combination.)
+/// * `Deny`  → `Err(ValidationFailure::Denied { code, reason })`
+impl GenomeValidator for EthicsGuardrail {
+    fn check(&self, genome: &Genome) -> Result<(), ValidationFailure> {
+        match self.check_genome(genome) {
+            GuardrailVerdict::Allow | GuardrailVerdict::Warn { .. } => Ok(()),
+            GuardrailVerdict::Deny { code, reason } => {
+                Err(ValidationFailure::Denied { code, reason })
+            }
+        }
+    }
+    fn fingerprint(&self) -> u64 {
+        EthicsGuardrail::fingerprint(self)
     }
 }
 
