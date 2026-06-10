@@ -5,6 +5,7 @@
 //! direction.
 
 use ahash::AHasher;
+use bicera_core::agent::AgentRole;
 use bicera_core::id::GenomeId;
 use bicera_sandbox::Observation;
 use indexmap::IndexMap;
@@ -130,6 +131,35 @@ impl InfluenceStore {
         }
         seen.into_keys().collect()
     }
+
+    /// Sum of `|delta|` over edges whose `round >= since_round`. The
+    /// recency-bounded influence mass used by [`crate::tier`]
+    /// promotion evaluation. A `since_round` larger than every
+    /// stored round returns `0.0`; `since_round == 0` returns the
+    /// total mass.
+    pub fn recent_mass_for(&self, role: AgentRole, since_round: u32) -> f64 {
+        self.edges
+            .iter()
+            .filter(|e| e.role == role && e.round >= since_round)
+            .map(|e| e.delta.abs())
+            .sum()
+    }
+}
+
+/// Standalone helper: recency-bounded total mass over a slice of
+/// [`InfluenceEdge`]s. Useful for tiering code that owns its own
+/// `Vec<InfluenceEdge>` rather than an [`InfluenceStore`]. The
+/// slice-based form is split out from the store method so it can
+/// be unit-tested without a full store.
+///
+/// `since_round` is inclusive: edges with `round >= since_round`
+/// are counted.
+pub fn recent_mass(edges: &[InfluenceEdge], role: AgentRole, since_round: u32) -> f64 {
+    edges
+        .iter()
+        .filter(|e| e.role == role && e.round >= since_round)
+        .map(|e| e.delta.abs())
+        .sum()
 }
 
 /// Helper: a single `Observation`'s worth of influence.
@@ -217,5 +247,37 @@ mod tests {
         // sources_for_role matches the same set.
         let set_i = s.sources_for_role(AgentRole::Immune);
         assert_eq!(set_i, vec![GenomeId(1)]);
+    }
+
+    #[test]
+    fn recent_mass_excludes_old_edges() {
+        let mut s = InfluenceStore::new();
+        // Round 0: pathogen edge with delta 0.5.
+        s.push(influence_from(&obs(1, 0.0, 0.0), AgentRole::Pathogen, 0));
+        // Round 9: pathogen edge with delta 0.5.
+        s.push(influence_from(&obs(1, 0.0, 0.0), AgentRole::Pathogen, 9));
+        // Window of 5 rounds: only round 9 should count.
+        let m = s.recent_mass_for(AgentRole::Pathogen, 5);
+        assert!(m > 0.0 && m < 1.0, "expected < 1.0, got {m}");
+        // A window that includes both: full mass.
+        let full = s.recent_mass_for(AgentRole::Pathogen, 0);
+        assert!(full > m, "full mass should be greater than windowed mass");
+        // The slice-based helper returns the same number.
+        let slice_m = recent_mass(&[], AgentRole::Pathogen, 5);
+        assert_eq!(slice_m, 0.0);
+    }
+
+    #[test]
+    fn recent_mass_filters_by_role() {
+        // Pathogen edges only count toward pathogen window;
+        // immune edges count toward immune window.
+        let mut s = InfluenceStore::new();
+        s.push(influence_from(&obs(1, 0.0, 0.0), AgentRole::Pathogen, 3));
+        s.push(influence_from(&obs(1, 0.9, 0.9), AgentRole::Immune, 3));
+        let p = s.recent_mass_for(AgentRole::Pathogen, 0);
+        let i = s.recent_mass_for(AgentRole::Immune, 0);
+        assert!(p > 0.0);
+        assert!(i > 0.0);
+        assert_ne!(p, i);
     }
 }

@@ -253,6 +253,7 @@ dependencies = [
  "bicera-auditor",
  "bicera-core",
  "bicera-defender",
+ "bicera-integrity",
  "bicera-memory",
  "bicera-rl",
  "bicera-sandbox",
@@ -313,6 +314,25 @@ dependencies = [
  "petgraph",
  "rand",
  "rand_distr",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "bicera-integrity"
+version = "0.1.0"
+dependencies = [
+ "ahash",
+ "bicera-arena",
+ "bicera-attacker",
+ "bicera-core",
+ "bicera-defender",
+ "bicera-sandbox",
+ "bicera-wetware",
+ "chrono",
+ "indexmap",
  "serde",
  "serde_json",
  "thiserror",
@@ -416,6 +436,7 @@ dependencies = [
  "bicera-auditor",
  "bicera-core",
  "bicera-defender",
+ "bicera-integrity",
  "bicera-memory",
  "bicera-sandbox",
  "bicera-wetware",
