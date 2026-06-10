@@ -111,6 +111,28 @@ enum Cmd {
         #[arg(long)]
         out_dir: Option<PathBuf>,
     },
+    /// Render a defender's tools to real, deployable
+    /// defensive artifacts (YARA, Sigma, Sysmon, bash).
+    /// The input is a JSON file containing one or more
+    /// `Tool` objects (e.g. emitted by a swarm run's
+    /// leaderboard); the output is a directory of
+    /// artifacts plus a `manifest.json` index.
+    Tools {
+        /// Path to a JSON file containing one or more
+        /// `Tool` objects. Use `-` for stdin.
+        #[arg(long)]
+        in_path: PathBuf,
+        /// Output directory for the rendered artifacts.
+        /// Default: `bicera-toolgen/output/`.
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        /// When set, print the rendered bodies to stdout
+        /// in addition to (or instead of) writing them to
+        /// disk. Useful for piping into `yara -C` or
+        /// `sigma-cli`.
+        #[arg(long, default_value_t = false)]
+        stdout: bool,
+    },
     /// Print the version and exit.
     Version,
 }
@@ -299,6 +321,70 @@ fn main() -> Result<()> {
             println!("the live monitor is owned by `bicera-swarm`'s `SwarmCoordinator`.");
             println!("wire it via `SwarmConfig::integrity = Some(...)`. the swarm emits");
             println!("`tracing::warn!` lines on each Flagged verdict.");
+        }
+        Cmd::Tools { in_path, out_dir, stdout } => {
+            // Read the input file. The format is a JSON
+            // array of `Tool` objects (the natural
+            // serialisation of `Vec<Tool>`).
+            let json = if in_path.to_string_lossy() == "-" {
+                use std::io::Read;
+                let mut s = String::new();
+                std::io::stdin().read_to_string(&mut s)
+                    .context("read tools JSON from stdin")?;
+                s
+            } else {
+                std::fs::read_to_string(&in_path)
+                    .with_context(|| format!("read tools JSON from {}", in_path.display()))?
+            };
+            // The input may be either a single Tool or
+            // an array of Tools. Try both.
+            let tools: Vec<bicera_core::Tool> = if let Ok(arr) = serde_json::from_str::<Vec<bicera_core::Tool>>(&json) {
+                arr
+            } else if let Ok(one) = serde_json::from_str::<bicera_core::Tool>(&json) {
+                vec![one]
+            } else {
+                anyhow::bail!("input is neither a Tool nor an array of Tools");
+            };
+            let dir = out_dir.unwrap_or_else(|| PathBuf::from("bicera-toolgen/output"));
+            std::fs::create_dir_all(&dir)
+                .with_context(|| format!("create out dir {}", dir.display()))?;
+            let mut emitter = bicera_toolgen::ToolEmitter::new()
+                .with_out_dir(&dir);
+            let (results, n_artifacts, n_failures) = emitter.emit_batch(&tools);
+            // Manifest.
+            let successful: Vec<bicera_toolgen::Emission> =
+                results.iter().filter_map(|r| r.as_ref().ok()).cloned().collect();
+            let manifest = bicera_toolgen::Manifest::from_emissions(
+                &successful,
+                chrono::Utc::now().to_rfc3339(),
+            );
+            let manifest_path = dir.join("manifest.json");
+            let manifest_json = serde_json::to_string_pretty(&manifest)?;
+            std::fs::write(&manifest_path, &manifest_json)
+                .with_context(|| format!("write manifest to {}", manifest_path.display()))?;
+            // Stdout mode: dump each body in order.
+            if stdout {
+                for e in &successful {
+                    for a in &e.artifacts {
+                        println!("--- {} ({}) ---", a.file_name, a.format.name());
+                        println!("{}", a.body);
+                    }
+                }
+            }
+            println!("tools rendered:");
+            println!("  tools in    : {}", tools.len());
+            println!("  emissions   : {}", successful.len());
+            println!("  artifacts   : {}", n_artifacts);
+            println!("  failures    : {}", n_failures);
+            println!("  manifest    : {}", manifest_path.display());
+            println!("  out_dir     : {}", dir.display());
+            let counts = manifest.format_counts();
+            if !counts.is_empty() {
+                println!("  by format   :");
+                for (fmt, n) in &counts {
+                    println!("    {:>8} : {}", fmt.name(), n);
+                }
+            }
         }
         Cmd::Version => {
             println!("bicera {}", env!("CARGO_PKG_VERSION"));

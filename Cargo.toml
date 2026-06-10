@@ -10,6 +10,8 @@ members = [
     "crates/bicera-arena",
     "crates/bicera-auditor",
     "crates/bicera-integrity",
+    "crates/bicera-toolgen",
+    "crates/bicera-runtime",
     "crates/bicera-cli",
     "crates/bicera-datasets",
     "crates/bicera-rl",
@@ -36,6 +38,8 @@ bicera-defender  = { path = "crates/bicera-defender" }
 bicera-arena     = { path = "crates/bicera-arena" }
 bicera-auditor   = { path = "crates/bicera-auditor" }
 bicera-integrity = { path = "crates/bicera-integrity" }
+bicera-toolgen   = { path = "crates/bicera-toolgen" }
+bicera-runtime   = { path = "crates/bicera-runtime" }
 bicera-datasets  = { path = "crates/bicera-datasets" }
 bicera-rl        = { path = "crates/bicera-rl" }
 bicera-swarm     = { path = "crates/bicera-swarm" }

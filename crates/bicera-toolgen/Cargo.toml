@@ -1,0 +1,21 @@
+[package]
+name        = "bicera-toolgen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "BICERA tool generator — emit real defensive artifacts (YARA, Sigma, Sysmon, bash) from symbolic genomes."
+authors.workspace = true
+
+[dependencies]
+bicera-core      = { workspace = true }
+bicera-sandbox   = { workspace = true }
+serde            = { workspace = true }
+serde_json       = { workspace = true }
+serde_yaml       = "0.9"
+thiserror        = { workspace = true }
+tracing          = { workspace = true }
+chrono           = { version = "0.4", default-features = false, features = ["clock", "std"] }
+indexmap         = { workspace = true }
+ahash            = { workspace = true }

@@ -1,10 +1,13 @@
 //! `tool_repertoire` — runs a match and dumps every tool the immune
-//! agent produced into a JSON array.
+//! agent produced as a `Vec<Tool>` JSON document.
+//!
+//! The output is the canonical input to `bicera tools --in-path <file>`
+//! — pipe this through the toolgen CLI to render real YARA / Sigma /
+//! Sysmon / bash artifacts.
 
 use bicera_arena::run_match;
 use bicera_arena::MatchConfig;
 use bicera_core::telemetry::EventKind;
-use serde_json::json;
 
 fn main() -> anyhow::Result<()> {
     let cfg = MatchConfig { seed: 0xBEEF, max_rounds: 15, ..Default::default() };
@@ -14,18 +17,12 @@ fn main() -> anyhow::Result<()> {
     for ev in out.telemetry.events() {
         if let EventKind::RoundCompleted { tools: ts, .. } = &ev.body {
             for t in ts {
-                tools.push(json!({
-                    "id": t.id.to_string(),
-                    "purpose": t.intended_use.purpose,
-                    "benignity": t.phenotype.scores.benignity,
-                    "utility": t.phenotype.scores.utility,
-                    "verdict": t.phenotype.verdict,
-                    "repurposed_from": t.repurposed_from.map(|g| g.to_string()),
-                    "genome_traits": t.genome.traits.iter().map(|t| t.describe()).collect::<Vec<_>>(),
-                }));
+                tools.push(t.clone());
             }
         }
     }
+    // Emit the canonical Tool JSON so the output can
+    // be piped directly into `bicera tools --in-path`.
     println!("{}", serde_json::to_string_pretty(&tools)?);
     Ok(())
 }

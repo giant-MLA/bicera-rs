@@ -20,6 +20,7 @@ bicera-defender  = { workspace = true }
 bicera-arena     = { workspace = true }
 bicera-auditor   = { workspace = true }
 bicera-integrity = { workspace = true }
+bicera-toolgen   = { workspace = true }
 bicera-rl        = { workspace = true }
 bicera-swarm     = { workspace = true }
 clap             = { workspace = true }
@@ -29,3 +30,4 @@ serde_json       = { workspace = true }
 tracing          = { workspace = true }
 tracing-subscriber = { workspace = true }
 rand             = { workspace = true }
+chrono           = { version = "0.4", default-features = false, features = ["clock", "std"] }
