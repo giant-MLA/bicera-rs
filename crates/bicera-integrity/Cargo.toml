@@ -1,0 +1,24 @@
+[package]
+name = "bicera-integrity"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "BICERA tournament integrity monitor — fitness-function gaming detection."
+authors.workspace = true
+
+[dependencies]
+bicera-core      = { workspace = true }
+bicera-arena     = { workspace = true }
+bicera-sandbox   = { workspace = true }
+bicera-wetware   = { workspace = true }
+bicera-attacker  = { workspace = true }
+bicera-defender  = { workspace = true }
+serde            = { workspace = true }
+serde_json       = { workspace = true }
+thiserror        = { workspace = true }
+ahash            = { workspace = true }
+indexmap         = { workspace = true }
+tracing          = { workspace = true }
+chrono           = { version = "0.4", default-features = false, features = ["clock", "std"] }

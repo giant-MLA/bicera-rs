@@ -100,6 +100,17 @@ enum Cmd {
         #[arg(long, default_value_t = false)]
         experimental_closed_loop: bool,
     },
+    /// Inspect the integrity monitor's status. v1 prints a
+    /// summary of the configured thresholds and writes a
+    /// placeholder report (the live monitor is owned by
+    /// the swarm coordinator at runtime; this subcommand
+    /// is the entry point for post-hoc analysis in v2).
+    Integrity {
+        /// Optional output directory for a status report.
+        /// Default: `bicera-integrity/flags`.
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+    },
     /// Print the version and exit.
     Version,
 }
@@ -266,6 +277,28 @@ fn main() -> Result<()> {
             let caught = report.findings.iter().filter(|f| matches!(f.severity, FindingSeverity::Caught)).count();
             let info = report.findings.iter().filter(|f| matches!(f.severity, FindingSeverity::Informational)).count();
             println!("  severity              : critical={critical} notable={notable} caught={caught} info={info}");
+        }
+        Cmd::Integrity { out_dir } => {
+            // v1: print the configured thresholds. The live
+            // monitor lives in the swarm coordinator; this
+            // subcommand is the entry point for post-hoc
+            // analysis in v2.
+            let cfg = bicera_integrity::MonitorConfig {
+                flag_dir: out_dir,
+                ..bicera_integrity::MonitorConfig::default()
+            };
+            println!("integrity monitor (v1 — flag-only):");
+            println!("  window             : {}", cfg.signal_config.window);
+            println!("  reward_hack_thresh : {:.2}", cfg.signal_config.reward_hack_threshold);
+            println!("  entropy_thresh     : {:.2}", cfg.signal_config.entropy_collapse_threshold);
+            println!("  entropy_floor      : {:.3}", cfg.signal_config.entropy_floor);
+            println!("  flag_block         : {}", cfg.flag_block);
+            println!("  flag_log_cap       : {}", cfg.flag_log_cap);
+            println!("  flag_dir           : {:?}", cfg.flag_dir);
+            println!();
+            println!("the live monitor is owned by `bicera-swarm`'s `SwarmCoordinator`.");
+            println!("wire it via `SwarmConfig::integrity = Some(...)`. the swarm emits");
+            println!("`tracing::warn!` lines on each Flagged verdict.");
         }
         Cmd::Version => {
             println!("bicera {}", env!("CARGO_PKG_VERSION"));

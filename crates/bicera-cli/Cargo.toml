@@ -19,6 +19,7 @@ bicera-attacker  = { workspace = true }
 bicera-defender  = { workspace = true }
 bicera-arena     = { workspace = true }
 bicera-auditor   = { workspace = true }
+bicera-integrity = { workspace = true }
 bicera-rl        = { workspace = true }
 bicera-swarm     = { workspace = true }
 clap             = { workspace = true }
