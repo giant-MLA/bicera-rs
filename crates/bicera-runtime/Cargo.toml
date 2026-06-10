@@ -1,0 +1,20 @@
+[package]
+name        = "bicera-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "BICERA runtime — gVisor/Firecracker-backed sandbox for real trait execution. Phase 3 design scaffold."
+authors.workspace = true
+
+[dependencies]
+bicera-core      = { workspace = true }
+bicera-sandbox   = { workspace = true }
+serde            = { version = "1.0", features = ["derive"] }
+serde_json       = { workspace = true }
+thiserror        = { workspace = true }
+tracing          = { workspace = true }
+chrono           = { version = "0.4", default-features = false, features = ["clock", "std"] }
+indexmap         = { workspace = true }
+ahash            = { workspace = true }

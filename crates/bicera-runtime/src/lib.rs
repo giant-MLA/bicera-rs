@@ -1,0 +1,73 @@
+//! # BICERA runtime
+//!
+//! The execution layer for **real** trait execution.
+//! Phase 3 of the four-phase plan
+//! (`docs/runtime-sandbox.md`):
+//!
+//! 1. Real tool emission (✅ shipped: `bicera-toolgen`)
+//! 2. Real ML scoring (planned: v2)
+//! 3. **Real execution sandbox** ← this crate
+//! 4. Real CVE / MITRE feeds (planned: v2)
+//!
+//! ## Status
+//!
+//! v0 of this crate is a **scaffold only**. It defines
+//! the configuration, the threat model, and the public
+//! API surface; the actual gVisor / Firecracker
+//! integration is Phase 3.2+. The scaffolding exists
+//! so the dependency direction is correct (other
+//! crates can depend on `bicera-runtime` types
+//! without pulling in the sandbox tech), and so the
+//! configuration can be reviewed *before* the
+//! integration ships.
+//!
+//! ## Safety boundary
+//!
+//! The runtime enforces the safety properties listed
+//! in `SAFETY.md`. The defaults are conservative:
+//!
+//! * No outbound network.
+//! * No inbound network.
+//! * No persistent storage.
+//! * No privileged operations.
+//! * CPU + memory + wall-clock caps.
+//! * Audit log for every syscall.
+//!
+//! The operator may relax individual properties with
+//! explicit flags, but the defaults are mandatory in
+//! the absence of an explicit override.
+//!
+//! ## Sandbox tech
+//!
+//! The integration picks between three backends:
+//!
+//! * **gVisor** (runsc) — preferred. Strong
+//!   syscall-level isolation; userspace kernel
+//!   intercepts every syscall before the host
+//!   kernel sees it.
+//! * **Firecracker** — microVM; stronger
+//!   isolation than gVisor (separate kernel)
+//!   but heavier and slower to start.
+//! * **containerd + seccomp** — fallback for
+//!   environments where neither gVisor nor
+//!   Firecracker is available. Weaker
+//!   isolation; the runtime enforces
+//!   `seccomp` + `apparmor` profiles to
+//!   compensate.
+//!
+//! See `docs/runtime-sandbox.md` for the full
+//! decision matrix.
+
+#![deny(rust_2018_idioms)]
+#![warn(missing_docs)]
+
+pub mod backend;
+pub mod config;
+pub mod threat;
+
+/// The crate's re-exports. The runtime is configured
+/// via [`RuntimeConfig`]; backends are selected via
+/// [`BackendKind`].
+pub use backend::{BackendKind, RuntimeBackend};
+pub use config::{NetworkPolicy, ResourceLimits, RuntimeConfig, StoragePolicy};
+pub use threat::{ThreatModel, ThreatSeverity};
