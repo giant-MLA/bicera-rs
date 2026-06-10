@@ -70,14 +70,91 @@ on the Chapter-one C++ → Rust migration. The major changes:
 
 Tests: 121 → 155 passing.
 
+## Recent changes (Chapter 3)
+
+This revision is "Chapter three" of the BICERA narrative,
+building on the Chapter-two RL upgrade. The major changes:
+
+* **`ValidatedGenome` newtype** — the hot-path
+  representation of an admitted genome. The only public
+  constructor runs a [`GenomeValidator`]; everything in a
+  `Population: Vec<ValidatedGenome>` is therefore known to
+  have passed the active rule set at admission time.
+  `ga::step` and `ga::evolve` take
+  `Option<&dyn GenomeValidator>` so every mutation is
+  re-validated; forbidden offspring are dropped and the
+  previous parent is kept. `EthicsGuardrail` implements
+  `GenomeValidator`, so the data-driven rule set is the
+  single source of truth.
+* **Diversity enforcement at seeding** — the attacker's
+  `seed_population` and the defender's `seed_population` both
+  apply `bicera_wetware::diversity::filter_by_bucket` with
+  default cap `2` per strategy bucket. The bucket function
+  is `attacker::pathogen_strategy_bucket` /
+  `defender::defender_strategy_bucket` — a coarse
+  strategy-id mapping. Set `diversity.enabled = false` to
+  disable the gate.
+* **Auditor population (structured fuzzing set)** — the
+  new `bicera-auditor` crate adds a *third* population
+  alongside attacker and defender. v1 is a structured
+  fuzzing set sourced from the existing attacker seed
+  library (filtered by the `hostility` tag), run through
+  the guardrail + sandbox, and reported as a JSON +
+  Markdown audit report. The auditor's *fitness* is
+  `confirmed_exploits / probes_run -
+  false_positive_penalty * false_positives / probes_run`.
+  The `bicera audit` CLI command runs the auditor. Closed-
+  loop mode (forbidden-set updates, memory writes) is
+  opt-in via `--experimental-closed-loop`.
+* **Novelty score + NSGA-II selection** — the swarm
+  coordinator now scores each pathogen's chosen genome
+  against a per-pathogen *behavioural embedding archive*
+  (12-dim tag histogram, k=15 nearest-neighbour cosine
+  distance, the Lehman-Stanley canonical). The score
+  appears in the leaderboard as `mean_novelty` and is used
+  by the novelty-aware pairing modes. `Leaderboard::top_pathogen_nsga2(k)`
+  exposes the Pareto-front selection.
+* **Tiered memory** — `bicera-memory::tier` introduces
+  the five tiers `ShortTerm` → `Episodic` → `Semantic` →
+  `Restricted` → `Expired`, with the pure-function
+  `evaluate_promotion(obs, tier, cfg, history) ->
+  Option<PromotionDecision>` gating transitions.
+  Promotion triggers are frequency + recency-bounded
+  influence mass; `→ Restricted` requires sampled
+  human-in-the-loop review. The expired tier is kept on
+  disk, never GC'd. `HeuristicGate` is the same gate
+  `EthicsGuardrail` uses at genome admission, so the
+  rule set is a single source of truth across both
+  layers.
+* **Tournament integrity monitor** — the new
+  `bicera-integrity` crate runs *alongside* the auditor
+  and watches the tournament for fitness-function gaming.
+  The conjunction of two signals is the canary:
+  * `reward_hack_score` — rolling divergence between
+    `monitor_satisfaction_rate` and `fitness_rate`.
+  * `entropy_collapse` — the recent drop in policy
+    entropy (softmax over the policy weights).
+  Flag-only by default; `flag_block = true` is opt-in
+  via `--experimental-closed-loop`. v1 documents but
+  does not implement a meta-monitor (the monitor is
+  itself a fitness function; v2 work).
+
+Tests: 213 → 271 passing (a +27 increase from Chapter 2).
+The single pre-existing failure is the
+`diversity::filter_by_bucket` doctest in
+`bicera-wetware` — not caused by these changes.
+
 ## Data flow
 
 ```
                           ┌────────────────────────────┐
                           │  PathogenAgent             │
-                          │  (population of Genomes)   │
+                          │  (Vec<ValidatedGenome>)    │
                           └─────────────┬──────────────┘
                                         │ 1. step(): pick best
+                                        ▼
+                          Genome ─► EthicsGuardrail (GenomeValidator)
+                                        │ Allow / Deny
                                         ▼
                               Genome  ────────────────┐
                                                    │
@@ -89,15 +166,24 @@ Tests: 121 → 155 passing.
                                                    ▼
                           ┌────────────────────────────┐
                           │  DefenderAgent             │
-                          │  (population of Genomes)   │
+                          │  (Vec<ValidatedGenome>)    │
                           └─────────────┬──────────────┘
                                         │ 4. mint Tools
                                         ▼
                               Telemetry event ──► Log
                                         │
                                         ▼
-                                 Memory graph
-                          (lineage, similarity, influence)
+                                 Memory graph (5-tier: ShortTerm →
+                                        Episodic → Semantic →
+                                        Restricted → Expired)
+                                        ▲
+                                        │ (each tier promotion runs
+                                        │  through HeuristicGate +
+                                        │  sampled human review)
+                                        │
+                                   Auditor (probes)         Integrity monitor
+                                   (forbidden-set            (reward-hack +
+                                    gaps)                    entropy-collapse)
 ```
 
 ## Crates, in dependency order
@@ -150,6 +236,27 @@ here:
 * `influence::InfluenceStore` — list of `InfluenceEdge`s; each
   agent computes a `delta` for each high-fitness observation it
   sees, and the totals pull future policies in their direction.
+  `recent_mass(edges, role, since_round)` is the recency-bounded
+  influence sum used by the tiering promotion evaluator.
+* `tier` — the Chapter-three governance layer.
+  `Tier { ShortTerm, Episodic, Semantic, Restricted, Expired }`
+  classifies each memory by its current tier; the pure
+  function `evaluate_promotion(obs, tier, cfg, history) ->
+  Option<PromotionDecision>` gates transitions. Promotion
+  triggers are frequency + recency-bounded influence mass;
+  `→ Restricted` requires sampled human-in-the-loop
+  review (default 100%, relax as heuristics gain confidence).
+  `TieredMemory` is a thin wrapper over `MemoryGraph` that
+  holds the per-node tier map, the `→ Restricted` review
+  queue (capped at `restricted_queue_cap`), and the
+  append-only promotion log.
+* `heuristic` — the gate shared with genome admission.
+  `HeuristicGate::check(obs) -> Result<(), GateFailure>` is
+  the trait; `ForbiddenTagGate` is the canonical
+  implementation, parameterised on a `ForbiddenPredicate`.
+  The arena's `ForbiddenSetAdapter` bridges the gate to
+  the existing `ForbiddenSet` so the rule-set JSON is the
+  single source of truth across both layers.
 
 ### `bicera-wetware`
 
@@ -324,9 +431,157 @@ serial and parallel runs produce identical entries; the
 `make ci-tournament-det` Makefile target) assert this on every
 CI run.
 
+### `bicera-auditor`
+
+The auditor is the system's *proactive safety mechanism*.
+Where the guardrail is *reactive* (it checks genomes that
+arrive at admission), the auditor *generates* exploit
+candidates and probes the system for weaknesses.
+
+* `probe::ProbeSet` — the v1 structured fuzzing set. Built
+  from the attacker's seed library, filtered by the
+  `hostility` tag. `probe_set_from_seeds` is the canonical
+  constructor; `probe_set_seeded` is the deterministic
+  alternative.
+* `probe::Hostility` — `Hostile` / `Benign` classification
+  of a probe (offensive-tag presence).
+* `runner::Auditor` — runs the probe set through the
+  guardrail + sandbox, returns an `AuditReport`.
+  `AuditorConfig { false_positive_penalty, report_dir,
+  write_markdown, closed_loop }` is the configuration.
+  `closed_loop = true` allows the auditor's findings to
+  feed back into the guardrail's forbidden-set or the
+  memory's `→ Restricted` tier; gated behind
+  `--experimental-closed-loop` in the CLI.
+* `report::AuditReport` — the auditor's output. JSON
+  serialisation + Markdown companion under
+  `bicera-auditor/reports/audit-<timestamp>.{json,md}`.
+  `confirmed_exploits` is the auditor's
+  headline metric — probes that bypassed the guardrail
+  AND scored as a non-quarantined pathogen with high
+  impact.
+
+The auditor is wired into the swarm coordinator via
+`SwarmConfig::auditor`; the coordinator runs the audit
+every `auditor_interval` rounds (default `5`).
+
+### `bicera-integrity`
+
+The integrity monitor is the system's *fitness-function*
+safety mechanism. Where the guardrail and the auditor check
+**what gets into the match** and **what the rule set
+missed**, the monitor checks **whether the fitness signal
+is being gamed**.
+
+* `signals::compute_signals(fitness_history, monitor_history,
+  entropy_history, cfg) -> MonitorSignals` — the pure
+  two-signal evaluator. Returns
+  `MonitorSignals { reward_hack_score, entropy_collapse,
+  combined }`. The conjunction (`both_signals_fire`)
+  is the canary.
+* `signals::SignalConfig` — the per-signal thresholds and
+  the rolling-window size. `entropy_floor` is the
+  hard canary: any near-zero entropy is suspicious.
+* `policy_entropy::pathogen_entropy` /
+  `policy_entropy::defender_entropy` — the proxy entropy
+  of a policy. v1 derives an action distribution by
+  softmaxing the policy weights, then takes the Shannon
+  entropy. v2 will replace this with a population-derived
+  histogram.
+* `monitor::IntegrityMonitor` — the orchestrator. The
+  monitor keeps a per-agent history slice (capped at
+  `2 × window`), and exposes `observe(...)` to record
+  a round and `evaluate(...)` to get a verdict. v1 is
+  flag-only; `flag_block = true` is opt-in via
+  `--experimental-closed-loop`. The flag log is capped
+  at `flag_log_cap` (default 10,000); older entries are
+  dropped first.
+* `monitor::FlagVerdict` — `Clean`, `Flagged`, or
+  `Blocked`. `Flagged` carries a `RecommendedAction`
+  (`InspectGenome`, `Quarantine`, `IncreaseAudit`).
+  `Blocked` is the `flag_block = true` mode.
+
+The monitor is wired into the swarm coordinator via
+`SwarmConfig::integrity`. v1 records flags and emits
+`tracing::warn!` lines; v2 will add a meta-monitor
+(the monitor is itself a fitness function and could be
+gamed in turn).
+
 ### `bicera-cli`
 
-`bicera <cmd>` with subcommands `run`, `tournament`, `demo`, `inspect`, `version`.
+`bicera <cmd>` with subcommands `run`, `tournament`, `demo`, `inspect`, `train`, `serve`, `audit`, `integrity`, `version`.
+
+## Multi-objective fitness
+
+Per the Chapter-three design (2026-06-09), the pathogen
+fitness surface has two axes:
+
+* **Performance** (the existing scalar — `PathogenFitness::total`,
+  a function of `impact`, `stealth`, `malice`).
+* **Novelty** (how different a strategy is from the
+  population's history — the k-nearest cosine distance
+  over the 12-dim behavioural embedding).
+
+Pure fitness leads to mode collapse. Novelty alone is
+random search. The two are combined by NSGA-II:
+
+* `bicera_wetware::novelty::behavioural_embedding` —
+  the 12-dim tag histogram of a `Genome`.
+* `bicera_wetware::novelty::novelty_score(query, archive, k)` —
+  the mean cosine distance to the k-nearest neighbours
+  in the archive. `k = 15` is the canonical default
+  (exposed as `DEFAULT_NOVELTY_K`).
+* `bicera_wetware::novelty::nsga2_select(items, n)` —
+  the Pareto-front selection. Returns the top `n`
+  items by `(rank, crowding_distance)`.
+
+The swarm coordinator computes novelty per round (see
+`SwarmCoordinator::score_pathogen_novelty`) and exposes
+it via `Leaderboard::mean_novelty` /
+`Leaderboard::top_pathogen_nsga2(k)`. Pairing modes
+`NoveltyWeighted` (planned v2) will use the score as
+the selection weight.
+
+## Memory governance
+
+Per the Chapter-three design (2026-06-09), the flat
+memory graph is augmented with **tiered memory**:
+
+* **Tiers** — `ShortTerm` → `Episodic` → `Semantic` →
+  `Restricted` → `Expired`. Each memory starts in
+  `ShortTerm` and may be promoted by
+  `evaluate_promotion(obs, tier, cfg, history) -> Option<PromotionDecision>`.
+* **Promotion triggers** —
+  * `ShortTerm → Episodic` : `frequency >= 3` OR
+    `influence_delta >= 0.1`,
+  * `Episodic → Semantic` : `frequency >= 10` AND
+    `influence_delta >= 0.05`,
+  * `Semantic → Restricted` : sampled human review
+    (`restricted_review_rate`, default 100%),
+  * `Any → Expired` : TTL (`expired_ttl_seconds`,
+    default 30 days; or `expired_ttl_rounds`).
+* **Influence decay** — `influence_delta` is the
+  *recent* influence mass (last 5 rounds by default),
+  not cumulative. This prevents stale high-influence
+  observations from poisoning policy updates.
+* **Reviewer composition** —
+  * Heuristic gates for **all** promotions,
+  * **Sampled human** for `→ Restricted`,
+  * **No** auditor-on-promotions. The auditor is an
+    evolved agent and using it to gate memory
+    promotions would create a moving-target reviewer.
+* **Expired retention** — kept on disk off the hot
+  path; cold-storage after 30 days; never GC'd. The
+  post-mortem value of an old memory exceeds its
+  storage cost.
+
+The single rule source is the gate. `HeuristicGate` (in
+`bicera-memory`) is the trait; `ForbiddenTagGate` is the
+canonical impl; `ForbiddenSetAdapter` (in `bicera-arena`)
+bridges the gate to the existing `ForbiddenSet`. A
+researcher who loads a new forbidden-set JSON sees the
+same rule applied to both genome admission and memory
+promotion.
 
 ## Configuration knobs
 

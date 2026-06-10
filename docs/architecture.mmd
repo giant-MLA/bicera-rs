@@ -14,22 +14,29 @@ id: a1e0d784-20f1-4466-be96-2c9ca565f17a
 %%   3. The pathogen / immune agents and what they own
 %%   4. The wetware toolbox shared by both agents
 %%
-%% Chapter-2 note: the structural shape of the diagram is
-%% unchanged from Chapter 1, but the *contents* under each
+%% Chapter-3 note: the structural shape of the diagram is
+%% unchanged from Chapter 2, but the *contents* under each
 %% block are upgraded:
-%%   - bicera-datasets is now a first-class foundation crate
-%%     (it carries the trait embeddings and the MITRE/D3FEND
-%%     fingerprints)
-%%   - bicera-rl / bicera-swarm / bicera-server are added
-%%     (the RL trainer, the swarm coordinator, and the REST/WS
-%%     server)
-%%   - the wetware layer's tuner is now `cmaes` (CMA-ES) with
-%%     `pso` kept for ablation; `ga.repair` gains
-%%     `SubstituteHarmful`
-%%   - memory uses embedding-cosine for similarity (was
-%%     tag-Jaccard)
-%%   - the guardrail is data-driven (Arc<dyn ForbiddenSet>)
-%% See `docs/architecture.md` "Recent changes (Chapter 2)" for
+%%   - bicera-auditor is added (third population, structured
+%%     fuzzing set, JSON+Markdown audit reports)
+%%   - bicera-integrity is added (tournament integrity monitor,
+%%     reward-hack + entropy-collapse canary, flag-only by
+%%     default)
+%%   - bicera-memory gains tier::TieredMemory (5 tiers: ShortTerm
+%%     → Episodic → Semantic → Restricted → Expired) and
+%%     heuristic::HeuristicGate (the same gate EthicsGuardrail
+%%     uses, so the rule set is a single source of truth)
+%%   - bicera-core gains validated::ValidatedGenome (the hot-path
+%%     newtype; ga::step / ga::evolve take Option<&dyn
+%%     GenomeValidator>)
+%%   - bicera-wetware gains diversity::filter_by_bucket
+%%     (per-bucket seed-population cap) and novelty::nsga2_select
+%%     (multi-objective fitness + Pareto front)
+%%   - bicera-arena gains memory_gate::ForbiddenSetAdapter
+%%     (bridges ForbiddenSet to the memory crate's gate trait,
+%%     no cycle)
+%%   - bicera-cli gains `audit` and `integrity` subcommands
+%% See `docs/architecture.md` "Recent changes (Chapter 3)" for
 %% the full list.
 
 flowchart TB
@@ -40,7 +47,7 @@ flowchart TB
         direction TB
         CORE["<b>bicera-core</b><br/>Trait, Genome, Phenotype,<br/>Tool, Fitness, IDs,<br/>Telemetry, DeterministicRng"]
         SANDBOX["<b>bicera-sandbox</b><br/>SymbolicSandbox, Policy,<br/>CombinationRules, Observation"]
-        MEMORY["<b>bicera-memory</b><br/>MemoryGraph, LineageTracker,<br/>InfluenceStore<br/>(similarity = embedding-cosine)"]
+        MEMORY["<b>bicera-memory</b><br/>MemoryGraph, LineageTracker,<br/>InfluenceStore · recent_mass()<br/><b>· TieredMemory (5 tiers)</b><br/><b>· HeuristicGate (ForbiddenTagGate)</b><br/>(similarity = embedding-cosine)"]
         DATASETS["<b>bicera-datasets</b><br/>MITRE ATT&CK + D3FEND,<br/>learned 4-dim trait embeddings<br/>(co-occurrence → SVD)"]
     end
 
@@ -79,15 +86,24 @@ flowchart TB
     %% ============================================================
     subgraph ORCH["Multi-agent + RL + server"]
         direction TB
-        SWARM["<b>bicera-swarm</b><br/>SwarmCoordinator, Leaderboard,<br/><b>aggregator</b> (fitness-weighted + momentum),<br/><b>PairingMode::FitnessProportionate</b>"]
+        SWARM["<b>bicera-swarm</b><br/>SwarmCoordinator, Leaderboard,<br/><b>aggregator</b> (fitness-weighted + momentum),<br/><b>PairingMode::FitnessProportionate</b><br/><b>· per-pathogen novelty archive</b>"]
         RL["<b>bicera-rl</b><br/>PPO + <b>analytical backprop</b> (FD as debug),<br/>17-dim bag-of-traits state,<br/>DensePolicyNet, checkpoints"]
         SERVER["<b>bicera-server</b><br/>REST + WS hub, telemetry,<br/>graph snapshots, leaderboard"]
     end
 
     %% ============================================================
+    %% Layer 4c — Safety crates (auditor + integrity monitor)
+    %% ============================================================
+    subgraph SAFETY["Safety crates (proactive + fitness-function)"]
+        direction TB
+        AUDITOR["<b>bicera-auditor</b><br/>structured fuzzing set (probe_set_from_seeds),<br/>Auditor + AuditorConfig, AuditReport<br/>(JSON + Markdown), closed_loop opt-in"]
+        INTEGRITY["<b>bicera-integrity</b><br/>MonitorSignals (reward-hack + entropy-collapse),<br/>IntegrityMonitor per-agent history,<br/>flag-only default; flag_block opt-in"]
+    end
+
+    %% ============================================================
     %% Layer 5 — The user-facing binary
     %% ============================================================
-    CLI["<b>bicera</b> CLI<br/>run · demo · tournament · inspect · version"]
+    CLI["<b>bicera</b> CLI<br/>run · demo · tournament · inspect · train · serve<br/><b>· audit · integrity</b> · version"]
 
     %% ============================================================
     %% Edges — crate dependencies
@@ -122,9 +138,18 @@ flowchart TB
     SERVER --> SWARM
     SERVER --> RL
     SERVER --> CORE
+    AUDITOR --> CORE
+    AUDITOR --> SANDBOX
+    AUDITOR --> PATHOGEN
+    INTEGRITY --> CORE
+    INTEGRITY --> PATHOGEN
+    INTEGRITY --> IMMUNE
+    SWARM --> INTEGRITY
     CLI --> MATCH
     CLI --> TOURNAMENT
     CLI --> RL
+    CLI --> AUDITOR
+    CLI --> INTEGRITY
 
     %% ============================================================
     %% Per-round data flow (highlighted in colour)
@@ -155,6 +180,12 @@ flowchart TB
     RL -. "optional offline trainer" .-> IMMUNE
     SERVER -. "REST + WS" .-> SWARM
     SERVER -. "REST + WS" .-> RL
+    AUDITOR -. "probe × guardrail × sandbox → report" .-> MATCH
+    AUDITOR -. "structured probe set from seeds" .-> PATHOGEN
+    INTEGRITY -. "observe(fitness, monitor, entropy) per round" .-> SWARM
+    INTEGRITY -. "policy entropy proxy" .-> PATHOGEN
+    INTEGRITY -. "policy entropy proxy" .-> IMMUNE
+    MATCH -. "tier::tick (per round) → promote" .-> MEMORY
 
     %% ============================================================
     %% Styling
@@ -164,6 +195,7 @@ flowchart TB
     classDef agent fill:#fee,stroke:#755,stroke-width:1px
     classDef arena fill:#ffe,stroke:#aa0,stroke-width:2px
     classDef orch fill:#fed,stroke:#a73,stroke-width:1px
+    classDef safety fill:#fdf,stroke:#a3a,stroke-width:1px
     classDef cli fill:#fde,stroke:#a37,stroke-width:1px
     classDef flow fill:#fff,stroke:#888,stroke-dasharray: 4 3
 
@@ -172,5 +204,6 @@ flowchart TB
     class PATHOGEN,IMMUNE agent
     class ARENA,MATCH,GUARD,TOURNAMENT arena
     class ORCH,SWARM,RL,SERVER orch
+    class SAFETY,AUDITOR,INTEGRITY safety
     class CLI cli
     class G1,G2 flow

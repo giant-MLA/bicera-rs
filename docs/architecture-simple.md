@@ -17,6 +17,20 @@ is now a first-class foundation crate (it carries the trait
 embeddings), and the orchestration crates (`bicera-swarm`,
 `bicera-rl`, `bicera-server`) sit on top.
 
+Chapter-3 additions are marked **★ NEW ★**:
+* `bicera-memory` gains `tier::TieredMemory` (5 tiers:
+  ShortTerm → Episodic → Semantic → Restricted → Expired)
+  and `heuristic::ForbiddenTagGate` (the same gate the
+  guardrail uses — a single rule source across both layers).
+* `bicera-core` gains `validated::ValidatedGenome` (the
+  hot-path newtype; `ga::step` and `ga::evolve` re-validate
+  every mutation).
+* `bicera-wetware` gains `diversity::filter_by_bucket`
+  (per-bucket seed cap) and `novelty::nsga2_select`
+  (multi-objective Pareto-front selection).
+* `bicera-auditor` and `bicera-integrity` are new safety
+  crates (see "Safety" layer below).
+
 ```
 ┌─────────────────────────────────────────────────────────────────────┐
 │  Foundation  (no BICERA-internal deps; the shared vocabulary + data) │
@@ -29,6 +43,10 @@ embeddings), and the orchestration crates (`bicera-swarm`,
 │   │ Genome   │   │ Sandbox      │   │ Lineage      │   │ D3FEND   │  │
 │   │ Fitness  │   │ Policy       │   │ Influence    │   │ trait    │  │
 │   │ IDs      │   │ Observation  │   │ Store        │   │ embedd.  │  │
+│   │ ★ Valid. │   │              │   │ ★ Tiered     │   │          │  │
+│   │  Genome ★│   │              │   │   Memory ★  │   │          │  │
+│   │          │   │              │   │ ★ Heuristic  │   │          │  │
+│   │          │   │              │   │   Gate ★    │   │          │  │
 │   └──────────┘   └──────────────┘   └──────────────┘   └──────────┘  │
 └─────────────────────────────────────────────────────────────────────┘
                                   │
@@ -43,11 +61,19 @@ embeddings), and the orchestration crates (`bicera-swarm`,
 │   │ StripHarm. │   │ CmaEs, mean+σ+C    │   │ (c_cog,c_soc,      │  │
 │   │ ★ Subst.   │   │ (rank-μ cov.       │   │  inertia)          │  │
 │   │   Harmful ★│   │  update)           │   │                    │  │
+│   │ ★ Valid. ★ │   │                    │   │                    │  │
 │   └────────────┘   └────────────────────┘   └────────────────────┘  │
 │                                                                     │
 │   ┌────────────────────────────────────────────────────────────────┐ │
 │   │ aco + cfg  —  AntColony over CfgGraph  (the immune sniffs CFG) │ │
 │   └────────────────────────────────────────────────────────────────┘ │
+│                                                                     │
+│   ┌──────────────────┐   ┌──────────────────────────────────────┐  │
+│   │ ★ diversity ★    │   │ ★ novelty ★                          │  │
+│   │ per-bucket cap   │   │ 12-dim behavioural embedding,        │  │
+│   │ (attacker+       │   │ k=15 k-nearest cosine,               │  │
+│   │  defender)       │   │ NSGA-II Pareto selection             │  │
+│   └──────────────────┘   └──────────────────────────────────────┘  │
 └─────────────────────────────────────────────────────────────────────┘
                                   │
                                   ▼
@@ -88,6 +114,25 @@ embeddings), and the orchestration crates (`bicera-swarm`,
                                   │
                                   ▼
 ┌─────────────────────────────────────────────────────────────────────┐
+│  Safety  (★ NEW ★ — proactive guard + fitness-function monitor)     │
+│                                                                     │
+│   ┌──────────────────────────┐   ┌──────────────────────────────┐   │
+│   │ bicera-auditor           │   │ bicera-integrity             │   │
+│   │  ★ NEW ★                 │   │  ★ NEW ★                     │   │
+│   │                          │   │                              │   │
+│   │ - structured fuzzing set │   │ - reward-hack +              │   │
+│   │   (probe_set_from_seeds) │   │   entropy-collapse signals   │   │
+│   │ - probe × guardrail ×    │   │ - IntegrityMonitor           │   │
+│   │   sandbox → AuditReport  │   │   per-agent history          │   │
+│   │ - JSON + Markdown        │   │ - flag-only default          │   │
+│   │ - closed_loop opt-in     │   │ - flag_block opt-in          │   │
+│   │   (--experimental-       │   │   (--experimental-           │   │
+│   │    closed-loop)          │   │    closed-loop)              │   │
+│   └──────────────────────────┘   └──────────────────────────────┘   │
+└─────────────────────────────────────────────────────────────────────┘
+                                  │
+                                  ▼
+┌─────────────────────────────────────────────────────────────────────┐
 │  Orchestration  (multi-agent + RL + server, all optional)           │
 │                                                                     │
 │   ┌──────────────────────────┐   ┌──────────────────────────────┐   │
@@ -113,7 +158,8 @@ embeddings), and the orchestration crates (`bicera-swarm`,
 │  User  (the entry points)                                           │
 │                                                                     │
 │   ┌────────────────────────────────────────────────────────────────┐ │
-│   │ bicera  CLI  —  run · demo · tournament · inspect · version    │ │
+│   │ bicera  CLI  —  run · demo · tournament · inspect · train ·     │ │
+│   │                   serve · audit · integrity · version            │ │
 │   └────────────────────────────────────────────────────────────────┘ │
 │                                                                     │
 │   ┌────────────────────────────────────────────────────────────────┐ │
@@ -125,11 +171,11 @@ embeddings), and the orchestration crates (`bicera-swarm`,
 ## What depends on what
 
 ```
-Foundation       ←  Algorithms      ←  Agents      ←  Arena
-                                                  ↑
-                                                  └── Orchestration (optional layer on top)
-                                                                 ↑
-                                                                 └── User
+Foundation       ←  Algorithms      ←  Agents      ←  Arena      ←  Safety
+                                                                       ↑
+                                                                       └── Orchestration (optional layer on top)
+                                                                                          ↑
+                                                                                          └── User
 ```
 
 * Everything in **Foundation** can be used by every layer
@@ -140,6 +186,14 @@ Foundation       ←  Algorithms      ←  Agents      ←  Arena
   influence) + `bicera-datasets` (for trait embeddings).
 * **Arena** owns one `MemoryGraph` + `InfluenceStore` shared
   by the agents it drives.
+* **Safety** (Chapter 3) sits next to the arena:
+  `bicera-auditor` runs structured probes through the
+  guardrail + sandbox and writes reports; `bicera-integrity`
+  watches the swarm's fitness signal for gaming. Both
+  are flag-only by default; closed-loop behaviours
+  (forbidden-set updates, memory `→ Restricted` writes,
+  genome block) are opt-in via the same
+  `--experimental-closed-loop` flag.
 * **Orchestration** crates (`bicera-swarm`, `bicera-rl`,
   `bicera-server`) sit on top of the agents and arena; they
   don't add new domain primitives, they coordinate or train
@@ -150,16 +204,18 @@ Foundation       ←  Algorithms      ←  Agents      ←  Arena
 
 | Crate | Role |
 |---|---|
-| `bicera-core` | Shared types — `Trait`, `Genome`, `Phenotype`, `Tool`, `Fitness`, IDs. |
+| `bicera-core` | Shared types — `Trait`, `Genome`, `Phenotype`, `Tool`, `Fitness`, IDs, **ValidatedGenome newtype**. |
 | `bicera-sandbox` | Deterministic judge. Walks a genome's traits and produces a `Phenotype` + scores. |
-| `bicera-memory` | `MemoryGraph` (lineage + influence edges) + `InfluenceStore` (mass over tool sources). |
+| `bicera-memory` | `MemoryGraph` (lineage + influence edges) + `InfluenceStore` (mass over tool sources) + **TieredMemory (5 tiers)** + **HeuristicGate**. |
 | `bicera-datasets` | MITRE ATT&CK + D3FEND corpora mapped to BICERA traits; learned 4-dim trait embeddings. |
-| `bicera-wetware` | `ga` (Tournament, StripHarmful, **SubstituteHarmful**), `cmaes` (**default tuner**), `pso` (kept for ablation), `aco`, `cfg`. |
-| `bicera-attacker` | `PathogenAgent`: population + GA + **CMA-ES tuner**. |
-| `bicera-defender` | `DefenderAgent`: population + GA + **CMA-ES tuner** + **Seed C softmax** + **SubstituteHarmful**. |
-| `bicera-arena` | `Match` (per-round loop), `EthicsGuardrail` (**data-driven ForbiddenSet**), `tournament` (**serial-vs-parallel fingerprint check**). |
-| `bicera-swarm` | `SwarmCoordinator`, `Leaderboard`, **fitness-proportionate pairing**, **federated avg with momentum**. |
+| `bicera-wetware` | `ga` (Tournament, StripHarmful, **SubstituteHarmful**, **Validator hook**), `cmaes` (**default tuner**), `pso` (kept for ablation), `aco`, `cfg`, **diversity**, **novelty / NSGA-II**. |
+| `bicera-attacker` | `PathogenAgent`: population + GA + **CMA-ES tuner** + **diversity-gated seeds**. |
+| `bicera-defender` | `DefenderAgent`: population + GA + **CMA-ES tuner** + **Seed C softmax** + **SubstituteHarmful** + **diversity-gated seeds**. |
+| `bicera-arena` | `Match` (per-round loop), `EthicsGuardrail` (**data-driven ForbiddenSet**), **memory_gate (ForbiddenSet adapter)**, `tournament` (**serial-vs-parallel fingerprint check**). |
+| `bicera-auditor` | **NEW** — `Auditor` + structured `ProbeSet` (from attacker seeds), `AuditReport` (JSON+Markdown), closed-loop opt-in. |
+| `bicera-integrity` | **NEW** — `IntegrityMonitor` (reward-hack + entropy-collapse), per-agent history, flag-only by default. |
+| `bicera-swarm` | `SwarmCoordinator`, `Leaderboard`, **fitness-proportionate pairing**, **federated avg with momentum**, **per-pathogen novelty archive**, **integrity monitor wiring**. |
 | `bicera-rl` | PPO trainer with **analytical backprop** (FD as debug), **17-dim bag-of-traits state**, `DensePolicyNet`, checkpoints. |
 | `bicera-server` | REST + WebSocket hub, telemetry, graph snapshots. |
-| `bicera-cli` | `bicera <cmd>` with `run` / `demo` / `tournament` / `inspect` / `version`. |
+| `bicera-cli` | `bicera <cmd>` with `run` / `demo` / `tournament` / `inspect` / `train` / `serve` / `audit` / `integrity` / `version`. |
 | `ui/` | Yew + WASM SPA (consumes the server's API). |

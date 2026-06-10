@@ -83,19 +83,39 @@ defender policies.
 
 | Crate | Purpose |
 |---|---|
-| `bicera-core` | Shared types: `Trait`, `Genome`, `Phenotype`, `Tool`, `Fitness`, IDs, telemetry |
+| `bicera-core` | Shared types: `Trait`, `Genome`, `Phenotype`, `Tool`, `Fitness`, IDs, telemetry, **ValidatedGenome newtype** |
 | `bicera-sandbox` | Deterministic symbolic sandbox + scoring policy + combination rules |
-| `bicera-memory` | Long-term memory graph (lineage, similarity, social influence) |
-| `bicera-wetware` | GA (selection/crossover/mutation/repair), ACO, PSO, symbolic CFG |
-| `bicera-attacker` | `PathogenAgent` — RL-style policy over symbolic traits, PSO-tuned |
-| `bicera-defender` | `DefenderAgent` — CFG analysis + GA-driven repurposing |
-| `bicera-arena` | `Match`, ethics guardrail, telemetry, summary report, tournament runner |
+| `bicera-memory` | Long-term memory graph (lineage, similarity, social influence), **5-tier governance**, **HeuristicGate** |
+| `bicera-wetware` | GA (selection/crossover/mutation/repair, **validator-aware**), ACO, PSO, **CMA-ES**, **diversity**, **novelty / NSGA-II** |
+| `bicera-attacker` | `PathogenAgent` — RL-style policy over symbolic traits, **CMA-ES**-tuned, **diversity-gated seeds** |
+| `bicera-defender` | `DefenderAgent` — CFG analysis + GA-driven repurposing, **diversity-gated seeds** |
+| `bicera-arena` | `Match`, ethics guardrail, telemetry, summary report, tournament runner, **ForbiddenSet adapter** |
+| `bicera-auditor` | **NEW** — structured fuzzing set (third population), JSON+Markdown audit reports, closed-loop opt-in |
+| `bicera-integrity` | **NEW** — tournament integrity monitor (reward-hack + entropy-collapse canary), flag-only by default |
 | `bicera-datasets` | Bundled MITRE ATT&CK + D3FEND technique fingerprints |
 | `bicera-rl` | PPO trainer, envs, policy net, checkpoint save/load |
-| `bicera-swarm` | N×M coordinator, federated averaging, leaderboard |
+| `bicera-swarm` | N×M coordinator, federated averaging, leaderboard, **per-pathogen novelty**, **integrity wiring** |
 | `bicera-server` | Axum REST + WebSocket backend for the web UI |
-| `bicera-cli` | `bicera` binary — `run`, `tournament`, `train`, `serve`, `demo`, `inspect` |
+| `bicera-cli` | `bicera` binary — `run`, `tournament`, `train`, `serve`, `demo`, `inspect`, **`audit`**, **`integrity`** |
 | `ui/` | Yew SPA: dashboard, swarm viewer, memory inspector (fingerprint + force-directed graph), live leaderboard, model list |
+
+## Project status (Chapter 3)
+
+* ✅ **ValidatedGenome** newtype — every hot-path genome is
+  validator-approved; GA re-validates each mutation.
+* ✅ **Diversity** enforcement at seeding — per-bucket cap on
+  attacker and defender seed populations.
+* ✅ **Auditor** population — structured fuzzing set, JSON +
+  Markdown audit reports, `bicera audit` CLI.
+* ✅ **Novelty search** + **NSGA-II** selection — per-pathogen
+  behavioural embedding archive; multi-objective Pareto front
+  exposed via `Leaderboard::top_pathogen_nsga2(k)`.
+* ✅ **Memory tiering** — `ShortTerm` → `Episodic` → `Semantic`
+  → `Restricted` → `Expired` with heuristic-gated + sampled-
+  human promotion review.
+* ✅ **Integrity monitor** — `bicera-integrity` crate with
+  reward-hack + entropy-collapse canary; `bicera integrity`
+  CLI; flag-only by default.
 
 ## Quick start
 
@@ -233,12 +253,16 @@ See `docs/web-ui.md` for the full event protocol and file tree.
 cargo test --workspace
 ```
 
-**118 unit + integration tests** covering the core types, the GA,
-the sandbox scoring, the agents, the arena, the datasets, the PPO
-trainer, the swarm coordinator, the Axum server (in-process), and
-JSON serialisation. The `ui/` crate is tested separately with
-`cargo check --target wasm32-unknown-unknown` (no tests of its own;
-the SPA is hand-validated).
+**271 unit + integration tests** covering the core types
+(`ValidatedGenome`), the GA, the sandbox scoring, the agents,
+the arena (with the new memory-gate adapter), the auditor, the
+tiered memory + heuristic gate, the integrity monitor (signals +
+monitor + policy entropy), the datasets, the PPO trainer, the
+swarm coordinator (with novelty + integrity wiring), the Axum
+server (in-process), and JSON serialisation. The `ui/` crate is
+tested separately with
+`cargo check --target wasm32-unknown-unknown` (no tests of its
+own; the SPA is hand-validated).
 
 ## Safety boundary
 
