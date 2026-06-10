@@ -507,9 +507,67 @@ The monitor is wired into the swarm coordinator via
 (the monitor is itself a fitness function and could be
 gamed in turn).
 
+### `bicera-toolgen`
+
+Real tool emission (Chapter 4 — "making the system
+real"). The defender still evolves symbolic genomes;
+this crate turns the *output* into deployable
+defensive artifacts.
+
+* `classify::classify` — the pure two-stage
+  classifier. First gate: `is_defensive` refuses
+  genomes carrying the offensive tags
+  (`Exfiltration`, `Impact`, `Persistence`,
+  `PrivilegeEscalation`, `LateralMovement`,
+  `CommandAndControl`, `DefensiveEvasion`). Then
+  the format picker votes for the formats that
+  match the genome's traits and the
+  `intended_use.purpose`.
+* `templates::ToolTemplate` — the trait every
+  template implements. `YaraTemplate`,
+  `SigmaTemplate`, `SysmonTemplate`,
+  `BashTemplate` are the four default
+  implementations.
+* `emitter::ToolEmitter` — the orchestrator. Holds
+  the templates, picks the formats via
+  `classify`, renders, and writes to disk when
+  `with_out_dir` is set.
+* `artifact::ToolArtifact` / `artifact::Emission`
+  / `artifact::Manifest` — the output types. The
+  manifest is the run index.
+
+The CLI exposes this via
+`bicera tools --in-path <file> --out-dir <dir> [--stdout]`.
+The input is the canonical `Vec<Tool>` JSON; the
+output is a directory of YARA / Sigma / Sysmon /
+bash files plus a `manifest.json` index.
+
+### `bicera-runtime`
+
+Phase 3 scaffold (real execution sandbox). v0 is
+config + threat model + backend selection only;
+the gVisor / Firecracker integration is the next
+session. See `docs/runtime-sandbox.md` for the
+design spec.
+
+* `config::RuntimeConfig` — the safety
+  properties (network, storage, resource caps,
+  audit log). The default implements the floor
+  in `SAFETY.md`.
+* `config::meets_safety_floor` — the gate.
+* `backend::BackendKind` — gVisor / Firecracker /
+  containerd.
+* `backend::RuntimeBackend` — the trait every
+  backend implements. `NoopBackend` is the test
+  stub.
+* `threat::ThreatModel` — the eight threats the
+  runtime knows about, each with a severity.
+  `Critical` threats are refused; `High` threats
+  are opt-in.
+
 ### `bicera-cli`
 
-`bicera <cmd>` with subcommands `run`, `tournament`, `demo`, `inspect`, `train`, `serve`, `audit`, `integrity`, `version`.
+`bicera <cmd>` with subcommands `run`, `tournament`, `demo`, `inspect`, `train`, `serve`, `audit`, `integrity`, **`tools`**, `version`.
 
 ## Multi-objective fitness
 

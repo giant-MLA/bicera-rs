@@ -92,11 +92,13 @@ defender policies.
 | `bicera-arena` | `Match`, ethics guardrail, telemetry, summary report, tournament runner, **ForbiddenSet adapter** |
 | `bicera-auditor` | **NEW** — structured fuzzing set (third population), JSON+Markdown audit reports, closed-loop opt-in |
 | `bicera-integrity` | **NEW** — tournament integrity monitor (reward-hack + entropy-collapse canary), flag-only by default |
+| `bicera-toolgen` | **NEW** — real tool emission: defender genomes → YARA / Sigma / Sysmon / bash artifacts |
+| `bicera-runtime` | **NEW (Phase 3 scaffold)** — gVisor / Firecracker / containerd execution sandbox config + threat model |
 | `bicera-datasets` | Bundled MITRE ATT&CK + D3FEND technique fingerprints |
 | `bicera-rl` | PPO trainer, envs, policy net, checkpoint save/load |
 | `bicera-swarm` | N×M coordinator, federated averaging, leaderboard, **per-pathogen novelty**, **integrity wiring** |
 | `bicera-server` | Axum REST + WebSocket backend for the web UI |
-| `bicera-cli` | `bicera` binary — `run`, `tournament`, `train`, `serve`, `demo`, `inspect`, **`audit`**, **`integrity`** |
+| `bicera-cli` | `bicera` binary — `run`, `tournament`, `train`, `serve`, `demo`, `inspect`, `audit`, `integrity`, **`tools`** |
 | `ui/` | Yew SPA: dashboard, swarm viewer, memory inspector (fingerprint + force-directed graph), live leaderboard, model list |
 
 ## Project status (Chapter 3)
@@ -116,6 +118,30 @@ defender policies.
 * ✅ **Integrity monitor** — `bicera-integrity` crate with
   reward-hack + entropy-collapse canary; `bicera integrity`
   CLI; flag-only by default.
+
+## Project status (Chapter 4 — "making the system real")
+
+Four-phase plan, documented in
+[`docs/runtime-sandbox.md`](docs/runtime-sandbox.md) and
+[`SAFETY.md`](SAFETY.md):
+
+* ✅ **Phase 1 — Real tool emission.** `bicera-toolgen`
+  crate; defender emits YARA / Sigma / Sysmon / bash
+  artifacts from its evolved genomes. The
+  `classify::is_defensive` gate refuses genomes
+  carrying the offensive tags. `bicera tools
+  --in-path <file> --out-dir <dir>` CLI; 159 defender
+  tools in a 15-round run rendered to 607 valid
+  artifacts in the smoke test.
+* ⏳ **Phase 2 — Real ML scoring.** Replace the
+  hand-crafted `CombinationRules` with learned
+  models. v2 work.
+* ⏳ **Phase 3 — Real execution sandbox.** `bicera-runtime`
+  scaffold: configuration, threat model, backend
+  selection. Actual gVisor / Firecracker integration
+  is the next session. Safety floor in
+  `RuntimeConfig::meets_safety_floor`.
+* ⏳ **Phase 4 — Real CVE / MITRE feeds.** v2 work.
 
 ## Quick start
 
@@ -253,25 +279,67 @@ See `docs/web-ui.md` for the full event protocol and file tree.
 cargo test --workspace
 ```
 
-**271 unit + integration tests** covering the core types
+**321 unit + integration tests** covering the core types
 (`ValidatedGenome`), the GA, the sandbox scoring, the agents,
 the arena (with the new memory-gate adapter), the auditor, the
 tiered memory + heuristic gate, the integrity monitor (signals +
-monitor + policy entropy), the datasets, the PPO trainer, the
-swarm coordinator (with novelty + integrity wiring), the Axum
-server (in-process), and JSON serialisation. The `ui/` crate is
-tested separately with
-`cargo check --target wasm32-unknown-unknown` (no tests of its
-own; the SPA is hand-validated).
+monitor + policy entropy), the **real tool emission (YARA,
+Sigma, Sysmon, bash)**, the **runtime sandbox config +
+threat model**, the datasets, the PPO trainer, the swarm
+coordinator (with novelty + integrity wiring), the Axum
+server (in-process), and JSON serialisation. The `ui/` crate
+is tested separately with
+`cargo check --target wasm32-unknown-unknown` (no tests of
+its own; the SPA is hand-validated).
 
 ## Safety boundary
 
-The current implementation does **not** generate executable malware,
-exploit code, shellcode, persistence logic, or evasion
-implementations. The `Trait` enum is the *only* surface the agents can
-operate on, and every variant is an abstract operation that any
-defensive tool already performs. The ethics guardrail additionally
-denies specific high-risk combinations.
+BICERA is a research framework for the **co-evolution** of
+attack and defence policies. The full safety posture
+lives in [`SAFETY.md`](SAFETY.md); the short version:
+
+* **No network-reachable attack code.** A trait that
+  would dial out to a remote host is refused by the
+  toolgen gate and the execution sandbox.
+* **No working exploit code.** The detection rules
+  the system emits *fire on* exploits; the system
+  does not generate them.
+* **No bypass of security controls on systems you
+  don't own.** The execution sandbox runs against a
+  test target the operator provides.
+* **No privileged operations.** No `setuid`, no
+  `CAP_*`, no raw sockets.
+
+The system is moving through a four-phase plan that
+lifts the *output* layer from symbolic to real
+(detailed in `docs/runtime-sandbox.md`):
+
+1. **Real tool emission** — the defender emits
+   YARA / Sigma / Sysmon / bash artifacts from its
+   evolved genomes. The `bicera-toolgen` crate
+   enforces the defensive gate
+   (`classify::is_defensive` refuses genomes
+   carrying `Exfiltration`, `Impact`,
+   `Persistence`, `PrivilegeEscalation`,
+   `LateralMovement`, `CommandAndControl`, or
+   `DefensiveEvasion`).
+2. **Real ML scoring** — the hand-crafted
+   scoring policy + combination rules are replaced
+   with learned models. v2 work.
+3. **Real execution sandbox** — gVisor / Firecracker
+   with mandatory `no-network` / `no-persistence` /
+   `no-privileged` / `CPU+mem+wall caps` / `audit
+   log`. Phase 3 design doc in
+   `docs/runtime-sandbox.md`.
+4. **Real CVE / MITRE / ATT&CK feeds** — the
+   vocabulary becomes real; the judgement stays
+   symbolic.
+
+The auditor's closed-loop mode (forbidden-set
+updates, memory Restricted promotions) and the
+integrity monitor's `flag_block` mode both remain
+gated behind the `--experimental-closed-loop` flag.
+The default is off.
 
 ## Honest scope notes
 

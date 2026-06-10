@@ -13,6 +13,8 @@ target/
 # `bicera integrity` smoke tests; never committed.
 bicera-auditor/reports/
 bicera-integrity/flags/
+bicera-toolgen/output/
+bicera-runtime/audit/
 
 # Editor backups.
 **/*.rs.bk
