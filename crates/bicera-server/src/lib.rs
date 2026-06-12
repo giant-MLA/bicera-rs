@@ -39,6 +39,7 @@ pub fn router(state: state::AppState) -> Router {
         .route("/api/swarm/:job_id", get(api::swarm::status).delete(api::swarm::cancel))
         .route("/api/swarm/:job_id/leaderboard", get(api::leaderboard::get))
         .route("/api/swarm/:job_id/graph", get(api::graph::get))
+        .route("/api/runtime/status", get(api::runtime::status))
         .route("/api/jobs", get(api::jobs::list))
         .route("/ws", get(api::ws::ws_handler))
         .with_state(state)
@@ -48,6 +49,23 @@ pub fn router(state: state::AppState) -> Router {
 /// listener is shut down.
 pub async fn run(bind: SocketAddr, model_dir: PathBuf, ui_dir: Option<PathBuf>) -> anyhow::Result<()> {
     let state = state::AppState::new(model_dir, ui_dir);
+    let app = router(state);
+    tracing::info!(%bind, "bicera-server listening");
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+/// Server entry point with an explicit runtime config. v0
+/// only plumbs the config into `AppState`; the CLI/server
+/// flag surface for per-flag overrides is Phase 3.5+.
+pub async fn run_with_runtime(
+    bind: SocketAddr,
+    model_dir: PathBuf,
+    ui_dir: Option<PathBuf>,
+    runtime_config: bicera_runtime::RuntimeConfig,
+) -> anyhow::Result<()> {
+    let state = state::AppState::with_runtime(model_dir, ui_dir, runtime_config);
     let app = router(state);
     tracing::info!(%bind, "bicera-server listening");
     let listener = tokio::net::TcpListener::bind(bind).await?;

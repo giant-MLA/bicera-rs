@@ -130,16 +130,33 @@ pub struct AppState {
     pub model_dir: PathBuf,
     /// Directory where the Yew SPA bundle lives (optional).
     pub ui_dir: Option<PathBuf>,
+    /// The runtime config the server was started with.
+    /// Surfaced via `GET /api/runtime/status`. Shared
+    /// immutably (the config is set once at startup).
+    pub runtime_config: Arc<bicera_runtime::RuntimeConfig>,
 }
 
 impl AppState {
-    /// Build a new state with the given model and UI directories.
+    /// Build a new state with the given model and UI directories
+    /// and the default runtime config.
     pub fn new(model_dir: PathBuf, ui_dir: Option<PathBuf>) -> Self {
+        Self::with_runtime(model_dir, ui_dir, bicera_runtime::RuntimeConfig::default())
+    }
+
+    /// Build a new state with an explicit runtime config. Used
+    /// by the binary's `main` to plumb a custom config from
+    /// the CLI flags.
+    pub fn with_runtime(
+        model_dir: PathBuf,
+        ui_dir: Option<PathBuf>,
+        runtime_config: bicera_runtime::RuntimeConfig,
+    ) -> Self {
         Self {
             jobs: Arc::new(Mutex::new(HashMap::new())),
             hub: EventHub::new(1024),
             model_dir,
             ui_dir,
+            runtime_config: Arc::new(runtime_config),
         }
     }
 

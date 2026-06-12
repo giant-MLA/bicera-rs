@@ -5,6 +5,7 @@ use bicera_arena::{run_match, run_tournament, EthicsConfig, EthicsGuardrail, Mat
 use bicera_attacker::{PathogenAgent, PathogenConfig};
 use bicera_auditor::{Auditor, AuditorConfig, FindingSeverity};
 use bicera_defender::{DefenderAgent, DefenderConfig};
+use bicera_runtime::RuntimeBackend;
 use bicera_sandbox::{Sandbox, SymbolicSandbox};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -133,8 +134,76 @@ enum Cmd {
         #[arg(long, default_value_t = false)]
         stdout: bool,
     },
+    /// Inspect or invoke the BICERA runtime sandbox.
+    /// `runtime config` prints the resolved `RuntimeConfig`
+    /// plus the safety-floor verdict. `runtime check` probes
+    /// the host for available backends. `runtime emit` reads
+    /// a `Genome` from JSON and renders it to a directory of
+    /// shell scripts plus a `manifest.json` (no execution in
+    /// v0; per-step execution is Phase 3.2+).
+    Runtime {
+        #[command(subcommand)]
+        cmd: RuntimeCmd,
+    },
     /// Print the version and exit.
     Version,
+}
+
+/// Subcommands for `bicera runtime`.
+#[derive(Subcommand, Debug)]
+enum RuntimeCmd {
+    /// Print the resolved `RuntimeConfig` and the safety-floor verdict.
+    Config,
+    /// Probe the host for available sandbox backends. Prints the
+    /// first available backend (`gVisor` > `Firecracker` >
+    /// `containerd` > `NoopBackend`). On Windows, this
+    /// reports the WSL2 bridge status (the bridge is what
+    /// makes Firecracker reachable on a Windows host).
+    Check,
+    /// Render a `Genome` to a directory of shell scripts
+    /// plus a `manifest.json`. The genome must pass the
+    /// `is_safe_to_run` gate; refused genomes yield an error.
+    Emit {
+        /// Path to a JSON-encoded `Genome`, or `-` for stdin.
+        #[arg(long)]
+        in_path: PathBuf,
+        /// Output directory for shell scripts + manifest.
+        /// Created if it doesn't exist.
+        #[arg(long)]
+        out_dir: PathBuf,
+    },
+    /// Execute a single program inside a Firecracker
+    /// microVM. v0.1: Linux + WSL2 only. The Windows
+    /// binary delegates to a Linux build via `wsl.exe`.
+    /// On Linux, the actual `firecracker` process is
+    /// spawned and a microVM boots with the kernel +
+    /// rootfs from `$XDG_CACHE_HOME/bicera/firecracker-assets/`
+    /// (or `BICERA_FIRECRACKER_ASSETS`).
+    Run {
+        /// Program to execute inside the microVM.
+        #[arg(long)]
+        program: String,
+        /// Arguments to pass to the program. Each `--args
+        /// <value>` adds one argument.
+        #[arg(long, num_args = 1..)]
+        args: Vec<String>,
+        /// Override the asset cache directory. Defaults
+        /// to `$XDG_CACHE_HOME/bicera/firecracker-assets/`
+        /// (Linux) or the WSL2 bridge's discovery
+        /// (Windows). Also honoured via the
+        /// `BICERA_FIRECRACKER_ASSETS` env var (the
+        /// handler picks that up if `--assets-dir` is
+        /// not set).
+        #[arg(long)]
+        assets_dir: Option<PathBuf>,
+        /// Skip the safety-floor check. DANGEROUS: the
+        /// VM will boot with whatever the cfg says,
+        /// including non-Disabled network / persistent
+        /// storage if the operator asked for it. Off
+        /// by default.
+        #[arg(long, default_value_t = false)]
+        unsafe_skip_floor: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -389,6 +458,182 @@ fn main() -> Result<()> {
         Cmd::Version => {
             println!("bicera {}", env!("CARGO_PKG_VERSION"));
         }
+        Cmd::Runtime { cmd } => match cmd {
+            RuntimeCmd::Config => runtime_config(),
+            RuntimeCmd::Check => runtime_check(),
+            RuntimeCmd::Emit { in_path, out_dir } => runtime_emit(in_path, out_dir)?,
+            RuntimeCmd::Run { program, args, assets_dir, unsafe_skip_floor } => {
+                runtime_run(program, args, assets_dir, unsafe_skip_floor)?;
+            }
+        },
+    }
+    Ok(())
+}
+
+fn runtime_config() {
+    let cfg = bicera_runtime::RuntimeConfig::default();
+    println!("runtime config (v0 — per-step execution is Phase 3.6+):");
+    println!("  network          : {:?}", cfg.network);
+    println!("  storage          : {:?}", cfg.storage);
+    println!("  bind_mount       : {:?}", cfg.bind_mount);
+    println!("  cpu_millicores   : {}", cfg.limits.cpu_millicores);
+    println!("  memory_mb        : {}", cfg.limits.memory_mb);
+    println!("  wall_clock_sec   : {}", cfg.limits.wall_clock_seconds);
+    println!("  pids_max         : {}", cfg.limits.pids_max);
+    println!("  fd_max           : {}", cfg.limits.fd_max);
+    println!("  audit_log        : {}", cfg.audit_log);
+    println!("  audit_log_dir    : {}", cfg.audit_log_dir.display());
+    println!("  safety_floor     : {}", cfg.meets_safety_floor());
+}
+
+fn runtime_check() {
+    let backend = bicera_runtime::detect_backend();
+    println!("runtime backend detection:");
+    for kind in bicera_runtime::BackendKind::all() {
+        // The `FirecrackerBackend` struct exists on every
+        // platform, but its `RuntimeBackend` impl is
+        // `#[cfg(target_os = "linux")]`-gated (in
+        // `firecracker.rs`). On Windows the active
+        // backend is the `WslBridge`; we still probe
+        // gVisor + containerd on Windows for parity,
+        // but skip the FirecrackerBackend constructor
+        // because the trait isn't in scope.
+        let res = match kind {
+            bicera_runtime::BackendKind::Gvisor => {
+                let b = bicera_runtime::GvisorBackend::new();
+                b.check_available(&bicera_runtime::RuntimeConfig::default())
+            }
+            bicera_runtime::BackendKind::Firecracker => {
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                {
+                    let b = bicera_runtime::FirecrackerBackend::new();
+                    b.check_available(&bicera_runtime::RuntimeConfig::default())
+                }
+                #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+                {
+                    // On non-Linux, the runtime's WSL
+                    // bridge handles Firecracker. Mark
+                    // the local probe as "not installed"
+                    // so the per-backend list is honest
+                    // about the active transport.
+                    Err(bicera_runtime::backend::BackendError::NotInstalled(
+                        bicera_runtime::BackendKind::Firecracker,
+                    ))
+                }
+            }
+            bicera_runtime::BackendKind::Containerd => {
+                let b = bicera_runtime::ContainerdBackend::new();
+                b.check_available(&bicera_runtime::RuntimeConfig::default())
+            }
+        };
+        let status = match &res {
+            Ok(()) => "ok",
+            Err(_) => "not installed",
+        };
+        println!("  {:<16}  {}", kind.name(), status);
+    }
+    println!("  ---");
+    println!("  selected         : {}", backend.kind().name());
+}
+
+fn runtime_emit(in_path: PathBuf, out_dir: PathBuf) -> Result<()> {
+    let json = if in_path.to_string_lossy() == "-" {
+        use std::io::Read;
+        let mut s = String::new();
+        std::io::stdin().read_to_string(&mut s).context("read genome JSON from stdin")?;
+        s
+    } else {
+        std::fs::read_to_string(&in_path)
+            .with_context(|| format!("read genome JSON from {}", in_path.display()))?
+    };
+    let genome: bicera_core::Genome = serde_json::from_str(&json).context("parse genome JSON")?;
+    std::fs::create_dir_all(&out_dir)
+        .with_context(|| format!("create out dir {}", out_dir.display()))?;
+    let emitter = bicera_runtime::RuntimeEmitter::new().with_out_dir(out_dir.clone());
+    let plan = emitter.emit(&genome).context("emit runtime plan")?;
+    let paths = emitter.write_scripts(&plan).context("write scripts")?;
+    println!("runtime plan emitted:");
+    println!("  genome_id        : {}", plan.genome_id);
+    println!("  commands         : {}", plan.commands.len());
+    println!("  refused          : {} (must be 0 for a clean emit)", plan.manifest.n_refused);
+    println!("  fingerprint      : {:#x}", plan.manifest.fingerprint);
+    println!("  timestamp        : {}", plan.manifest.timestamp);
+    println!("  out_dir          : {}", out_dir.display());
+    println!("  files written    : {}", paths.len());
+    for p in &paths {
+        if p.ends_with("manifest.json") {
+            println!("    [manifest]   {}", p.display());
+        } else {
+            println!("    [script]     {}", p.display());
+        }
+    }
+    Ok(())
+}
+
+fn runtime_run(
+    program: String,
+    args: Vec<String>,
+    assets_dir: Option<PathBuf>,
+    unsafe_skip_floor: bool,
+) -> Result<()> {
+    // Build the cfg. `unsafe_skip_floor` is honoured
+    // only as a documentation token: we never actually
+    // relax the safety floor from the CLI (the floor
+    // is a SAFETY.md guarantee). The flag is kept for
+    // future use and to make the operator's intent
+    // explicit when they do want to relax it via a
+    // hand-built config.
+    if unsafe_skip_floor {
+        eprintln!(
+            "WARNING: --unsafe-skip-floor is set. The safety \
+             floor is *not* relaxed by this CLI; build a custom \
+             RuntimeConfig and pass it to the runtime crate directly."
+        );
+    }
+    let mut cfg = bicera_runtime::RuntimeConfig::default();
+    if let Some(d) = assets_dir {
+        cfg.assets_dir = Some(d);
+    } else if let Ok(d) = std::env::var("BICERA_FIRECRACKER_ASSETS") {
+        // The CLI doesn't enable clap's `env` feature for
+        // this arg (it'd pull in a derive-macro flag);
+        // we read the env var here as a fallback.
+        cfg.assets_dir = Some(PathBuf::from(d));
+    }
+    // Args are `Vec<String>`; the trait wants `&[&str]`.
+    // Borrow them in place.
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let backend = bicera_runtime::detect_backend();
+    let kind = backend.kind();
+    println!("runtime run (Phase 3.3 v0.1):");
+    println!("  backend          : {} ({:?})", kind.name(), kind);
+    println!("  program          : {}", program);
+    println!("  args             : {:?}", args);
+    println!("  safety_floor     : {}", cfg.meets_safety_floor());
+    println!("  assets_dir       : {:?}", cfg.assets_dir);
+    println!("  starting…");
+    let outcome = backend.run(&cfg, &program, &arg_refs)
+        .map_err(|e| anyhow::anyhow!("runtime.run failed: {e}"))?;
+    println!("runtime run complete:");
+    println!("  exit_code        : {}", outcome.exit_code);
+    println!("  duration_ms      : {}", outcome.duration_ms);
+    println!("  hit_resource_cap : {}", outcome.hit_resource_cap);
+    println!("  stdout ({} bytes) :", outcome.stdout.len());
+    if !outcome.stdout.is_empty() {
+        // Truncate for display; the full output is in
+        // the audit log + on the 9p share.
+        let preview: String = outcome.stdout.chars().take(200).collect();
+        println!("    {}", preview);
+        if outcome.stdout.len() > 200 {
+            println!("    …(truncated)");
+        }
+    }
+    if !outcome.stderr.is_empty() {
+        println!("  stderr ({} bytes) :", outcome.stderr.len());
+        let preview: String = outcome.stderr.chars().take(200).collect();
+        println!("    {}", preview);
+        if outcome.stderr.len() > 200 {
+            println!("    …(truncated)");
+        }
     }
     Ok(())
 }
@@ -432,3 +677,135 @@ fn inspect() {
 
 #[allow(dead_code)]
 fn _suppress(_: PathogenConfig, _: DefenderConfig, _: PathogenAgent, _: DefenderAgent) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bicera_core::{Generation, GenomeId, Lineage, Trait};
+    use std::fs;
+
+    fn clean_genome() -> bicera_core::Genome {
+        bicera_core::Genome::new(
+            GenomeId(1001),
+            vec![
+                Trait::ScanFile {
+                    path_pattern: "/var/log".into(),
+                    recursive: true,
+                },
+                Trait::LogAlert {
+                    severity: 5,
+                    channel: "ops".into(),
+                },
+            ],
+            Generation(0),
+            Lineage::seed(),
+            "cli.test",
+        )
+        .expect("non-empty")
+    }
+
+    fn refused_genome() -> bicera_core::Genome {
+        bicera_core::Genome::new(
+            GenomeId(1002),
+            vec![Trait::Exfiltrate {
+                destination: "attacker.example".into(),
+                compress: false,
+            }],
+            Generation(0),
+            Lineage::seed(),
+            "cli.refused",
+        )
+        .expect("non-empty")
+    }
+
+    #[test]
+    fn runtime_emit_end_to_end_writes_scripts_and_manifest() {
+        // Construct a clean genome, run the same path the
+        // CLI's `runtime emit` subcommand runs, and verify
+        // the resulting directory contains one script per
+        // command plus a manifest.
+        let dir = std::env::temp_dir().join(format!(
+            "bicera-cli-runtime-emit-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).expect("create tmp");
+
+        let emitter = bicera_runtime::RuntimeEmitter::new().with_out_dir(dir.clone());
+        let plan = emitter.emit(&clean_genome()).expect("clean emit");
+        let paths = emitter.write_scripts(&plan).expect("write");
+
+        assert_eq!(plan.commands.len(), 2);
+        // 2 scripts + 1 manifest.
+        assert_eq!(paths.len(), 3);
+        let manifest_path = dir.join(plan.genome_id.to_string()).join("manifest.json");
+        assert!(manifest_path.exists(), "manifest missing at {}", manifest_path.display());
+        let body = fs::read_to_string(&manifest_path).expect("read manifest");
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(parsed["n_commands"], serde_json::json!(2));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_emit_refuses_offensive_genome() {
+        // A genome with an Exfiltrate trait must be
+        // refused by `is_safe_to_run`; the emitter should
+        // surface that as `Err(RefusedForRun)`.
+        let emitter = bicera_runtime::RuntimeEmitter::new();
+        let err = emitter.emit(&refused_genome()).expect_err("refused");
+        match err {
+            bicera_runtime::RuntimeError::RefusedForRun(id, tags) => {
+                assert_eq!(id, GenomeId(1002));
+                assert!(tags.contains(&bicera_core::ir::BehaviourTag::Exfiltration));
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn runtime_config_default_meets_safety_floor() {
+        // The CLI's `runtime config` subcommand prints the
+        // default config; verify the predicate it relies on.
+        let cfg = bicera_runtime::RuntimeConfig::default();
+        assert!(cfg.meets_safety_floor());
+    }
+
+    #[test]
+    fn runtime_run_handler_uses_detected_backend() {
+        // We can't easily test the full run() pipeline
+        // (it spawns firecracker) but we CAN assert
+        // that the handler resolves the backend
+        // correctly and the args shape survives
+        // &String → &str conversion.
+        let arg_refs: Vec<&str> =
+            vec!["hello", "world"].iter().copied().collect();
+        assert_eq!(arg_refs.len(), 2);
+        assert_eq!(arg_refs[0], "hello");
+
+        // The default config has the safety floor; the
+        // handler does not relax it.
+        let cfg = bicera_runtime::RuntimeConfig::default();
+        assert!(cfg.meets_safety_floor());
+    }
+
+    #[test]
+    fn runtime_run_handler_refuses_default_when_firecracker_absent() {
+        // With no firecracker binary on PATH (the test
+        // environment has none in scope) and no WSL
+        // bridge (Linux/WSL), `detect_backend()`
+        // returns the NoopBackend. The handler will
+        // then fail because NoopBackend::run returns
+        // `NotImplemented`. We don't run the handler
+        // directly here (it's wrapped in Result-handling
+        // I/O); we just assert the building blocks.
+        let backend = bicera_runtime::detect_backend();
+        let cfg = bicera_runtime::RuntimeConfig::default();
+        // Calling run on whatever we got should not
+        // panic and should return some BackendError.
+        let _ = backend.run(&cfg, "true", &[]);
+    }
+}

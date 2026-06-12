@@ -23,6 +23,29 @@ id: b7c0e1d4-3a8a-4b4f-9b8b-b0d1b4f6c2a1
 %% softmax over top-k influence; similarity in the memory
 %% graph is embedding-cosine.
 %%
+%% Chapter-3 upgrades visible in the diagram: the Safety
+%% namespace is added (bicera-auditor: structured fuzzing
+%% set + JSON/Markdown reports, closed-loop opt-in;
+%% bicera-integrity: reward-hack + entropy-collapse canary,
+%% flag-only by default). The swarm coordinator carries
+%% AuditorConfig and MonitorConfig. The arena gains
+%% ForbiddenSetAdapter (bridges to the memory crate's
+%% HeuristicGate). The memory crate gains TieredMemory
+%% (5 tiers) and HeuristicGate. The core crate gains
+%% ValidatedGenome. The wetware crate gains
+%% diversity::filter_by_bucket and novelty::nsga2_select.
+%%
+%% Chapter-4 upgrades visible in the diagram: the Execution
+%% namespace is added (bicera-toolgen: real tool emission
+%% via classify::is_defensive + ToolEmitter + ToolTemplate;
+%% bicera-runtime: real execution sandbox via
+%% RuntimeConfig + shell::is_safe_to_run + RuntimeEmitter
+%% + concrete GvisorBackend / FirecrackerBackend /
+%% ContainerdBackend). The swarm coordinator carries
+%% runtime: RuntimeConfig. The server exposes
+%% /api/runtime/status. The CLI gains `tools` and
+%% `runtime {config,check,emit}` subcommands.
+%%
 %% Universal-renderer note: this is plain Mermaid class
 %% diagram syntax (Mermaid ≥ 8.7 for namespaces). It does
 %% NOT use `block-beta` or `architecture-beta`, which need
@@ -76,6 +99,22 @@ classDiagram
     }
 
     %% ============================================================
+    %% Safety layer (Chapter 3)
+    %% ============================================================
+    namespace Safety {
+        class auditor["bicera-auditor"]
+        class integrity["bicera-integrity"]
+    }
+
+    %% ============================================================
+    %% Execution layer (Chapter 4 — symbolic → real)
+    %% ============================================================
+    namespace Execution {
+        class toolgen["bicera-toolgen"]
+        class runtime["bicera-runtime"]
+    }
+
+    %% ============================================================
     %% Foundation internals (members per crate)
     %% ============================================================
     bicera_core : Trait
@@ -84,12 +123,15 @@ classDiagram
     bicera_core : Tool
     bicera_core : Fitness
     bicera_core : DeterministicRng
+    bicera_core : ValidatedGenome (newtype)
     bicera_sandbox : Sandbox
     bicera_sandbox : Observation
     bicera_sandbox : Policy
     bicera_memory : MemoryGraph
     bicera_memory : InfluenceStore
     bicera_memory : LineageTracker
+    bicera_memory : TieredMemory (5 tiers)
+    bicera_memory : HeuristicGate (ForbiddenTagGate)
     bicera_datasets : TraitEmbeddings
     bicera_datasets : MITRE, D3FEND corpora
 
@@ -101,6 +143,8 @@ classDiagram
     ga : PointMutation
     ga : StripHarmful
     ga : SubstituteHarmful
+    ga : diversity::filter_by_bucket
+    ga : novelty::nsga2_select
     cmaes : CmaEs
     cmaes : mean + σ + dim×dim C
     cmaes : rank-μ cov update
@@ -132,6 +176,7 @@ classDiagram
     guard : Arc dyn ForbiddenSet
     guard : max_rounds
     guard : max_genome_length
+    guard : ForbiddenSetAdapter (→ memory)
     tournament : run_tournament
     tournament : serial-vs-parallel fingerprint check
 
@@ -142,12 +187,43 @@ classDiagram
     swarm : FitnessProportionate pairing
     swarm : federated avg (fitness-weighted + momentum)
     swarm : Leaderboard
+    swarm : per-pathogen novelty archive
+    swarm : runtime: RuntimeConfig
     rl : PPO + analytical backprop
     rl : 17-dim bag-of-traits state
     rl : DensePolicyNet
     server : REST + WebSocket
     server : graph snapshots
     server : telemetry hub
+    server : /api/runtime/status
+
+    %% ============================================================
+    %% Safety internals
+    %% ============================================================
+    auditor : probe_set_from_seeds
+    auditor : Auditor + AuditorConfig
+    auditor : AuditReport (JSON + Markdown)
+    auditor : closed_loop opt-in
+    integrity : MonitorSignals (reward-hack + entropy-collapse)
+    integrity : IntegrityMonitor (per-agent history)
+    integrity : flag-only default
+    integrity : flag_block opt-in
+
+    %% ============================================================
+    %% Execution internals
+    %% ============================================================
+    toolgen : classify::is_defensive (gate)
+    toolgen : ToolTemplate (Yara / Sigma / Sysmon / bash)
+    toolgen : ToolEmitter + ToolArtifact + Manifest
+    runtime : RuntimeConfig + meets_safety_floor
+    runtime : shell::is_safe_to_run (gate, superset of is_defensive)
+    runtime : shell::Command per Trait
+    runtime : RuntimeEmitter → *.sh + manifest.json
+    runtime : GvisorBackend (probes runsc)
+    runtime : FirecrackerBackend (probe-only stub)
+    runtime : ContainerdBackend (probe-only stub)
+    runtime : detect_backend()
+    runtime : threat::ThreatModel (8 threats × severity)
 
     %% ============================================================
     %% Compile-time dependency edges
@@ -191,12 +267,28 @@ classDiagram
     swarm --> defender
     swarm --> bicera_memory
     swarm --> bicera_core
+    swarm --> integrity
+    swarm --> runtime
     rl --> cmaes
     rl --> pso
     rl --> bicera_core
     server --> swarm
     server --> rl
+    server --> runtime
     server --> bicera_core
+
+    auditor --> pathogen
+    auditor --> bicera_sandbox
+    auditor --> bicera_core
+    integrity --> pathogen
+    integrity --> defender
+    integrity --> bicera_core
+
+    toolgen --> defender
+    toolgen --> bicera_sandbox
+    toolgen --> bicera_core
+    runtime --> bicera_sandbox
+    runtime --> bicera_core
 
     %% ============================================================
     %% Styling — same palette as architecture.mmd
@@ -206,9 +298,13 @@ classDiagram
     cssClass "pathogen,defender" agent
     cssClass "match,guard,tournament" arena
     cssClass "swarm,rl,server" orch
+    cssClass "auditor,integrity" safety
+    cssClass "toolgen,runtime" execution
 
     classDef foundation fill:#eef,stroke:#557,stroke-width:1px
     classDef algo fill:#efe,stroke:#575,stroke-width:1px
     classDef agent fill:#fee,stroke:#755,stroke-width:1px
     classDef arena fill:#ffe,stroke:#aa0,stroke-width:2px
     classDef orch fill:#fed,stroke:#a73,stroke-width:1px
+    classDef safety fill:#fdf,stroke:#a3a,stroke-width:1px
+    classDef execution fill:#dff,stroke:#377,stroke-width:2px

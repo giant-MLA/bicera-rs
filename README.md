@@ -93,12 +93,12 @@ defender policies.
 | `bicera-auditor` | **NEW** — structured fuzzing set (third population), JSON+Markdown audit reports, closed-loop opt-in |
 | `bicera-integrity` | **NEW** — tournament integrity monitor (reward-hack + entropy-collapse canary), flag-only by default |
 | `bicera-toolgen` | **NEW** — real tool emission: defender genomes → YARA / Sigma / Sysmon / bash artifacts |
-| `bicera-runtime` | **NEW (Phase 3 scaffold)** — gVisor / Firecracker / containerd execution sandbox config + threat model |
+| `bicera-runtime` | **NEW (Phase 3.3 in progress)** — gVisor / Firecracker / containerd execution sandbox: config, threat model, **`is_safe_to_run` gate**, **trait → shell registry**, `RuntimeEmitter`, **concrete backends** (`GvisorBackend` probes `runsc`; `FirecrackerBackend` boots a microVM on Linux + x86_64 with API-socket protocol, 9p IPC, SHA-256-verified assets, audit log; containerd is a probe-only stub), **`detect_backend()`**, **`WslBridge` on Windows** |
 | `bicera-datasets` | Bundled MITRE ATT&CK + D3FEND technique fingerprints |
 | `bicera-rl` | PPO trainer, envs, policy net, checkpoint save/load |
-| `bicera-swarm` | N×M coordinator, federated averaging, leaderboard, **per-pathogen novelty**, **integrity wiring** |
-| `bicera-server` | Axum REST + WebSocket backend for the web UI |
-| `bicera-cli` | `bicera` binary — `run`, `tournament`, `train`, `serve`, `demo`, `inspect`, `audit`, `integrity`, **`tools`** |
+| `bicera-swarm` | N×M coordinator, federated averaging, leaderboard, **per-pathogen novelty**, **integrity wiring**, **`runtime: RuntimeConfig`** |
+| `bicera-server` | Axum REST + WebSocket backend for the web UI, **`/api/runtime/status`** |
+| `bicera-cli` | `bicera` binary — `run`, `tournament`, `train`, `serve`, `demo`, `inspect`, `audit`, `integrity`, `tools`, **`runtime {config,check,emit,run}`** |
 | `ui/` | Yew SPA: dashboard, swarm viewer, memory inspector (fingerprint + force-directed graph), live leaderboard, model list |
 
 ## Project status (Chapter 3)
@@ -136,11 +136,36 @@ Four-phase plan, documented in
 * ⏳ **Phase 2 — Real ML scoring.** Replace the
   hand-crafted `CombinationRules` with learned
   models. v2 work.
-* ⏳ **Phase 3 — Real execution sandbox.** `bicera-runtime`
-  scaffold: configuration, threat model, backend
-  selection. Actual gVisor / Firecracker integration
-  is the next session. Safety floor in
+* 🟡 **Phase 3 — Real execution sandbox (in
+  progress).** `bicera-runtime` ships the trait → shell
+  registry, the `RuntimeEmitter` that turns a clean
+  genome into a staging directory of audited `*.sh`
+  scripts plus a `manifest.json`, three concrete
+  backends (`GvisorBackend` with real `runsc` PATH
+  probing, `FirecrackerBackend` and `ContainerdBackend`
+  as probe-only stubs), and the host-side wiring
+  (`SwarmConfig::runtime`, `bicera runtime
+  {config,check,emit,run}` CLI subcommands,
+  `GET /api/runtime/status`). The
+  `is_safe_to_run` gate refuses genomes carrying any
+  of the seven offensive `BehaviourTag`s. Per-step
+  execution in the swarm match loop is the next
+  phase; gVisor `run()` integration is Phase 3.7+.
+  Safety floor still enforced via
   `RuntimeConfig::meets_safety_floor`.
+  **Phase 3.3 in progress.** `FirecrackerBackend::run()`
+  actually boots a microVM on Linux + x86_64 (full
+  API-socket protocol hand-rolled over
+  `std::os::unix::net::UnixStream`; 9p share for
+  host↔guest IPC; SHA-256-verified kernel + rootfs
+  assets; `RunGuard` `Drop` for cleanup; JSON audit
+  log entry per run). On Windows, `WslBridge`
+  (`#[cfg(target_os = "windows")]`) takes the place
+  of `FirecrackerBackend` and spawns `wsl.exe --
+  bash -lc "..."` to host the actual VM. The project
+  should live in the WSL2 VFS (`~/projects/bicera-rs`),
+  not on DrvFs. The maintainer-side rootfs prep
+  is `crates/bicera-runtime/tools/build-rootfs.sh`.
 * ⏳ **Phase 4 — Real CVE / MITRE feeds.** v2 work.
 
 ## Quick start
@@ -163,6 +188,16 @@ cargo run -p bicera-cli -- train --role attacker --episodes 32 --out-dir models
 cargo run -p bicera-server --bin bicera-server -- --bind 0.0.0.0:8080 --model-dir models
 # Or, equivalently:
 cargo run -p bicera-cli -- serve --bind 0.0.0.0:8080 --model-dir models
+
+# Inspect the runtime sandbox config + auto-detect a backend.
+cargo run -p bicera-cli -- runtime config
+cargo run -p bicera-cli -- runtime check
+# Render a genome to a directory of audited shell scripts
+# (the `is_safe_to_run` gate refuses genomes carrying any
+# of the seven offensive `BehaviourTag`s).
+cargo run -p bicera-cli -- runtime emit --in-path <genome.json> --out-dir <dir>
+# Hit the server's runtime endpoint from the same config.
+curl http://localhost:8080/api/runtime/status
 ```
 
 ### Examples
@@ -279,16 +314,19 @@ See `docs/web-ui.md` for the full event protocol and file tree.
 cargo test --workspace
 ```
 
-**321 unit + integration tests** covering the core types
+**364 unit + integration tests** covering the core types
 (`ValidatedGenome`), the GA, the sandbox scoring, the agents,
 the arena (with the new memory-gate adapter), the auditor, the
 tiered memory + heuristic gate, the integrity monitor (signals +
 monitor + policy entropy), the **real tool emission (YARA,
-Sigma, Sysmon, bash)**, the **runtime sandbox config +
-threat model**, the datasets, the PPO trainer, the swarm
-coordinator (with novelty + integrity wiring), the Axum
-server (in-process), and JSON serialisation. The `ui/` crate
-is tested separately with
+Sigma, Sysmon, bash)**, the **runtime sandbox config + threat
+model + trait→shell registry + emitter + concrete backends +
+host-side wiring + WSL2 bridge**, the datasets, the PPO
+trainer, the swarm coordinator (with novelty + integrity +
+`SwarmConfig::runtime` wiring), the Axum server (in-process,
+including `/api/runtime/status`), the CLI (including the
+`runtime {config,check,emit,run}` subcommands), and JSON
+serialisation. The `ui/` crate is tested separately with
 `cargo check --target wasm32-unknown-unknown` (no tests of
 its own; the SPA is hand-validated).
 

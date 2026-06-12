@@ -544,30 +544,144 @@ bash files plus a `manifest.json` index.
 
 ### `bicera-runtime`
 
-Phase 3 scaffold (real execution sandbox). v0 is
-config + threat model + backend selection only;
-the gVisor / Firecracker integration is the next
-session. See `docs/runtime-sandbox.md` for the
-design spec.
+Chapter 4 — Phase 3 of the four-phase plan
+(`docs/runtime-sandbox.md`): the real execution
+sandbox. The trait enum is still the symbolic
+boundary, but the runtime lifts the *judgement*
+out of the symbolic sandbox into a real OS
+process tree (when a backend is wired up). v0
+ships the trait → shell translation layer, three
+concrete backends, and the host-side wiring;
+per-step execution in the swarm match loop and
+the actual gVisor / Firecracker `run()`
+implementations are Phase 3.2+ / 3.6+.
 
 * `config::RuntimeConfig` — the safety
   properties (network, storage, resource caps,
   audit log). The default implements the floor
   in `SAFETY.md`.
 * `config::meets_safety_floor` — the gate.
-* `backend::BackendKind` — gVisor / Firecracker /
-  containerd.
+  Returns `true` only when `network = Disabled`,
+  `storage = Ephemeral`, `audit_log = true`, and
+  all resource caps are positive.
+* `probe::probe_on_path(name) -> Option<PathBuf>` —
+  cross-platform `$PATH` lookup, hand-rolled to
+  avoid pulling in the `which` crate. Splits on
+  the platform separator and respects an explicit
+  suffix (no double-suffix on `name.exe`).
+* `shell::Command` — a typed `{ program, args, env,
+  safety_note, trait_index }` struct emitted by
+  the registry. `to_shell_line()` round-trips to
+  a single POSIX shell line.
+* `shell::is_safe_to_run(&Genome) -> bool` — the
+  per-genome gate. Refuses any genome whose trait
+  set carries a `BehaviourTag` in
+  `FORBIDDEN_FOR_RUN` — the seven offensive tags
+  (`Exfiltration`, `Impact`, `Persistence`,
+  `PrivilegeEscalation`, `LateralMovement`,
+  `CommandAndControl`, `DefensiveEvasion`). This
+  is a superset of `toolgen`'s
+  `classify::is_defensive` because the runtime
+  would *execute* the command, not render it.
+* `shell::shell_for_trait(&Trait, usize) ->
+  Option<Command>` — the per-trait registry. Maps
+  each non-refused `Trait` variant to the shell
+  command the runtime would invoke. Refused
+  variants return `None`.
+* `shell::shell_quote(&str) -> String` — POSIX
+  single-quote escaping; bare alphanumeric paths
+  are passed through unquoted, anything else is
+  single-quoted with the standard `'\''` escape.
+* `emitter::RuntimeEmitter` — the orchestrator.
+  `new()`, `with_out_dir(dir)`,
+  `with_clock(f)`. `emit(&Genome) -> Result<
+  RuntimePlan, RuntimeError>` runs the gate and
+  produces a `RuntimePlan`; `write_scripts(&plan)
+  -> Vec<PathBuf>` writes one `<idx>.sh` per
+  command plus a `manifest.json` to the
+  configured output dir.
+* `emitter::RuntimePlan { genome_id, commands,
+  manifest }` and `emitter::RuntimeManifest {
+  n_commands, n_refused, refused_tags, timestamp,
+  config, fingerprint }` — the output types. The
+  fingerprint is `ahash` over the
+  `to_shell_line()` output, used to deduplicate
+  plans across runs.
+* `emitter::RuntimeError` — `RefusedForRun(
+  GenomeId, Vec<BehaviourTag>)`,
+  `NoOutDir`, `Io`, `Json`.
+* `backend::BackendKind` — `Gvisor`, `Firecracker`,
+  `Containerd` (in preference order).
+* `backend::BackendKind::binary_name` and
+  `::name` — the on-`$PATH` binary and the
+  human-readable name respectively.
 * `backend::RuntimeBackend` — the trait every
-  backend implements. `NoopBackend` is the test
-  stub.
+  backend implements. `kind()`,
+  `check_available(&RuntimeConfig) -> Result<(),
+  BackendError>`, and `run(...) -> Result<
+  RunOutcome, BackendError>` (the v0 default impl
+  returns `NotImplemented`).
+* `backend::GvisorBackend` — Phase 3.2's real
+  probe. `check_available` resolves the
+  configured `runsc` path (or `probe_on_path(
+  "runsc")`) and returns `Ok(())` if the file
+  exists, `BackendError::NotInstalled(Gvisor)`
+  otherwise. `with_explicit_path(p)` pins the
+  binary location for tests and operator
+  overrides.
+* `backend::FirecrackerBackend` and
+  `backend::ContainerdBackend` — probe-only stubs
+  for the Phase 3.3+ and 3.4+ integrations. Same
+  shape as `GvisorBackend`; they probe for
+  `firecracker` and `ctr` respectively. The
+  `run()` method still returns `NotImplemented`.
+* `backend::NoopBackend` — the test stub and the
+  fallback in `detect_backend()`. Always passes
+  `check_available`; `run()` returns
+  `NotImplemented`. Its `kind()` is `Containerd`
+  so the auto-detection prefers a real backend.
+* `backend::detect_backend() -> Box<dyn
+  RuntimeBackend>` — walks the preference order
+  (gVisor → Firecracker → containerd) and returns
+  the first backend whose `check_available`
+  succeeds. Falls through to `NoopBackend` when
+  nothing is installed.
 * `threat::ThreatModel` — the eight threats the
   runtime knows about, each with a severity.
   `Critical` threats are refused; `High` threats
-  are opt-in.
+  are opt-in; `Medium` and `Low` are logged.
+
+The CLI exposes this via
+`bicera runtime {config,check,emit}`. `runtime
+config` prints the resolved config + the
+safety-floor verdict. `runtime check` probes the
+host for available backends and prints the first
+that passes. `runtime emit --in-path <genome.json>
+--out-dir <dir>` writes `<out_dir>/<genome_id>/<
+idx>.sh` per command plus a `manifest.json`. The
+`is_safe_to_run` gate refuses genomes carrying
+any of the seven offensive `BehaviourTag`s with
+an `Err(RefusedForRun(...))`.
+
+The server exposes the runtime config and
+auto-detected backend via
+`GET /api/runtime/status`, returning
+`{ network, storage, audit_log,
+meets_safety_floor, detected_backend,
+detected_backend_kind, audit_log_dir,
+cpu_millicores, memory_mb, wall_clock_seconds }`.
+
+The swarm coordinator carries
+`runtime: RuntimeConfig` on `SwarmConfig` (with
+`#[serde(default)]` for back-compat with older
+TOML/JSON). The coordinator logs the resolved
+config at startup and exposes it via
+`SwarmCoordinator::runtime_config()`. Per-step
+execution in the match loop is Phase 3.6+.
 
 ### `bicera-cli`
 
-`bicera <cmd>` with subcommands `run`, `tournament`, `demo`, `inspect`, `train`, `serve`, `audit`, `integrity`, **`tools`**, `version`.
+`bicera <cmd>` with subcommands `run`, `tournament`, `demo`, `inspect`, `train`, `serve`, `audit`, `integrity`, `tools`, **`runtime`**, `version`.
 
 ## Multi-objective fitness
 

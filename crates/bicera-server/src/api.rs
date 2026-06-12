@@ -691,6 +691,95 @@ pub mod graph {
     }
 }
 
+// -- Runtime --------------------------------------------------------------
+
+/// `GET /api/runtime/status` — surface the active runtime
+/// config plus the auto-detected backend so the web UI can
+/// show "which sandbox would execute this run".
+pub mod runtime {
+    use super::*;
+    use bicera_runtime::{detect_backend, BackendKind, RuntimeConfig};
+    use serde::Serialize;
+
+    /// Response body. Field order is the wire order; values
+    /// are pre-formatted (lowercase, snake_case) so the UI
+    /// doesn't need to re-format.
+    #[derive(Clone, Debug, Serialize)]
+    pub struct StatusResponse {
+        /// `disabled` | `loopback` | `allow_list`.
+        pub network: String,
+        /// `ephemeral` | `bind_mount` | `persistent`.
+        pub storage: String,
+        /// Whether the audit log is mandatory.
+        pub audit_log: bool,
+        /// Whether the config satisfies the safety floor in
+        /// `SAFETY.md`.
+        pub meets_safety_floor: bool,
+        /// The first backend whose `check_available`
+        /// succeeds; the wire value is the human-readable
+        /// `BackendKind::name()`.
+        pub detected_backend: String,
+        /// `BackendKind` serialised to its snake_case tag
+        /// (one of `gvisor`, `firecracker`, `containerd`).
+        /// Distinguishes `NoopBackend` (which has
+        /// `Containerd` kind) from a real `ContainerdBackend`.
+        pub detected_backend_kind: String,
+        /// Configured audit log directory.
+        pub audit_log_dir: String,
+        /// The CPU cap, in millicores.
+        pub cpu_millicores: u32,
+        /// The memory cap, in MB.
+        pub memory_mb: u32,
+        /// The wall-clock cap, in seconds.
+        pub wall_clock_seconds: u32,
+    }
+
+    fn format_kind(k: BackendKind) -> &'static str {
+        match k {
+            BackendKind::Gvisor => "gvisor",
+            BackendKind::Firecracker => "firecracker",
+            BackendKind::Containerd => "containerd",
+        }
+    }
+
+    fn format_network(c: &RuntimeConfig) -> String {
+        match c.network {
+            bicera_runtime::NetworkPolicy::Disabled => "disabled".into(),
+            bicera_runtime::NetworkPolicy::Loopback => "loopback".into(),
+            bicera_runtime::NetworkPolicy::AllowList => "allow_list".into(),
+        }
+    }
+
+    fn format_storage(c: &RuntimeConfig) -> String {
+        match c.storage {
+            bicera_runtime::StoragePolicy::Ephemeral => "ephemeral".into(),
+            bicera_runtime::StoragePolicy::BindMount => "bind_mount".into(),
+            bicera_runtime::StoragePolicy::Persistent => "persistent".into(),
+        }
+    }
+
+    /// The handler. Cheap (one allocation for the auto-
+    /// detected backend, then a JSON serialise).
+    pub async fn status(
+        State(state): State<AppState>,
+    ) -> Result<Json<StatusResponse>, ApiError> {
+        let cfg: &RuntimeConfig = &state.runtime_config;
+        let backend = detect_backend();
+        Ok(Json(StatusResponse {
+            network: format_network(cfg),
+            storage: format_storage(cfg),
+            audit_log: cfg.audit_log,
+            meets_safety_floor: cfg.meets_safety_floor(),
+            detected_backend: backend.kind().name().to_string(),
+            detected_backend_kind: format_kind(backend.kind()).to_string(),
+            audit_log_dir: cfg.audit_log_dir.display().to_string(),
+            cpu_millicores: cfg.limits.cpu_millicores,
+            memory_mb: cfg.limits.memory_mb,
+            wall_clock_seconds: cfg.limits.wall_clock_seconds,
+        }))
+    }
+}
+
 // -- Tests ----------------------------------------------------------------
 
 #[cfg(test)]
@@ -750,6 +839,47 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn runtime_status_endpoint_returns_config() {
+        let state = crate::state::AppState::new(
+            std::path::PathBuf::from("/tmp/bicera-test-models"),
+            None,
+        );
+        let app = crate::router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/runtime/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 8192)
+            .await
+            .expect("body");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&body_bytes).expect("json");
+        // Default RuntimeConfig values.
+        assert_eq!(parsed["network"], serde_json::json!("disabled"));
+        assert_eq!(parsed["storage"], serde_json::json!("ephemeral"));
+        assert_eq!(parsed["audit_log"], serde_json::json!(true));
+        assert_eq!(parsed["meets_safety_floor"], serde_json::json!(true));
+        assert_eq!(parsed["cpu_millicores"], serde_json::json!(1000));
+        assert_eq!(parsed["memory_mb"], serde_json::json!(512));
+        // The auto-detected backend is one of the four
+        // known kinds; the value of `detected_backend` is
+        // the human-readable name.
+        let kind = parsed["detected_backend_kind"]
+            .as_str()
+            .expect("kind string");
+        assert!(
+            matches!(kind, "gvisor" | "firecracker" | "containerd"),
+            "unexpected backend kind: {kind}"
+        );
     }
 }
 

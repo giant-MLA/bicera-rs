@@ -63,11 +63,51 @@
 
 pub mod backend;
 pub mod config;
+pub mod emitter;
+pub mod probe;
+pub mod shell;
 pub mod threat;
+
+// Phase 3.3: the Firecracker `run()` implementation is
+// Linux + x86_64 only (the kernel/rootfs the maintainer
+// builds/publishes target that combo). The Windows side
+// is a separate `WslBridge` that shells to WSL2. Both
+// modules are `#[cfg]`-gated so the runtime compiles
+// cleanly on every host.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod firecracker;
+#[cfg(target_os = "windows")]
+pub mod wsl_bridge;
 
 /// The crate's re-exports. The runtime is configured
 /// via [`RuntimeConfig`]; backends are selected via
-/// [`BackendKind`].
-pub use backend::{BackendKind, RuntimeBackend};
+/// [`BackendKind`]; trait execution goes through the
+/// [`emitter::RuntimeEmitter`] + [`shell::Command`]
+/// pipeline.
+pub use backend::{
+    BackendKind, ContainerdBackend, FirecrackerBackend, GvisorBackend, NoopBackend,
+    RuntimeBackend,
+};
 pub use config::{NetworkPolicy, ResourceLimits, RuntimeConfig, StoragePolicy};
+pub use emitter::{RuntimeEmitter, RuntimeError, RuntimeManifest, RuntimePlan};
+pub use probe::probe_on_path;
+pub use shell::{Command, FORBIDDEN_FOR_RUN, is_safe_to_run, refused_tags, shell_for_trait, shell_quote};
 pub use threat::{ThreatModel, ThreatSeverity};
+
+// Phase 3.3: `detect_backend` is overridden on Windows
+// to return the WSL bridge. On every other platform it
+// walks PATH (gVisor → Firecracker → containerd → Noop)
+// exactly as in v0.
+#[cfg(target_os = "windows")]
+/// Auto-detect the best available backend. On Windows
+/// this returns the [`wsl_bridge::WslBridge`] directly:
+/// the Windows binary becomes a transparent shim that
+/// spawns `wsl.exe -- bash -lc "..."` to host the actual
+/// Firecracker invocation. On every other host the
+/// original PATH-walking logic (re-exported below) is
+/// used.
+pub fn detect_backend() -> Box<dyn RuntimeBackend> {
+    Box::new(wsl_bridge::WslBridge::new())
+}
+#[cfg(not(target_os = "windows"))]
+pub use backend::detect_backend;

@@ -19,6 +19,7 @@ bicera-defender  = { workspace = true }
 bicera-arena     = { workspace = true }
 bicera-rl        = { workspace = true }
 bicera-swarm     = { workspace = true }
+bicera-runtime   = { workspace = true }
 serde            = { workspace = true }
 serde_json       = { workspace = true }
 thiserror        = { workspace = true }

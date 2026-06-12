@@ -83,6 +83,16 @@ pub struct RuntimeConfig {
     /// creates it on first use. Default
     /// `bicera-runtime/audit/`.
     pub audit_log_dir: PathBuf,
+    /// Optional override for the directory where the
+    /// runtime finds (or downloads) the Firecracker
+    /// kernel + rootfs assets. When `None`, the
+    /// runtime uses `$XDG_CACHE_HOME/bicera/firecracker-assets/`
+    /// (Linux) or the WSL bridge path (Windows).
+    /// Phase 3.3. Has no effect on the safety floor
+    /// (assets are a runtime concern, not a security
+    /// boundary).
+    #[serde(default)]
+    pub assets_dir: Option<PathBuf>,
 }
 
 impl Default for RuntimeConfig {
@@ -94,6 +104,7 @@ impl Default for RuntimeConfig {
             limits: ResourceLimits::default(),
             audit_log: true,
             audit_log_dir: PathBuf::from("bicera-runtime/audit"),
+            assets_dir: None,
         }
     }
 }

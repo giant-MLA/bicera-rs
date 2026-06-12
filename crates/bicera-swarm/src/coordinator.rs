@@ -89,6 +89,16 @@ pub struct SwarmConfig {
     /// in the CLI).
     #[serde(default)]
     pub integrity: Option<MonitorConfig>,
+    /// Runtime-sandbox configuration. The coordinator
+    /// surfaces this in its startup log so the operator
+    /// can see which backend would execute each match
+    /// step in Phase 3.6+. Per-step execution is **not**
+    /// wired into the match loop in v0; the field
+    /// exists so `SwarmConfig` carries the runtime
+    /// parameters end-to-end. `#[serde(default)]` keeps
+    /// older TOML/JSON deserialisation working.
+    #[serde(default)]
+    pub runtime: bicera_runtime::RuntimeConfig,
 }
 
 fn default_auditor_interval() -> u32 {
@@ -112,6 +122,7 @@ impl Default for SwarmConfig {
             auditor_interval: 5,
             novelty_k: bicera_wetware::novelty::DEFAULT_NOVELTY_K,
             integrity: None,
+            runtime: bicera_runtime::RuntimeConfig::default(),
         }
     }
 }
@@ -284,6 +295,12 @@ impl SwarmCoordinator {
         }
     }
 
+    /// Accessor for the runtime config so the CLI / server
+    /// can introspect what the swarm would execute.
+    pub fn runtime_config(&self) -> &bicera_runtime::RuntimeConfig {
+        &self.cfg.runtime
+    }
+
     /// Install a per-round observer. The callback fires at the
     /// end of every round with the (1-indexed) round number and
     /// the current leaderboard. `None` disables the observer
@@ -355,6 +372,13 @@ impl SwarmCoordinator {
     /// Run the swarm to completion.
     pub fn run(mut self) -> SwarmOutcome {
         let n_rounds = self.cfg.max_rounds;
+        tracing::info!(
+            rounds = n_rounds,
+            network = ?self.cfg.runtime.network,
+            storage = ?self.cfg.runtime.storage,
+            safety_floor = self.cfg.runtime.meets_safety_floor(),
+            "swarm runtime configured (per-step execution deferred to Phase 3.6+)"
+        );
         for _ in 0..n_rounds {
             self.step();
         }
@@ -860,5 +884,40 @@ mod tests {
         }
         assert_eq!(swarm_a.round(), 4);
         assert_eq!(swarm_b.round(), 4);
+    }
+
+    #[test]
+    fn swarm_config_default_runtime_meets_safety_floor() {
+        // The default `SwarmConfig` carries the runtime's
+        // safety-floor values; the runtime's `meets_safety_floor`
+        // gate must pass on the default.
+        let cfg = SwarmConfig::default();
+        assert!(cfg.runtime.meets_safety_floor());
+    }
+
+    #[test]
+    fn swarm_config_runtime_field_is_back_compatible() {
+        // A SwarmConfig JSON without a `runtime` key must
+        // still deserialise — `#[serde(default)]` on the
+        // field gives us the runtime's `Default` values.
+        let legacy = r#"{
+            "pairing": "round_robin",
+            "max_rounds": 4,
+            "aggregation_interval": 0,
+            "base_seed": 1,
+            "pathogen_configs": {},
+            "defender_configs": {}
+        }"#;
+        let cfg: SwarmConfig = serde_json::from_str(legacy).expect("legacy deserialise");
+        assert_eq!(cfg.max_rounds, 4);
+        assert!(cfg.runtime.meets_safety_floor());
+    }
+
+    #[test]
+    fn swarm_runtime_config_accessible_via_coordinator() {
+        // The accessor surfaces the config the coordinator
+        // would execute against (Phase 3.6+).
+        let swarm = SwarmCoordinator::new(SwarmConfig::default(), ids(2), ids(1));
+        assert!(swarm.runtime_config().meets_safety_floor());
     }
 }

@@ -6,13 +6,15 @@ id: a1e0d784-20f1-4466-be96-2c9ca565f17a
 %% Render with: https://mermaid.live  or any Mermaid renderer.
 %%
 %% This diagram mirrors the ASCII art in `docs/architecture.md` and the
-%% crate map in `README.md`. It is intentionally split into four
+%% crate map in `README.md`. It is intentionally split into five
 %% subgraphs so a single diagram tells the whole story:
 %%
 %%   1. Crate dependency layers (foundation → agents → arena)
 %%   2. The match loop (the only block that mutates state)
 %%   3. The pathogen / immune agents and what they own
 %%   4. The wetware toolbox shared by both agents
+%%   5. The Chapter-4 "making the system real" layer
+%%      (tool emission + execution sandbox)
 %%
 %% Chapter-3 note: the structural shape of the diagram is
 %% unchanged from Chapter 2, but the *contents* under each
@@ -36,8 +38,36 @@ id: a1e0d784-20f1-4466-be96-2c9ca565f17a
 %%     (bridges ForbiddenSet to the memory crate's gate trait,
 %%     no cycle)
 %%   - bicera-cli gains `audit` and `integrity` subcommands
-%% See `docs/architecture.md` "Recent changes (Chapter 3)" for
-%% the full list.
+%%
+%% Chapter-4 note: the diagram is extended with a fifth
+%% subgraph (EXECUTION) covering the two crates that lift the
+%% system out of the symbolic layer:
+%%   - bicera-toolgen is added (real tool emission:
+%%     defender genomes → YARA / Sigma / Sysmon / bash
+%%     artifacts via classify::is_defensive + ToolEmitter
+%%     + ToolTemplate). 159 defender tools in a 15-round
+%%     run rendered to 607 valid artifacts in the smoke
+%%     test.
+%%   - bicera-runtime is added (real execution sandbox:
+%%     gVisor / Firecracker / containerd config +
+%%     threat model + backend selection, plus the
+%%     trait → shell registry (shell::Command +
+%%     is_safe_to_run gate), the RuntimeEmitter that
+%%     renders a clean genome to a directory of audited
+%%     *.sh scripts + manifest.json, three concrete
+%%     backends (GvisorBackend with real `runsc` PATH
+%%     probing; FirecrackerBackend and ContainerdBackend
+%%     as probe-only stubs), and detect_backend()).
+%%   - bicera-swarm gains runtime: RuntimeConfig
+%%     (#[serde(default)] for back-compat) +
+%%     SwarmCoordinator::runtime_config() accessor.
+%%   - bicera-cli gains `tools` and
+%%     `runtime {config,check,emit}` subcommands.
+%%   - bicera-server gains GET /api/runtime/status
+%%     surfacing the active RuntimeConfig + the
+%%     auto-detected backend.
+%% See `docs/architecture.md` "Recent changes" and
+%% `docs/runtime-sandbox.md` for the full Phase 3 design.
 
 flowchart TB
     %% ============================================================
@@ -86,9 +116,9 @@ flowchart TB
     %% ============================================================
     subgraph ORCH["Multi-agent + RL + server"]
         direction TB
-        SWARM["<b>bicera-swarm</b><br/>SwarmCoordinator, Leaderboard,<br/><b>aggregator</b> (fitness-weighted + momentum),<br/><b>PairingMode::FitnessProportionate</b><br/><b>· per-pathogen novelty archive</b>"]
+        SWARM["<b>bicera-swarm</b><br/>SwarmCoordinator, Leaderboard,<br/><b>aggregator</b> (fitness-weighted + momentum),<br/><b>PairingMode::FitnessProportionate</b><br/><b>· per-pathogen novelty archive</b><br/><b>· runtime: RuntimeConfig</b>"]
         RL["<b>bicera-rl</b><br/>PPO + <b>analytical backprop</b> (FD as debug),<br/>17-dim bag-of-traits state,<br/>DensePolicyNet, checkpoints"]
-        SERVER["<b>bicera-server</b><br/>REST + WS hub, telemetry,<br/>graph snapshots, leaderboard"]
+        SERVER["<b>bicera-server</b><br/>REST + WS hub, telemetry,<br/>graph snapshots, leaderboard,<br/><b>/api/runtime/status</b>"]
     end
 
     %% ============================================================
@@ -101,9 +131,18 @@ flowchart TB
     end
 
     %% ============================================================
+    %% Layer 4d — Execution (Chapter 4 — making the system real)
+    %% ============================================================
+    subgraph EXECUTION["<b>Execution</b> (Chapter 4 — symbolic → real)"]
+        direction TB
+        TOOLGEN["<b>bicera-toolgen</b><br/>classify::is_defensive (gate),<br/>ToolTemplate (Yara / Sigma / Sysmon / bash),<br/>ToolEmitter, ToolArtifact,<br/>Manifest index"]
+        RUNTIME["<b>bicera-runtime</b><br/>RuntimeConfig (safety floor),<br/><b>shell::is_safe_to_run</b> (gate),<br/><b>shell::Command</b> per Trait,<br/>RuntimeEmitter → *.sh + manifest.json,<br/><b>GvisorBackend</b> (probes runsc),<br/><b>FirecrackerBackend / ContainerdBackend</b><br/>(probe-only stubs),<br/>detect_backend()"]
+    end
+
+    %% ============================================================
     %% Layer 5 — The user-facing binary
     %% ============================================================
-    CLI["<b>bicera</b> CLI<br/>run · demo · tournament · inspect · train · serve<br/><b>· audit · integrity</b> · version"]
+    CLI["<b>bicera</b> CLI<br/>run · demo · tournament · inspect · train · serve<br/><b>· audit · integrity · tools · runtime</b> · version"]
 
     %% ============================================================
     %% Edges — crate dependencies
@@ -133,11 +172,13 @@ flowchart TB
     SWARM --> PATHOGEN
     SWARM --> IMMUNE
     SWARM --> MEMORY
+    SWARM --> RUNTIME
     RL --> WETWARE
     RL --> CORE
     SERVER --> SWARM
     SERVER --> RL
     SERVER --> CORE
+    SERVER --> RUNTIME
     AUDITOR --> CORE
     AUDITOR --> SANDBOX
     AUDITOR --> PATHOGEN
@@ -145,11 +186,17 @@ flowchart TB
     INTEGRITY --> PATHOGEN
     INTEGRITY --> IMMUNE
     SWARM --> INTEGRITY
+    TOOLGEN --> CORE
+    TOOLGEN --> SANDBOX
+    RUNTIME --> CORE
+    RUNTIME --> SANDBOX
     CLI --> MATCH
     CLI --> TOURNAMENT
     CLI --> RL
     CLI --> AUDITOR
     CLI --> INTEGRITY
+    CLI --> TOOLGEN
+    CLI --> RUNTIME
 
     %% ============================================================
     %% Per-round data flow (highlighted in colour)
@@ -188,6 +235,18 @@ flowchart TB
     MATCH -. "tier::tick (per round) → promote" .-> MEMORY
 
     %% ============================================================
+    %% Chapter-4 data flow: tool emission + execution
+    %% ============================================================
+    IMMUNE -- "5. emit (clean Tool → real artifact)" --> TOOLGEN
+    TOOLGEN -- "YARA / Sigma / Sysmon / bash" --> OUT_ARTIFACTS[("<b>artifacts</b><br/>+ manifest.json")]
+    G1 -. "6a. emit (if is_safe_to_run)" .-> RUNTIME
+    RUNTIME -- "*.sh scripts<br/>+ manifest.json" --> OUT_SCRIPTS[("<b>staging dir</b><br/>(per-genome)")]
+    CLI -- "tools --in-path" --> TOOLGEN
+    CLI -- "runtime emit / config / check" --> RUNTIME
+    SERVER -- "GET /api/runtime/status" --> RUNTIME
+    SWARM -. "runtime: RuntimeConfig<br/>(per-step execution: Phase 3.6+)" .-> RUNTIME
+
+    %% ============================================================
     %% Styling
     %% ============================================================
     classDef foundation fill:#eef,stroke:#557,stroke-width:1px
@@ -196,6 +255,7 @@ flowchart TB
     classDef arena fill:#ffe,stroke:#aa0,stroke-width:2px
     classDef orch fill:#fed,stroke:#a73,stroke-width:1px
     classDef safety fill:#fdf,stroke:#a3a,stroke-width:1px
+    classDef execution fill:#dff,stroke:#377,stroke-width:2px
     classDef cli fill:#fde,stroke:#a37,stroke-width:1px
     classDef flow fill:#fff,stroke:#888,stroke-dasharray: 4 3
 
@@ -205,5 +265,6 @@ flowchart TB
     class ARENA,MATCH,GUARD,TOURNAMENT arena
     class ORCH,SWARM,RL,SERVER orch
     class SAFETY,AUDITOR,INTEGRITY safety
+    class EXECUTION,TOOLGEN,RUNTIME execution
     class CLI cli
-    class G1,G2 flow
+    class G1,G2,OUT_ARTIFACTS,OUT_SCRIPTS flow

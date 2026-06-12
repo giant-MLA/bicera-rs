@@ -18,3 +18,5 @@ tracing          = { workspace = true }
 chrono           = { version = "0.4", default-features = false, features = ["clock", "std"] }
 indexmap         = { workspace = true }
 ahash            = { workspace = true }
+sha2             = "0.10"
+dirs             = "5"
