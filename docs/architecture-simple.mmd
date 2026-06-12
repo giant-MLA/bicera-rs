@@ -41,10 +41,17 @@ id: b7c0e1d4-3a8a-4b4f-9b8b-b0d1b4f6c2a1
 %% bicera-runtime: real execution sandbox via
 %% RuntimeConfig + shell::is_safe_to_run + RuntimeEmitter
 %% + concrete GvisorBackend / FirecrackerBackend /
-%% ContainerdBackend). The swarm coordinator carries
+%% ContainerdBackend, with `FirecrackerBackend::run()`
+%% now booting a real microVM on Linux + x86_64 via a
+%% hand-rolled HTTP/1.1 PUT protocol over
+%% std::os::unix::net::UnixStream + 9p host↔guest IPC;
+%% WslBridge takes the place of FirecrackerBackend on
+%% Windows and spawns `wsl.exe -- bash -lc "..."` to host
+%% the actual VM). The swarm coordinator carries
 %% runtime: RuntimeConfig. The server exposes
 %% /api/runtime/status. The CLI gains `tools` and
-%% `runtime {config,check,emit}` subcommands.
+%% `runtime {config,check,emit,run}` subcommands
+%% (`runtime run` is the new Phase 3.3 entry point).
 %%
 %% Universal-renderer note: this is plain Mermaid class
 %% diagram syntax (Mermaid ≥ 8.7 for namespaces). It does

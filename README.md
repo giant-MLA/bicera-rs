@@ -314,21 +314,25 @@ See `docs/web-ui.md` for the full event protocol and file tree.
 cargo test --workspace
 ```
 
-**364 unit + integration tests** covering the core types
-(`ValidatedGenome`), the GA, the sandbox scoring, the agents,
-the arena (with the new memory-gate adapter), the auditor, the
-tiered memory + heuristic gate, the integrity monitor (signals +
-monitor + policy entropy), the **real tool emission (YARA,
-Sigma, Sysmon, bash)**, the **runtime sandbox config + threat
-model + trait→shell registry + emitter + concrete backends +
-host-side wiring + WSL2 bridge**, the datasets, the PPO
-trainer, the swarm coordinator (with novelty + integrity +
-`SwarmConfig::runtime` wiring), the Axum server (in-process,
-including `/api/runtime/status`), the CLI (including the
-`runtime {config,check,emit,run}` subcommands), and JSON
-serialisation. The `ui/` crate is tested separately with
-`cargo check --target wasm32-unknown-unknown` (no tests of
-its own; the SPA is hand-validated).
+**385 unit + integration tests** (on the WSL/Linux build;
+**101** on the Windows build, where the `firecracker` and
+`wsl_bridge` modules are `#[cfg]`-gated) covering the core
+types (`ValidatedGenome`), the GA, the sandbox scoring, the
+agents, the arena (with the new memory-gate adapter), the
+auditor, the tiered memory + heuristic gate, the integrity
+monitor (signals + monitor + policy entropy), the **real tool
+emission (YARA, Sigma, Sysmon, bash)**, the **runtime sandbox
+config + threat model + trait→shell registry + emitter +
+concrete backends + host-side wiring + WSL2 bridge +
+firecracker microVM execution** (Phase 3.2 + 3.3), the datasets,
+the PPO trainer, the swarm coordinator (with novelty +
+integrity + `SwarmConfig::runtime` wiring), the Axum server
+(in-process, including `/api/runtime/status`), the CLI
+(including the `runtime {config,check,emit,run}`
+subcommands), and JSON serialisation. The `ui/` crate is
+tested separately with `cargo check --target
+wasm32-unknown-unknown` (no tests of its own; the SPA is
+hand-validated).
 
 ## Safety boundary
 

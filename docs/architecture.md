@@ -144,6 +144,79 @@ The single pre-existing failure is the
 `diversity::filter_by_bucket` doctest in
 `bicera-wetware` — not caused by these changes.
 
+## Recent changes (Chapter 4 — "making the system real")
+
+This revision is "Chapter four" of the BICERA narrative,
+building on the Chapter-three governance / integrity work.
+The major changes:
+
+* **Two new crates** — `bicera-toolgen` (real tool
+  emission) and `bicera-runtime` (real execution sandbox).
+  The four-phase plan in `docs/runtime-sandbox.md`
+  progresses through these.
+* **`bicera-toolgen` (Phase 1, ✅)** — `classify::is_defensive`
+  is the gate that refuses genomes carrying any of the
+  seven offensive `BehaviourTag`s. `ToolTemplate` is the
+  trait; `YaraTemplate` / `SigmaTemplate` / `SysmonTemplate` /
+  `BashTemplate` are the four default impls. `ToolEmitter`
+  is the orchestrator. 159 defender tools in a 15-round
+  run rendered to 607 valid artifacts in the smoke test.
+* **`bicera-runtime` (Phase 3.2 + 3.3, 🟡)** — the trait →
+  shell translation layer. `shell::Command` +
+  `is_safe_to_run` + `shell_for_trait` map each non-refused
+  `Trait` to a shell-quoted program+args pair.
+  `RuntimeEmitter` writes the staging dir with a
+  `manifest.json` and an ahash fingerprint. The trait method
+  `run(&self, &RuntimeConfig, &str, &[&str])` is now real
+  on Linux + x86_64: it boots a Firecracker microVM,
+  sets up a 9p host↔guest IPC share, runs the command
+  inside, captures stdout/stderr/exit_code, and writes a
+  JSON audit log line per run. The wire protocol is
+  hand-rolled HTTP/1.1 over `std::os::unix::net::UnixStream`
+  (no new HTTP dep); `RunGuard` ensures the child is killed
+  and the temp share is removed on every `?` path. On
+  Windows, `WslBridge` (a `#[cfg(target_os = "windows")]`
+  `RuntimeBackend` impl) takes the place of
+  `FirecrackerBackend` and spawns `wsl.exe -- bash -lc
+  "..."` to host the actual VM. Asset packaging is
+  download-on-first-use with SHA-256 verification
+  (`crates/bicera-runtime/tools/build-rootfs.sh` builds the
+  published rootfs out of band).
+* **Host-side wiring (✅)** — `SwarmConfig::runtime:
+  RuntimeConfig` (with `#[serde(default)]` for back-compat).
+  `bicera runtime {config,check,emit,run}` CLI subcommands.
+  `GET /api/runtime/status` surfaces the active config +
+  auto-detected backend. The runtime is observable from
+  the swarm, the server, and the CLI in three places.
+* **Architecture diagrams** — `docs/architecture.mmd`
+  (data flow) and `docs/architecture-simple.mmd` (class
+  diagram) both gained the `EXECUTION` namespace (toolgen +
+  runtime) and the data-flow arrows showing the
+  tool-emission + runtime-emit paths. The `bicera-toolgen`
+  crate was missing from the data-flow diagram in Chapter 3;
+  Chapter 4 fixes that.
+
+Tests: 271 → 385 passing (a +114 increase from Chapter 3;
++20 net new from Phase 3.2 + 3.3 alone; the rest is
+pre-existing test hardening). The pre-existing
+`diversity::filter_by_bucket` doctest in `bicera-wetware`
+remains the only failure on the master branch — unrelated
+to these changes.
+
+Honest scope notes:
+* The trait's `run()` is per-`Command` — one microVM per
+  call (~125 ms boot each). A `run_plan` method is
+  Phase 3.6+.
+* `ContainerdBackend::run()` remains a probe-only stub
+  per user direction; containerd integration is a later
+  version.
+* `GvisorBackend::run()` returns `NotImplemented`; the
+  userspace-kernel integration is Phase 3.7+.
+* Per-step execution in the swarm match loop is
+  Phase 3.6+; the swarm already carries
+  `runtime: RuntimeConfig` and logs the resolved config
+  at startup.
+
 ## Data flow
 
 ```
@@ -549,21 +622,26 @@ Chapter 4 — Phase 3 of the four-phase plan
 sandbox. The trait enum is still the symbolic
 boundary, but the runtime lifts the *judgement*
 out of the symbolic sandbox into a real OS
-process tree (when a backend is wired up). v0
-ships the trait → shell translation layer, three
-concrete backends, and the host-side wiring;
-per-step execution in the swarm match loop and
-the actual gVisor / Firecracker `run()`
-implementations are Phase 3.2+ / 3.6+.
+process tree (when a backend is wired up).
+Phase 3.2 (trait → shell + host wiring) and
+Phase 3.3 (real `FirecrackerBackend::run()` +
+WSL2 bridge) are both shipped.
 
-* `config::RuntimeConfig` — the safety
-  properties (network, storage, resource caps,
-  audit log). The default implements the floor
+**Configuration + gates**
+* `config::RuntimeConfig` — the safety properties
+  (network, storage, resource caps, audit log,
+  `assets_dir`). The default implements the floor
   in `SAFETY.md`.
 * `config::meets_safety_floor` — the gate.
   Returns `true` only when `network = Disabled`,
   `storage = Ephemeral`, `audit_log = true`, and
   all resource caps are positive.
+* `threat::ThreatModel` — the eight threats the
+  runtime knows about, each with a severity.
+  `Critical` threats are refused; `High` threats
+  are opt-in; `Medium` and `Low` are logged.
+
+**Trait → shell translation (Phase 3.2)**
 * `probe::probe_on_path(name) -> Option<PathBuf>` —
   cross-platform `$PATH` lookup, hand-rolled to
   avoid pulling in the `which` crate. Splits on
@@ -608,76 +686,160 @@ implementations are Phase 3.2+ / 3.6+.
   `to_shell_line()` output, used to deduplicate
   plans across runs.
 * `emitter::RuntimeError` — `RefusedForRun(
-  GenomeId, Vec<BehaviourTag>)`,
-  `NoOutDir`, `Io`, `Json`.
+  GenomeId, Vec<BehaviourTag>)`, `NoOutDir`, `Io`,
+  `Json`.
+
+**Backends (Phase 3.2 probes; Phase 3.3 Firecracker run)**
 * `backend::BackendKind` — `Gvisor`, `Firecracker`,
-  `Containerd` (in preference order).
-* `backend::BackendKind::binary_name` and
-  `::name` — the on-`$PATH` binary and the
-  human-readable name respectively.
+  `Containerd` (in preference order), with
+  `binary_name()` (the on-`$PATH` binary) and
+  `name()` (the human-readable name).
 * `backend::RuntimeBackend` — the trait every
-  backend implements. `kind()`,
+  backend implements: `kind()`,
   `check_available(&RuntimeConfig) -> Result<(),
   BackendError>`, and `run(...) -> Result<
-  RunOutcome, BackendError>` (the v0 default impl
-  returns `NotImplemented`).
+  RunOutcome, BackendError>` (the trait default
+  for `run` is `NotImplemented`).
+* `backend::BackendError` — `NotInstalled(
+  BackendKind)`, `IncompatibleConfig(String)`,
+  `NotImplemented`, `Io(io::Error)`,
+  `WatchdogTimeout(u32)`, **`Spawn(String)`**,
+  **`ApiSocket(String)`**, **`Asset(String)`**,
+  **`AuditLog(String)`**. The four bolded variants
+  were added in Phase 3.3 for the real
+  `run()` pipeline's failure modes.
 * `backend::GvisorBackend` — Phase 3.2's real
   probe. `check_available` resolves the
-  configured `runsc` path (or `probe_on_path(
-  "runsc")`) and returns `Ok(())` if the file
-  exists, `BackendError::NotInstalled(Gvisor)`
-  otherwise. `with_explicit_path(p)` pins the
-  binary location for tests and operator
-  overrides.
-* `backend::FirecrackerBackend` and
-  `backend::ContainerdBackend` — probe-only stubs
-  for the Phase 3.3+ and 3.4+ integrations. Same
-  shape as `GvisorBackend`; they probe for
-  `firecracker` and `ctr` respectively. The
-  `run()` method still returns `NotImplemented`.
-* `backend::NoopBackend` — the test stub and the
-  fallback in `detect_backend()`. Always passes
-  `check_available`; `run()` returns
+  configured `runsc` path (or
+  `probe_on_path("runsc")`) and returns `Ok(())`
+  if the file exists,
+  `BackendError::NotInstalled(Gvisor)` otherwise.
+  `with_explicit_path(p)` pins the binary
+  location for tests and operator overrides.
+  `run()` still returns `NotImplemented`; the
+  userspace-kernel integration is Phase 3.7+.
+* `backend::FirecrackerBackend` — Phase 3.3's
+  real backend. The Linux-only `run()`
+  implementation lives in
+  `firecracker.rs` (`#[cfg(all(target_os = "linux",
+  target_arch = "x86_64"))]`); the struct is
+  here. On Windows, the `WslBridge` (see below)
+  takes the place of `FirecrackerBackend`.
+* `backend::ContainerdBackend` — probe-only
+  stub for the Phase 3.4+ integration. Same
+  shape as `GvisorBackend`; probes for `ctr`.
+  `run()` still returns `NotImplemented`.
+* `backend::NoopBackend` — the test stub and
+  the fallback in `detect_backend()`. Always
+  passes `check_available`; `run()` returns
   `NotImplemented`. Its `kind()` is `Containerd`
   so the auto-detection prefers a real backend.
 * `backend::detect_backend() -> Box<dyn
   RuntimeBackend>` — walks the preference order
-  (gVisor → Firecracker → containerd) and returns
-  the first backend whose `check_available`
-  succeeds. Falls through to `NoopBackend` when
-  nothing is installed.
-* `threat::ThreatModel` — the eight threats the
-  runtime knows about, each with a severity.
-  `Critical` threats are refused; `High` threats
-  are opt-in; `Medium` and `Low` are logged.
+  (gVisor → Firecracker → containerd) and
+  returns the first backend whose
+  `check_available` succeeds. On Windows, an
+  override returns a `WslBridge` directly
+  (see below); the original walker compiles on
+  every target but skips the `FirecrackerBackend`
+  arm on Windows because its `RuntimeBackend`
+  impl is `#[cfg]`-gated.
 
-The CLI exposes this via
-`bicera runtime {config,check,emit}`. `runtime
-config` prints the resolved config + the
-safety-floor verdict. `runtime check` probes the
-host for available backends and prints the first
-that passes. `runtime emit --in-path <genome.json>
---out-dir <dir>` writes `<out_dir>/<genome_id>/<
-idx>.sh` per command plus a `manifest.json`. The
-`is_safe_to_run` gate refuses genomes carrying
-any of the seven offensive `BehaviourTag`s with
-an `Err(RefusedForRun(...))`.
+**Phase 3.3 — real execution: `firecracker.rs` + `wsl_bridge.rs`**
+* `firecracker::FirecrackerAssets` — the kernel +
+  rootfs + manifest triplet. `discover()` looks
+  in `BICERA_FIRECRACKER_ASSETS` → the XDG cache
+  dir (`$XDG_CACHE_HOME/bicera/firecracker-assets/`)
+  → a `firecracker-assets/` relative to the
+  binary. Each file is verified against the
+  SHA-256 in `manifest.json` before use. The
+  download is **out of band** (maintainer-side
+  via `tools/build-rootfs.sh`); the runtime
+  never hits the network.
+* `firecracker::VmSpec` / `BootSource` / `Drive` /
+  `Fs` — the Firecracker API config we PUT to
+  the API socket. The 9p share `tag` is the
+  literal string `"share"`; the kernel cmdline
+  is `console=ttyS0 reboot=t panic=-1
+  9pnet.virtio=1`; the rootfs is `is_read_only:
+  true`. Unit-tested.
+* `firecracker::wire::put_json` — hand-rolled
+  HTTP/1.1 PUT over
+  `std::os::unix::net::UnixStream`. No new HTTP
+  dep. Tolerates a `BrokenPipe` /
+  `ConnectionAborted` mid-response so the unit
+  tests are race-free.
+* `firecracker::RunGuard` — RAII newtype whose
+  `Drop` kills the firecracker child and
+  `remove_dir_all`s the temp share. Fires on
+  every `?` path so failed runs don't leak KVM
+  fds or temp dirs.
+* `firecracker::write_cmd_share` /
+  `read_share_result` — the 9p IPC. The
+  guest's `/sbin/init` mounts the 9p share at
+  `/etc/bicera/`, runs `cmd.sh` (a `#! /bin/sh`
+  + `set -e` + the program+args line), and
+  captures stdout / stderr / exit_code to
+  files in the share for the host to read.
+* `firecracker::RunAuditEntry` — the JSON
+  audit log row. `run()` writes one per
+  invocation to
+  `cfg.audit_log_dir/<ts>-<id>.json` with the
+  rendered `cmd.sh`, the kernel/rootfs SHA-256,
+  the wall-clock duration, the exit code, the
+  captured stdout/stderr, and the firecracker
+  pid. This is the `SAFETY.md:82` "Mandatory
+  audit log" property.
+* `wsl_bridge::WslBridge` — the
+  `#[cfg(target_os = "windows")]` Windows
+  backend. `check_available` runs
+  `wsl.exe --status` and asserts `Default
+  Version: 2` + `Default Distribution`. `run`
+  spawns `wsl.exe -- bash -lc "..."` to host the
+  actual Firecracker invocation; the project
+  should live in the WSL2 VFS
+  (`~/projects/bicera-rs`), not on DrvFs
+  (`/mnt/c/...`).
+* `tools/build-rootfs.sh` — the maintainer-side
+  script that builds the published rootfs.
+  Downloads Alpine 3.19, replaces `/sbin/init`
+  with the custom init (mounts 9p, runs
+  `cmd.sh`, captures output, `poweroff -f`),
+  packs an ext4 image, downloads the
+  Firecracker-recommended `vmlinux-5.10`,
+  writes a `manifest.json` with both SHA-256s.
+  Linux host with sudo required.
 
-The server exposes the runtime config and
-auto-detected backend via
-`GET /api/runtime/status`, returning
-`{ network, storage, audit_log,
-meets_safety_floor, detected_backend,
-detected_backend_kind, audit_log_dir,
-cpu_millicores, memory_mb, wall_clock_seconds }`.
-
-The swarm coordinator carries
-`runtime: RuntimeConfig` on `SwarmConfig` (with
-`#[serde(default)]` for back-compat with older
-TOML/JSON). The coordinator logs the resolved
-config at startup and exposes it via
-`SwarmCoordinator::runtime_config()`. Per-step
-execution in the match loop is Phase 3.6+.
+**Host-side wiring (Phase 3.2 + 3.5)**
+* The CLI exposes this via
+  `bicera runtime {config,check,emit,run}`.
+  `runtime config` prints the resolved config +
+  the safety-floor verdict. `runtime check`
+  probes the host for available backends (on
+  Windows, reports the WSL2 bridge status,
+  not the host's PATH — firecracker is never on
+  Windows PATH). `runtime emit --in-path
+  <genome.json> --out-dir <dir>` writes
+  `<out_dir>/<genome_id>/<idx>.sh` per command
+  plus a `manifest.json`. `runtime run
+  --program <prog> [--args <a>...]` invokes
+  the real `run()` — on Linux that boots a
+  Firecracker microVM; on Windows the WSL
+  bridge shells to WSL2 to host it.
+* The server exposes the runtime config and
+  auto-detected backend via
+  `GET /api/runtime/status`, returning
+  `{ network, storage, audit_log,
+  meets_safety_floor, detected_backend,
+  detected_backend_kind, audit_log_dir,
+  cpu_millicores, memory_mb, wall_clock_seconds }`.
+* The swarm coordinator carries
+  `runtime: RuntimeConfig` on `SwarmConfig`
+  (with `#[serde(default)]` for back-compat with
+  older TOML/JSON). The coordinator logs the
+  resolved config at startup and exposes it via
+  `SwarmCoordinator::runtime_config()`. Per-step
+  execution in the match loop is Phase 3.6+.
 
 ### `bicera-cli`
 

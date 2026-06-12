@@ -42,32 +42,58 @@ id: a1e0d784-20f1-4466-be96-2c9ca565f17a
 %% Chapter-4 note: the diagram is extended with a fifth
 %% subgraph (EXECUTION) covering the two crates that lift the
 %% system out of the symbolic layer:
+%% Chapter-4 note: the diagram is extended with a fifth
+%% subgraph (EXECUTION) covering the two crates that lift the
+%% system out of the symbolic layer, plus new edges to
+%% the swarm, server, and CLI. The two phases inside
+%% Chapter 4 (3.2 trait→shell + host wiring, 3.3
+%% Firecracker run() + WSL2 bridge) are both shipped.
 %%   - bicera-toolgen is added (real tool emission:
 %%     defender genomes → YARA / Sigma / Sysmon / bash
 %%     artifacts via classify::is_defensive + ToolEmitter
 %%     + ToolTemplate). 159 defender tools in a 15-round
 %%     run rendered to 607 valid artifacts in the smoke
-%%     test.
-%%   - bicera-runtime is added (real execution sandbox:
-%%     gVisor / Firecracker / containerd config +
-%%     threat model + backend selection, plus the
-%%     trait → shell registry (shell::Command +
-%%     is_safe_to_run gate), the RuntimeEmitter that
-%%     renders a clean genome to a directory of audited
-%%     *.sh scripts + manifest.json, three concrete
-%%     backends (GvisorBackend with real `runsc` PATH
-%%     probing; FirecrackerBackend and ContainerdBackend
-%%     as probe-only stubs), and detect_backend()).
+%%     test. Phase 1 of the four-phase plan.
+%%   - bicera-runtime is added (real execution sandbox).
+%%     Phase 3 of the four-phase plan, sub-divided:
+%%     * Phase 3.2: gVisor / Firecracker / containerd
+%%       config + threat model + backend selection,
+%%       the trait → shell registry (shell::Command +
+%%       is_safe_to_run gate covering the 7 offensive
+%%       BehaviourTags), the RuntimeEmitter that
+%%       renders a clean genome to a directory of
+%%       audited *.sh scripts + manifest.json,
+%%       three concrete backends (GvisorBackend with
+%%       real `runsc` PATH probing; FirecrackerBackend
+%%       and ContainerdBackend as probe-only stubs),
+%%       and detect_backend().
+%%     * Phase 3.3: real `FirecrackerBackend::run()`.
+%%       Hand-rolled HTTP/1.1 PUT over
+%%       std::os::unix::net::UnixStream (no new HTTP
+%%       dep). 9p share for host↔guest IPC, custom
+%%       /sbin/init in the Alpine rootfs, SHA-256-
+%%       verified kernel + rootfs assets (downloaded
+%%       out of band by the maintainer-side
+%%       tools/build-rootfs.sh), RunGuard Drop for
+%%       cleanup, JSON audit log entry per run. On
+%%       Windows, WslBridge (`#[cfg(target_os =
+%%       "windows")]`) takes the place of
+%%       FirecrackerBackend and spawns `wsl.exe --
+%%       bash -lc "..."` to host the actual VM.
 %%   - bicera-swarm gains runtime: RuntimeConfig
 %%     (#[serde(default)] for back-compat) +
 %%     SwarmCoordinator::runtime_config() accessor.
 %%   - bicera-cli gains `tools` and
-%%     `runtime {config,check,emit}` subcommands.
+%%     `runtime {config,check,emit,run}` subcommands.
+%%     The `runtime run` subcommand routes through
+%%     detect_backend() so the Windows binary uses
+%%     the WSL bridge transparently.
 %%   - bicera-server gains GET /api/runtime/status
 %%     surfacing the active RuntimeConfig + the
 %%     auto-detected backend.
-%% See `docs/architecture.md` "Recent changes" and
-%% `docs/runtime-sandbox.md` for the full Phase 3 design.
+%% See `docs/architecture.md` "Recent changes (Chapter 4)"
+%% and `docs/runtime-sandbox.md` for the full Phase 3
+%% design.
 
 flowchart TB
     %% ============================================================
