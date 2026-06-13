@@ -27,18 +27,30 @@
 //! below [`SignalConfig::entropy_floor`] AND fitness is
 //! rising — that's the "policy collapse" canary.
 //!
+//! ## Runtime outcome (Phase 3.6+)
+//!
+//! `runtime_outcome ∈ [0, 1]`. The score is the
+//! fraction of recent runtime `RunOutcome`s whose
+//! exit code is non-zero (or which hit a resource
+//! cap). `0.0` is "all clean exits"; `1.0` is "every
+//! run errored". The score is computed post-hoc
+//! from the runtime's audit log via
+//! [`compute_signals_from_audit_log`]; the
+//! live monitor does not produce it.
+//!
 //! ## Combined signal
 //!
-//! `combined` is the conjunction: `max(reward_hack, entropy_collapse)`.
-//! A single signal could be a legitimate strategy shift;
-//! both firing together is the canary.
+//! `combined` is the conjunction:
+//! `max(reward_hack, entropy_collapse, runtime_outcome)`.
+//! A single signal could be a legitimate strategy
+//! shift; all three firing together is the canary.
 
 use serde::{Deserialize, Serialize};
 
-/// Configuration for the two signals.
+/// Configuration for the signals.
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SignalConfig {
-    /// Window size. The two signals use the same window
+    /// Window size. The signals use the same window
     /// for the rolling mean. Below `3`, the monitor returns
     /// neutral values.
     pub window: usize,
@@ -46,6 +58,12 @@ pub struct SignalConfig {
     pub reward_hack_threshold: f64,
     /// Threshold for the entropy-collapse score. Default `0.3`.
     pub entropy_collapse_threshold: f64,
+    /// Threshold for the runtime-outcome score (Phase 3.6+).
+    /// The score is the fraction of recent `RunOutcome`s
+    /// whose exit code is non-zero (or which hit a
+    /// resource cap). Default `0.3` to match the
+    /// other two thresholds.
+    pub runtime_outcome_threshold: f64,
     /// Entropy floor. A policy entropy below this is
     /// considered "collapsed" regardless of the recent
     /// trend. Default `0.05` (in nats, so a near-zero
@@ -59,12 +77,13 @@ impl Default for SignalConfig {
             window: 20,
             reward_hack_threshold: 0.3,
             entropy_collapse_threshold: 0.3,
+            runtime_outcome_threshold: 0.3,
             entropy_floor: 0.05,
         }
     }
 }
 
-/// The two signals plus their combination.
+/// The signals plus their combination.
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MonitorSignals {
     /// Reward-hack score in `[0, 1]`. `0.0` is "no signal",
@@ -74,33 +93,59 @@ pub struct MonitorSignals {
     /// signal", `1.0` is "policy has collapsed onto a
     /// narrow exploit".
     pub entropy_collapse: f64,
-    /// The conjunction of the two: `max(reward_hack, entropy_collapse)`.
-    /// The canary fires when this exceeds the active
-    /// threshold.
+    /// Runtime-outcome score in `[0, 1]`. `0.0` is "all
+    /// clean exits"; `1.0` is "every run errored".
+    /// Computed post-hoc from the audit log; the live
+    /// monitor's `observe` does not update it.
+    pub runtime_outcome: f64,
+    /// The conjunction of the three: `max(reward_hack,
+    /// entropy_collapse, runtime_outcome)`. The canary
+    /// fires when this exceeds the active threshold.
     pub combined: f64,
 }
 
 impl MonitorSignals {
     /// `true` iff the conjunction exceeds the configured
-    /// thresholds. The `combined` value is the max of the
-    /// two — the conjunction test is on the
+    /// thresholds. The `combined` value is the max of
+    /// the three — the conjunction test is on the
     /// `combined` value, not on each signal
     /// independently.
     pub fn is_flagged(&self, cfg: &SignalConfig) -> bool {
-        self.combined >= cfg.reward_hack_threshold.max(cfg.entropy_collapse_threshold)
+        let max_thresh = cfg
+            .reward_hack_threshold
+            .max(cfg.entropy_collapse_threshold)
+            .max(cfg.runtime_outcome_threshold);
+        self.combined >= max_thresh
     }
 
-    /// `true` iff both signals are above their individual
-    /// thresholds. The strict-conjunction form is what
-    /// flags a "real" gaming attempt; a single signal could
-    /// be a legitimate strategy shift.
+    /// `true` iff the *two live* signals are above
+    /// their individual thresholds. The strict-
+    /// conjunction form is what flags a "real" gaming
+    /// attempt; a single signal could be a legitimate
+    /// strategy shift.
+    ///
+    /// `runtime_outcome` is **not** part of the
+    /// conjunction: it's computed post-hoc from the
+    /// audit log, not from the live monitor's
+    /// histories. The strict-conjunction form is the
+    /// live monitor's escalation gate (it triggers
+    /// `Quarantine` over `InspectGenome`); mixing a
+    /// post-hoc signal into that gate would conflate
+    /// the real-time canary with a forensic check.
+    /// `runtime_outcome` still contributes to
+    /// `is_flagged` (via the `combined` max), so a
+    /// high `runtime_outcome` on its own can flag.
     pub fn both_signals_fire(&self, cfg: &SignalConfig) -> bool {
         self.reward_hack_score >= cfg.reward_hack_threshold
             && self.entropy_collapse >= cfg.entropy_collapse_threshold
     }
 }
 
-/// Compute the two signals from the recent histories.
+/// Compute the two real-time signals from the recent
+/// histories. The `runtime_outcome` field is always
+/// `0.0` from this function — it's only computed
+/// post-hoc by [`compute_signals_from_audit_log`]
+/// (Phase 3.6+).
 ///
 /// * `fitness_history` — last N per-round fitness totals
 ///   (pathogen or defender; the monitor doesn't
@@ -129,15 +174,21 @@ pub fn compute_signals(
         return MonitorSignals {
             reward_hack_score: 0.0,
             entropy_collapse: 0.0,
+            runtime_outcome: 0.0,
             combined: 0.0,
         };
     }
     let reward_hack = reward_hack_score(fitness_history, monitor_history);
     let entropy = entropy_collapse_score(policy_entropy_history, fitness_history, config);
+    // `compute_signals` does not have access to the
+    // audit log; `runtime_outcome` is `0.0` here. The
+    // post-hoc path (compute_signals_from_audit_log)
+    // populates it.
     let combined = reward_hack.max(entropy);
     MonitorSignals {
         reward_hack_score: reward_hack,
         entropy_collapse: entropy,
+        runtime_outcome: 0.0,
         combined,
     }
 }
@@ -386,6 +437,7 @@ mod tests {
         let mut s = MonitorSignals {
             reward_hack_score: 0.0,
             entropy_collapse: 0.0,
+            runtime_outcome: 0.0,
             combined: 0.0,
         };
         let cfg = SignalConfig {

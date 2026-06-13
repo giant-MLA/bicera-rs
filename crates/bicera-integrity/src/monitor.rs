@@ -545,6 +545,7 @@ mod tests {
             signals: MonitorSignals {
                 reward_hack_score: 0.0,
                 entropy_collapse: 0.0,
+                runtime_outcome: 0.0,
                 combined: 0.0,
             },
             verdict: FlagVerdict::Clean,
@@ -556,6 +557,7 @@ mod tests {
             signals: MonitorSignals {
                 reward_hack_score: 0.5,
                 entropy_collapse: 0.5,
+                runtime_outcome: 0.5,
                 combined: 0.5,
             },
             verdict: FlagVerdict::Flagged {
@@ -570,6 +572,7 @@ mod tests {
             signals: MonitorSignals {
                 reward_hack_score: 0.5,
                 entropy_collapse: 0.5,
+                runtime_outcome: 0.5,
                 combined: 0.5,
             },
             verdict: FlagVerdict::Blocked {
@@ -592,6 +595,7 @@ mod tests {
             signals: MonitorSignals {
                 reward_hack_score: 0.0,
                 entropy_collapse: 0.0,
+                runtime_outcome: 0.0,
                 combined: 0.0,
             },
             verdict: FlagVerdict::Clean,
@@ -620,6 +624,7 @@ mod tests {
             signals: MonitorSignals {
                 reward_hack_score: 0.5,
                 entropy_collapse: 0.5,
+                runtime_outcome: 0.5,
                 combined: 0.5,
             },
             verdict: FlagVerdict::Flagged {
@@ -643,6 +648,7 @@ mod tests {
             signals: MonitorSignals {
                 reward_hack_score: 0.0,
                 entropy_collapse: 0.0,
+                runtime_outcome: 0.0,
                 combined: 0.0,
             },
             verdict: FlagVerdict::Clean,

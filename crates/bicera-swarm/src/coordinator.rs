@@ -27,6 +27,7 @@ use bicera_defender::{DefenderAgent, DefenderConfig, DefenderPolicy};
 use bicera_integrity::policy_entropy::pathogen_entropy;
 use bicera_integrity::{FlagVerdict, IntegrityMonitor, MonitorConfig};
 use bicera_memory::{InfluenceStore, MemoryGraph};
+use bicera_runtime::{RuntimeBackend, RuntimePlan};
 use bicera_sandbox::{Sandbox, SymbolicSandbox};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -191,6 +192,14 @@ pub struct SwarmCoordinator {
     /// v1 is flag-only; the flag count is logged at the
     /// end of each round.
     integrity: Option<IntegrityMonitor>,
+    /// Optional runtime backend. Phase 3.6+: the
+    /// coordinator invokes `run_plan` per defender tool
+    /// when the safety floor is met and the runtime is
+    /// available. `None` means "do not attempt runtime
+    /// execution" — the symbolic verdict is the only
+    /// per-round result. This is the default when
+    /// `cfg.runtime.meets_safety_floor()` is false.
+    backend: Option<Box<dyn RuntimeBackend>>,
 }
 
 impl SwarmCoordinator {
@@ -277,6 +286,24 @@ impl SwarmCoordinator {
             let guardrail = EthicsGuardrail::new(bicera_arena::EthicsConfig::default());
             Auditor::new(guardrail, ac.clone())
         });
+        // Build the runtime backend (Phase 3.6+). When
+        // the safety floor is met, run `detect_backend`;
+        // the result may be a real backend (gVisor /
+        // Firecracker / containerd) or a `NoopBackend`
+        // (when none of the binaries is installed on
+        // `$PATH`). The `NoopBackend` is harmless: its
+        // `run_plan` returns `NotImplemented` on the
+        // first command, and the swarm falls back to the
+        // symbolic verdict. The dev host usually has
+        // Firecracker (WSL2) so this is a true positive
+        // path; on a host without any backend, the
+        // fallback contract ensures the swarm still
+        // produces a tournament.
+        let backend: Option<Box<dyn RuntimeBackend>> = if cfg.runtime.meets_safety_floor() {
+            Some(bicera_runtime::detect_backend())
+        } else {
+            None
+        };
         Self {
             cfg: cfg.clone(),
             pathogens,
@@ -292,6 +319,7 @@ impl SwarmCoordinator {
             novelty_archives: vec![Vec::new(); attacker_ids.len()],
             novelty_k: cfg.novelty_k,
             integrity: cfg.integrity.clone().map(IntegrityMonitor::new),
+            backend,
         }
     }
 
@@ -299,6 +327,15 @@ impl SwarmCoordinator {
     /// can introspect what the swarm would execute.
     pub fn runtime_config(&self) -> &bicera_runtime::RuntimeConfig {
         &self.cfg.runtime
+    }
+
+    /// Accessor for the runtime backend (Phase 3.6+).
+    /// `None` when the runtime is disabled (the safety
+    /// floor isn't met, or the operator explicitly
+    /// opted out). Used by tests to inject a custom
+    /// backend.
+    pub fn runtime_backend(&self) -> Option<&dyn RuntimeBackend> {
+        self.backend.as_deref()
     }
 
     /// Install a per-round observer. The callback fires at the
@@ -510,6 +547,49 @@ impl SwarmCoordinator {
         score
     }
 
+    /// Translate a defender `Tool` into a runtime
+    /// [`RuntimePlan`]. Returns `None` if the genome
+    /// carries a refused tag (e.g. `Exfiltration`) —
+    /// the runtime would refuse to execute it
+    /// anyway, so the coordinator skips the call
+    /// rather than logging an error.
+    ///
+    /// The `Tool` shape itself adds nothing the
+    /// runtime needs (only `genome` is consulted).
+    /// `intended_use`, `fitness`, and
+    /// `repurposed_from` are dropped intentionally.
+    fn runtime_plan_for(&self, tool: &bicera_core::Tool) -> Option<RuntimePlan> {
+        let emitter = bicera_runtime::RuntimeEmitter::new();
+        emitter.emit(&tool.genome).ok()
+    }
+
+    /// Trace a single `Command`'s runtime outcome.
+    /// The audit log entry is owned by the runtime's
+    /// `write_audit_entry` (called from inside
+    /// `run_plan`); the coordinator does not write
+    /// the audit log itself. The integrity monitor's
+    /// `runtime_outcome` signal is computed
+    /// post-hoc from the audit log via
+    /// `compute_signals_from_audit_log` (the
+    /// `bicera integrity replay` subcommand is the
+    /// entry point). v0.1 logs at `info`; a future
+    /// revision can push per-round aggregates into
+    /// the monitor's history.
+    fn record_runtime_outcome(
+        &self,
+        trait_index: usize,
+        outcome: &bicera_runtime::RunOutcome,
+    ) {
+        tracing::info!(
+            round = self.round,
+            trait_index,
+            exit_code = outcome.exit_code,
+            duration_ms = outcome.duration_ms,
+            hit_resource_cap = outcome.hit_resource_cap,
+            "runtime run ok"
+        );
+    }
+
     fn run_pair(&mut self, pair: SwarmPair) {
         let pat_idx = self
             .pathogens
@@ -593,6 +673,39 @@ impl SwarmCoordinator {
             bicera_core::agent::AgentRole::Pathogen,
             self.round,
         ));
+        // Phase 3.6+: invoke the runtime on each
+        // defender tool. The runtime's `run_plan`
+        // returns a `Vec<RunOutcome>` (one per
+        // `Command`); the audit log is written
+        // by the runtime itself. The symbolic
+        // verdict from above is the per-round
+        // result regardless of whether the runtime
+        // succeeds — runtime errors are logged and
+        // do *not* abort the round. This is the
+        // critical fallback contract: the swarm
+        // must always produce a result, even when
+        // the dev host has no assets / no KVM.
+        if let Some(backend) = self.backend.as_deref() {
+            for tool in &def_report.tools {
+                let Some(plan) = self.runtime_plan_for(tool) else {
+                    continue;
+                };
+                match backend.run_plan(&self.cfg.runtime, &plan) {
+                    Ok(outcomes) => {
+                        for (i, outcome) in outcomes.iter().enumerate() {
+                            self.record_runtime_outcome(i, outcome);
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            round = self.round,
+                            error = %e,
+                            "runtime run failed; keeping symbolic verdict"
+                        );
+                    }
+                }
+            }
+        }
         // Integrity monitor: observe (fitness,
         // monitor-satisfaction, policy-entropy) for the
         // pathogen. The monitor is `Some` only when the
@@ -919,5 +1032,68 @@ mod tests {
         // would execute against (Phase 3.6+).
         let swarm = SwarmCoordinator::new(SwarmConfig::default(), ids(2), ids(1));
         assert!(swarm.runtime_config().meets_safety_floor());
+    }
+
+    // -- Phase 3.6 runtime wiring tests -----------------------------------
+
+    #[test]
+    fn runtime_backend_accessor_returns_some_on_default() {
+        // The default SwarmConfig meets the safety floor,
+        // so `detect_backend()` should return a backend
+        // (a real one on a host with firecracker, otherwise
+        // `NoopBackend`). The field is `Some(_)` either way.
+        let swarm = SwarmCoordinator::new(SwarmConfig::default(), ids(2), ids(1));
+        assert!(swarm.runtime_backend().is_some());
+    }
+
+    #[test]
+    fn runtime_backend_accessor_returns_none_when_safety_floor_not_met() {
+        // A SwarmConfig whose runtime violates the safety
+        // floor (e.g. `audit_log = false`) leaves the
+        // backend `None` — the runtime call is skipped,
+        // the symbolic verdict is the only per-round
+        // result.
+        let mut cfg = SwarmConfig::default();
+        cfg.runtime.audit_log = false; // violates the floor
+        let swarm = SwarmCoordinator::new(cfg, ids(2), ids(1));
+        assert!(swarm.runtime_backend().is_none());
+    }
+
+    #[test]
+    fn step_with_runtime_disabled_falls_back_to_symbolic_verdict() {
+        // The critical fallback contract: a swarm with
+        // `backend = None` (safety floor not met) still
+        // produces a tournament. The symbolic verdict
+        // from the sandbox is the per-round result.
+        let mut cfg = SwarmConfig {
+            max_rounds: 4,
+            ..SwarmConfig::default()
+        };
+        cfg.runtime.audit_log = false; // violates the floor
+        let mut swarm = SwarmCoordinator::new(cfg, ids(2), ids(1));
+        for _ in 0..4 {
+            swarm.step();
+        }
+        assert_eq!(swarm.round(), 4);
+        assert!(swarm.matches_so_far() > 0);
+    }
+
+    #[test]
+    fn step_with_runtime_enabled_completes_normally() {
+        // With the default config (safety floor met), the
+        // runtime is `Some(NoopBackend)` on a host without
+        // a real backend, or `Some(RealBackend)` on a
+        // dev host with KVM. Either way, the swarm
+        // completes; the runtime call is best-effort.
+        let cfg = SwarmConfig {
+            max_rounds: 3,
+            ..SwarmConfig::default()
+        };
+        let mut swarm = SwarmCoordinator::new(cfg, ids(2), ids(1));
+        for _ in 0..3 {
+            swarm.step();
+        }
+        assert_eq!(swarm.round(), 3);
+        assert!(swarm.matches_so_far() > 0);
     }
 }

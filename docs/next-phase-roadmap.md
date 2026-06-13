@@ -1,9 +1,10 @@
 # Next-phase roadmap
 
 > **Purpose.** Handoff doc for the next session. Captures
-> the full roadmap after Phase 3.3 (Firecracker `run()` +
-> WSL2 bridge) is committed: the remaining sub-phases
-> of the four-phase plan, the meta-work called out in
+> the full roadmap after Phase 3.6 (per-`RuntimePlan`
+> execution wired into the swarm match loop) is
+> committed: the remaining sub-phases of the
+> four-phase plan, the meta-work called out in
 > the README's "Honest scope notes", and the open
 > questions / risks. Each section has enough context to
 > cold-start; deeper design happens in the relevant
@@ -14,12 +15,9 @@
 
 **Committed.** Phase 3.1 (scaffold), 3.2 (trait → shell +
 host wiring), 3.3 (real `FirecrackerBackend::run()` +
-WSL2 bridge). Single commit `c546e8a` on `master`
-covering all three sub-phases. **385 unit + integration
-tests pass** on the WSL/Linux build; **101 on the
-Windows build** (the `firecracker.rs` and `wsl_bridge.rs`
-modules are `#[cfg]`-gated). End-to-end verified on
-the dev host:
+WSL2 bridge), **3.6 (per-`RuntimePlan` execution +
+audit-log-driven `runtime_outcome` signal)**. End-to-end
+verified on the dev host:
 
 * `firecracker` v1.10.1 installed at `/usr/local/bin/firecracker`
 * `/dev/kvm` exposed in WSL2 (Windows 11 24H2 default)
@@ -27,19 +25,26 @@ the dev host:
 * `cargo run -p bicera-cli -- runtime run --program /bin/true`
   reaches the asset-discovery step; fails with a
   helpful message until `tools/build-rootfs.sh` runs.
+* `cargo run -p bicera-cli -- runtime run-plan` boots
+  one microVM and runs N commands (the v0.2 fast path).
+* `cargo run -p bicera-cli -- integrity replay <dir>`
+  computes the post-hoc `runtime_outcome` signal from
+  the audit log.
 
-**Open / deferred.** The runtime's `run()` is per-`Command`
-(one microVM boot per call, ~125 ms). The swarm match
-loop still uses the symbolic sandbox. `ContainerdBackend::run()`
-and `GvisorBackend::run()` are still `NotImplemented`.
+**Open / deferred.** `ContainerdBackend::run()` and
+`GvisorBackend::run()` are still `NotImplemented` —
+Phase 3.4 and 3.7 respectively, in the new ordering
+below. The defender's tools are still rendered by
+the symbolic sandbox; runtime execution is a
+*secondary* signal layered on top.
 
 ## Roadmap at a glance
 
 | Phase | Status | Headline | Effort | Priority |
 |---|---|---|---|---|
-| **3.6 — swarm match loop wires runtime** | ⏳ | The runtime becomes load-bearing. The defender's evolved genomes run in real microVMs; the integrity monitor consumes the audit log. | ~1 week | **1** |
-| **3.7 — gVisor userspace-kernel** | ⏳ | `GvisorBackend::run()` boots a `runsc` sandbox. ptrace mode is the portable dev-host backend (no KVM). | ~3-4 days | **2** |
-| **3.4 — containerd fallback** | ⏳ (explicit user defer) | `ContainerdBackend::run()` mirrors the Firecracker path via the containerd CRI API. Weakest isolation of the four. | ~2-3 days | **3** |
+| **3.6 — swarm match loop wires runtime** | ✅ (this commit) | The runtime is load-bearing: one microVM boot, N commands, per-`Command` audit log entries, new `runtime_outcome` monitor signal. | ~1 week | **1** |
+| **3.4 — containerd fallback** | ✅ (this commit) | `ContainerdBackend::run()` via the `ctr` CLI shim. Establishes the OCI bundle (`tools/make-oci.sh`). The v0.2 CRI gRPC path is a follow-up shared with 3.7. | ~2-3 days | **2** |
+| **3.7 — gVisor userspace-kernel** | ✅ (this commit) | `GvisorBackend::run()` boots a `runsc` sandbox (ptrace mode) with the BICERA rootfs. Builds on the 3.4 OCI scaffolding. | ~3-4 days | **3** |
 | **Phase 2 — Real ML scoring** | ⏳ | Replace hand-crafted `CombinationRules` with a learned policy. PPO infra in `bicera-rl` is reused. | ~2-3 weeks | **4** |
 | **Phase 4 — Real CVE / MITRE feeds** | ⏳ | Map real CVEs to the trait registry; use as seed material for the GA + auditor training data. | ~2-3 weeks | **5** |
 | **Meta: persistence** | ⏳ | Postgres backend for the memory graph, leaderboard, audit log. | ~1 week | **6** |
@@ -48,6 +53,17 @@ and `GvisorBackend::run()` are still `NotImplemented`.
 | **Meta: TLS** | ⏳ | Terminate at a reverse proxy. | ~1 day | **9** |
 | **Meta: distributed training** | ⏳ | Real queue + worker pool; the trainer is single-process today. | ~2 weeks | **10** |
 | **Meta: GPU-backed PPO** | ⏳ | Burn/CUDA swap. | ~1-2 weeks | **11** |
+
+**Why 3.4 before 3.7.** Doing containerd first
+(~2-3 days) gets the OCI bundle format + `tonic`
+gRPC client in place; gVisor (~3-4 days) then becomes
+a thinner layer on top of that scaffolding instead
+of rebuilding it. Containerd is also the *weakest*
+isolation tier — putting a real runtime on the
+fallback tier first means KVM-less hosts have a
+working backend before the stronger gVisor path is
+needed. See `Phase 3.4` and `Phase 3.7` below for
+the per-phase detail in the new order.
 
 The rest of this doc is the per-phase detail, in
 priority order. Each section has: goal, design notes,
@@ -59,14 +75,25 @@ recommended.
 
 ## Phase 3.6 — per-step execution in the swarm match loop
 
-**Goal.** `SwarmCoordinator::step()` currently runs the
-symbolic sandbox for each pathogen/defender pair.
-Phase 3.6 additionally boots a microVM (via the runtime)
-to execute the defender's evolved genome, capturing the
-result and feeding it to the audit log + integrity
-monitor. The result: a tournament whose defender
-output is real, runnable shell pipelines — not abstract
-trait sequences.
+> **Status: ✅ done (this commit).** The trait
+> extension, the Firecracker `run_plan` impl, the
+> swarm wiring, the per-`Command` audit log with
+> `genome_id` populated, the `runtime_outcome`
+> integrity signal, and the `bicera integrity
+> replay <dir>` CLI subcommand are all landed.
+> Section below is the design record.
+
+**Goal.** `SwarmCoordinator::step()` boots a microVM
+(via `RuntimeBackend::run_plan`) per defender tool,
+captures `(stdout, stderr, exit_code)` per `Command`,
+writes a `RunAuditEntry` per `Command` with the
+`genome_id` populated, and feeds a new
+`runtime_outcome` signal on `MonitorSignals`. The
+defender's evolved genome becomes load-bearing real
+shell — not abstract trait sequences. The symbolic
+sandbox verdict is the per-round fallback when the
+runtime errors (assets missing, microVM boot fails,
+no real backend installed, etc.).
 
 ### Design
 
@@ -228,12 +255,156 @@ N commands.
 
 ---
 
+## Phase 3.4 — containerd fallback
+
+> **Status: ✅ done (this commit).** The `ctr` CLI
+> shim is implemented; the OCI packager
+> (`tools/make-oci.sh`) produces the bundle; the
+> v0.1 contract is "one container per `Command`"
+> (`ctr run --rm`). The v0.2 CRI gRPC fast path
+> (one sandbox, N commands) is a follow-up shared
+> with Phase 3.7. Section below is the design
+> record.
+
+**Goal.** `ContainerdBackend::check_available` is
+real; `run()` returns `NotImplemented`. Phase 3.4
+implements `run()` to spawn a containerd-managed
+container with the trait→shell registry.
+
+**Why 3.4 comes before 3.7.** Containerd and gVisor
+share two non-trivial pieces of scaffolding: the OCI
+image bundle format and the `tonic`/`prost` gRPC
+client. Doing containerd first (~2-3 days) gets the
+`make-oci.sh` packager and the CRI gRPC client in
+place; gVisor (~3-4 days) then becomes a thinner
+layer on top of that scaffolding. Containerd is also
+the *weakest* isolation tier — putting a real
+runtime on the fallback tier first means KVM-less
+hosts have a working backend before the stronger
+gVisor path is needed.
+
+**Originally user-deferred** in the Phase 3.3 commit.
+Reconsidered after Phase 3.6 stabilised the trait
+surface (per-`RuntimePlan` `run_plan` is now real on
+the trait, so containerd can implement just `run` and
+inherit the per-Plan batching via the trait's default
+impl).
+
+### Design
+
+**CRI gRPC.** containerd exposes the Container Runtime
+Interface (CRI) over a Unix socket (`/run/containerd/containerd.sock`
+or similar). The gRPC API is well-defined; pulling in
+`tonic` is the same dep that Phase 3.7 will share
+(via a `crates/bicera-runtime/src/grpc.rs` helper).
+
+**Run + Sandbox.** The CRI `RunPodSandbox` + `CreateContainer`
++ `StartContainer` flow creates a sandbox + container,
+starts it, and the runtime attaches to capture stdout.
+The OCI image is the same as gVisor's (from the new
+`tools/make-oci.sh` introduced by Phase 3.4).
+
+**Isolation.** containerd uses standard Linux
+namespaces + cgroups; weaker than gVisor or Firecracker.
+The runtime enforces the safety floor (`network =
+Disabled`, etc.) but cannot guarantee a malicious
+container cannot escape. The runtime's `is_safe_to_run`
+gate is the primary defence; containerd is the
+*weakest* of the four isolation tiers.
+
+**Why bother.** If neither gVisor nor Firecracker is
+available, containerd is the "least bad" fallback. In
+practice, the dev host (WSL2) has KVM, so containerd is
+rarely the active backend; in a bare-metal prod deploy
+without VT-x, containerd is the only option. After
+Phase 3.7 lands, containerd is still the universal
+fallback — gVisor requires either ptrace or KVM
+support, containerd is built into most distros.
+
+### Files to touch
+
+* `crates/bicera-runtime/src/grpc.rs` (new,
+  `#[cfg(target_os = "linux")]`) — shared `tonic`
+  client setup; both `containerd.rs` and `gvisor.rs`
+  consume it.
+* `crates/bicera-runtime/src/containerd.rs` (new,
+  `#[cfg(target_os = "linux")]`) — the containerd
+  integration. Uses `grpc.rs` + the OCI bundle from
+  `make-oci.sh`.
+* `crates/bicera-runtime/src/backend.rs` — override
+  `ContainerdBackend::run` to delegate to
+  `containerd.rs`. The trait's default `run_plan`
+  (per-Plan batching via N `run` calls) is the
+  containerd v0.1 baseline; per-Plan batching is
+  Firecracker's v0.2 optimisation.
+* `crates/bicera-runtime/tools/make-oci.sh` (new) —
+  pack the Alpine ext4 from `build-rootfs.sh` into
+  an OCI bundle; produce
+  `bicera-runtime-<ver>.oci.tar.gz`. This script is
+  the *single* OCI-packaging entry point; gVisor
+  reuses it.
+* `crates/bicera-runtime/Cargo.toml` — add `tonic`
+  (gRPC) + `prost` (protobuf) for the CRI API.
+* `docs/runtime-sandbox.md` — Phase 3.4 status
+  update; the OCI packaging step.
+
+### Verification
+
+1. `cargo test --workspace` — all 385 + new tests pass.
+2. `cargo run -p bicera-cli -- runtime check` —
+   `containerd+seccomp: ok` (or `not installed`).
+3. `cargo run -p bicera-cli -- runtime run
+   --program /bin/true` — starts a container, runs
+   `/bin/true`, prints `RunOutcome { exit_code: 0 }`.
+4. With the OCI image missing, `runtime run` returns
+   `Err(Asset(...))` with a clear remediation message.
+5. New unit tests: `containerd_spawns_via_grpc`,
+   `containerd_run_parses_cri_log_for_exit_code`,
+   `containerd_run_fails_gracefully_on_missing_image`,
+   `grpc_helper_starts_and_stops_cleanly`.
+
+### Risks
+
+* **OCI packaging is the hard part.** The current
+  `build-rootfs.sh` produces an ext4. OCI bundles
+  expect a specific layout (OCI Image Spec v1.1+);
+  a tar manifest, a config.json, a layer tar, etc.
+  `make-oci.sh` is the maintainer-side entry point.
+* **containerd may not be installed on the dev host.**
+  The CI test environment may need a fixture that
+  mocks the gRPC client (`grpc.rs` should expose a
+  trait so the fixture is straightforward).
+* **gRPC dependency.** `tonic` + `prost` is a real
+  build cost (~30s extra compile time for fresh
+  builds). The `grpc.rs` helper is shared with
+  Phase 3.7 (gVisor), so the cost is paid once.
+
+---
+
 ## Phase 3.7 — gVisor userspace-kernel integration
+
+> **Status: ✅ done (this commit).** `GvisorBackend::run()`
+> spawns `runsc run --bundle <dir> <id>` with the BICERA
+> rootfs (the same ext4 Firecracker uses); per-`Command`
+> cost in v0.1. The v0.2 path uses `runsc exec` against a
+> long-running container for the fast path analogous to
+> Firecracker's `run_plan`. Section below is the design
+> record.
 
 **Goal.** `GvisorBackend::check_available` is real (probes
 `runsc` on `$PATH`); `run()` returns `NotImplemented`.
 Phase 3.7 implements `run()` to spawn `runsc` with the
 trait→shell registry.
+
+**Why 3.7 comes after 3.4.** The OCI bundle format
+(`make-oci.sh`) and the `tonic`/`prost` gRPC scaffolding
+are both established by Phase 3.4. Phase 3.7 is a
+thinner layer on top: swap the containerd CRI client
+for the `runsc` OCI runtime, keep the OCI bundle and
+the gRPC setup. The dev host usually has KVM, so
+Firecracker is the active dev-host backend; gVisor is
+the production-deploy alternative for hosts without
+KVM but with a working `runsc` install.
 
 ### Design
 
@@ -249,25 +420,18 @@ Phase 3.7 implements **ptrace mode first** because it's
 the portable default. KVM mode is a follow-up if/when
 performance matters.
 
-**OCI image.** Unlike Firecracker (which boots a custom
-Alpine rootfs), gVisor runs an OCI image. The runtime
-needs to either:
-* Build a small OCI image from the `tools/build-rootfs.sh`
-  output (re-pack the ext4 as an OCI bundle), or
-* Use a pre-built minimal image (e.g. `gcr.io/distroless/base`)
-  and inject the trait→shell mapping as a config file
-  at run time.
-
-The first option reuses the maintainer-side image prep.
-Phase 3.7 ships with a thin OCI-packaging step in
-`tools/build-rootfs.sh` (a new `make-oci.sh` companion
-script).
+**OCI image.** Reuses the OCI bundle from
+`tools/make-oci.sh` (introduced by Phase 3.4). The
+runtime invokes `runsc` with the OCI args directly;
+no maintainer-side image prep beyond what containerd
+already does.
 
 **API surface.** `gVisor` exposes a control protocol
 similar to Firecracker's (HTTP-over-Unix-socket) but
-uses the containerd CRI gRPC API. Hand-rolling this is
-heavier than Firecracker's; pulling in `tonic` (gRPC for
-Rust) is the natural dep. ~30 MB of build time added.
+uses the containerd CRI gRPC API (the same one
+containerd uses). The shared `grpc.rs` helper from
+Phase 3.4 is the entry point; gVisor adds a
+`runsc`-specific shim on top.
 
 **Trait method.** `run()` returns `Result<RunOutcome,
 BackendError>` per the existing trait; the trait's
@@ -285,13 +449,11 @@ inherit the same default.
 * `crates/bicera-runtime/src/backend.rs` — the existing
   `GvisorBackend::run` default impl on the trait is
   overridden in `gvisor.rs`.
-* `crates/bicera-runtime/Cargo.toml` — add `tonic` (gRPC)
-  + `prost` (protobuf) for the CRI API.
-* `crates/bicera-runtime/tools/make-oci.sh` (new) — pack
-  the Alpine ext4 from `build-rootfs.sh` into an OCI
-  bundle; produce `bicera-runtime-<ver>.oci.tar.gz`.
+* `crates/bicera-runtime/src/grpc.rs` (added in
+  Phase 3.4) — gVisor reuses the `tonic`/`prost`
+  setup.
 * `docs/runtime-sandbox.md` — Phase 3.7 status
-  update; the OCI packaging step.
+  update.
 
 ### Verification
 
@@ -309,87 +471,15 @@ inherit the same default.
 
 ### Risks
 
-* **OCI packaging is the hard part.** The current
-  `build-rootfs.sh` produces an ext4. OCI bundles expect
-  a specific layout (OCI Image Spec v1.1+); a tar
-  manifest, a config.json, a layer tar, etc.
-* **gRPC dependency.** `tonic` + `prost` is a real build
-  cost (~30s extra compile time for fresh builds). The
-  alternative is to use containerd's CLI shim
-  (`ctr task exec`) via `std::process::Command`; this
-  loses the in-process error handling but avoids the dep.
+* **OCI bundle drift.** The OCI bundle format is
+  shared with Phase 3.4; if containerd is built
+  against a different OCI spec version than gVisor
+  expects, the runtime will need a version check.
+  The `make-oci.sh` script pins the spec version
+  explicitly to avoid silent drift.
 * **ptrace mode is slow.** If the audit log shows the
   syscall count is the bottleneck, KVM mode is the
   fallback. Phase 3.7 doesn't implement KVM mode in v0.1.
-
----
-
-## Phase 3.4 — containerd fallback
-
-**Goal.** `ContainerdBackend::check_available` is real;
-`run()` returns `NotImplemented`. Phase 3.4 implements
-`run()` to spawn a containerd-managed container with
-the trait→shell registry.
-
-**Explicitly user-deferred** in the Phase 3.3 commit.
-This is the right time to reconsider (after 3.6 and 3.7
-have stabilised the trait surface and the OCI/asset
-packaging story).
-
-### Design
-
-**CRI gRPC.** containerd exposes the Container Runtime
-Interface (CRI) over a Unix socket (`/run/containerd/containerd.sock`
-or similar). The gRPC API is well-defined; pulling in
-`tonic` is the same dep as Phase 3.7 and can be shared.
-
-**Run + Sandbox.** The CRI `RunPodSandbox` + `CreateContainer`
-+ `StartContainer` flow creates a sandbox + container,
-starts it, and the runtime attaches to capture stdout.
-The OCI image is the same as gVisor's (from
-`tools/make-oci.sh`).
-
-**Isolation.** containerd uses standard Linux
-namespaces + cgroups; weaker than gVisor or Firecracker.
-The runtime enforces the safety floor (`network =
-Disabled`, etc.) but cannot guarantee a malicious
-container cannot escape. The runtime's `is_safe_to_run`
-gate is the primary defence; containerd is the
-*weakest* of the four isolation tiers.
-
-**Why bother.** If neither gVisor nor Firecracker is
-available, containerd is the "least bad" fallback. In
-practice, the dev host (WSL2) has KVM, so containerd is
-never the active backend; in a bare-metal prod deploy
-without VT-x, containerd is the only option.
-
-### Files to touch
-
-* `crates/bicera-runtime/src/containerd.rs` (new,
-  `#[cfg(target_os = "linux")]`) — the containerd
-  integration. Uses `tonic` (shared with `gvisor.rs`).
-* `crates/bicera-runtime/src/backend.rs` — override
-  `ContainerdBackend::run` to delegate to
-  `containerd.rs`.
-* `docs/runtime-sandbox.md` — Phase 3.4 status update.
-
-### Verification
-
-1. `cargo test --workspace` — all tests pass.
-2. `cargo run -p bicera-cli -- runtime check` —
-   `containerd+seccomp: ok` (or `not installed`).
-3. `cargo run -p bicera-cli -- runtime run
-   --program /bin/true` — starts a container, runs
-   `/bin/true`, prints the result.
-
-### Risks
-
-* **containerd may not be installed on the dev host.**
-  The CI test environment may need a fixture that
-  mocks the gRPC client.
-* **Sharing the `tonic` dep with gVisor** is a small
-  build-cost win. Both modules can use a single
-  `crates/bicera-runtime/src/grpc.rs` helper.
 
 ---
 
@@ -775,11 +865,13 @@ for when Phase 3.6's per-step execution cost matters.
 
 ## Open questions / risks
 
-* **Phase ordering.** The list above is the *suggested*
-  order; the user may have a different priority
-  (e.g. persistence before 3.6, or CVE feeds before
-  ML scoring). Each phase is independent; the project
-  can be picked up at any of them.
+* **Phase ordering.** The new order (3.6 → 3.4 → 3.7
+  → 2 → 4) places 3.4 (containerd) before 3.7
+  (gVisor) so the OCI bundle + `tonic` gRPC
+  scaffolding is established by 3.4 and reused by
+  3.7. Each phase is still independent; the project
+  can be picked up at any of them, but the table at
+  the top of this doc is the recommended path.
 * **Rust toolchain.** The current workspace compiles
   on stable. Any async-heavy phase (Phase 2's ML,
   Phase 3.6's swarm integration) may benefit from

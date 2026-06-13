@@ -53,19 +53,48 @@ tar -xzf "$WORK/$ALPINE" -C "$WORK/root"
 echo "==> writing /sbin/init"
 cat > "$WORK/root/sbin/init" <<'INIT'
 #!/bin/sh
-# BICERA guest init. The host mounts a 9p share
-# at /etc/bicera containing cmd.sh, stdout, stderr,
-# exit_code. We execute cmd.sh, capture output,
-# then power off.
-set -e
+# BICERA guest init. The host mounts a 9p share at
+# /etc/bicera containing cmd.sh, stdout, stderr,
+# exit_code. Two modes are supported:
+#
+#   v0.1 (per-Command `run`): the host does NOT create
+#     /etc/bicera/next. We run cmd.sh once, capture
+#     output, then power off. Backward compatible with
+#     the v0.1 rootfs.
+#
+#   v0.2+ (per-Plan `run_plan`, Phase 3.6): the host
+#     creates /etc/bicera/next. We loop: run cmd.sh,
+#     write `done`, sleep briefly to let the host write
+#     the next `next` file, check the `next` sentinel.
+#     When the host stops setting `next` (after the last
+#     command), the `while` exits, we umount the share,
+#     and power off.
 mount -t proc none /proc
 mount -t sysfs none /sys
 mount -t devtmpfs none /dev
 mkdir -p /etc/bicera
 mount -t 9p -o trans=virtio share /etc/bicera
-sh /etc/bicera/cmd.sh > /etc/bicera/stdout 2> /etc/bicera/stderr
-echo $? > /etc/bicera/exit_code
-sync
+if [ -f /etc/bicera/next ]; then
+  # v0.2+ per-Plan mode. The host will rewrite cmd.sh
+  # and re-touch `next` between commands.
+  while [ -f /etc/bicera/next ]; do
+    rm -f /etc/bicera/next /etc/bicera/done
+    sh /etc/bicera/cmd.sh > /etc/bicera/stdout 2> /etc/bicera/stderr
+    echo $? > /etc/bicera/exit_code
+    sync
+    touch /etc/bicera/done
+    # Brief pause so the host can write the next `next`
+    # file before we re-check the sentinel. Without
+    # this, the host's `write next` may race with this
+    # check and the guest would exit early.
+    sleep 0.05
+  done
+else
+  # v0.1 per-Command mode (legacy `run` path).
+  sh /etc/bicera/cmd.sh > /etc/bicera/stdout 2> /etc/bicera/stderr
+  echo $? > /etc/bicera/exit_code
+  sync
+fi
 umount /etc/bicera
 poweroff -f
 INIT

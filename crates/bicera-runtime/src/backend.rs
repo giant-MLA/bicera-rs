@@ -21,6 +21,7 @@
 //! startup.
 
 use crate::config::RuntimeConfig;
+use crate::emitter::RuntimePlan;
 use crate::probe::probe_on_path;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -82,6 +83,26 @@ pub trait RuntimeBackend: Send + Sync {
     /// command.
     fn run(&self, _config: &RuntimeConfig, _command: &str, _args: &[&str]) -> Result<RunOutcome, BackendError> {
         Err(BackendError::NotImplemented)
+    }
+    /// Run a [`RuntimePlan`] in the sandbox. Phase 3.6+:
+    /// one VM boot, N commands. The default impl iterates
+    /// `run` × N so backends that only implement the
+    /// per-Command path keep working; backends that override
+    /// `run_plan` (Firecracker) get the one-boot fast path.
+    /// Returns `BackendError::NotImplemented` if neither
+    /// `run` nor `run_plan` is implemented (the v0.1 case
+    /// for gVisor + containerd).
+    fn run_plan(
+        &self,
+        cfg: &RuntimeConfig,
+        plan: &RuntimePlan,
+    ) -> Result<Vec<RunOutcome>, BackendError> {
+        let mut outcomes = Vec::with_capacity(plan.commands.len());
+        for cmd in &plan.commands {
+            let args_ref: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
+            outcomes.push(self.run(cfg, &cmd.program, &args_ref)?);
+        }
+        Ok(outcomes)
     }
 }
 
@@ -191,22 +212,27 @@ impl Default for GvisorBackend {
     }
 }
 
-impl RuntimeBackend for GvisorBackend {
-    fn kind(&self) -> BackendKind {
-        BackendKind::Gvisor
-    }
-    fn check_available(&self, _config: &RuntimeConfig) -> Result<(), BackendError> {
-        if let Some(p) = &self.explicit_path {
-            if p.is_file() {
-                return Ok(());
-            }
-        }
-        match probe_on_path("runsc") {
-            Some(_) => Ok(()),
-            None => Err(BackendError::NotInstalled(BackendKind::Gvisor)),
-        }
-    }
+/// Crate-internal accessor for the `explicit_path`
+/// probe. `gvisor.rs` (Linux + x86_64 gated) reads
+/// this in its `check_available` override; the
+/// field itself stays private so the public
+/// surface doesn't grow a redundant getter.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn gvisor_explicit_path(
+    b: &GvisorBackend,
+) -> Option<&std::path::Path> {
+    b.explicit_path.as_deref()
 }
+
+// The `impl RuntimeBackend for GvisorBackend` block
+// (kind + check_available + run) lives in `gvisor.rs`
+// (`#[cfg(all(target_os = "linux", target_arch =
+// "x86_64"))]`). The struct itself and its
+// constructors are cross-platform so the
+// `detect_backend` walker can probe on every host
+// (the trait's `check_available` will return
+// `NotInstalled` on non-Linux + x86_64; the actual
+// `run` impl is gated to Linux + x86_64).
 
 // -- Firecracker backend --------------------------------------------------
 
@@ -273,22 +299,30 @@ impl Default for ContainerdBackend {
     }
 }
 
-impl RuntimeBackend for ContainerdBackend {
-    fn kind(&self) -> BackendKind {
-        BackendKind::Containerd
-    }
-    fn check_available(&self, _config: &RuntimeConfig) -> Result<(), BackendError> {
-        if let Some(p) = &self.explicit_path {
-            if p.is_file() {
-                return Ok(());
-            }
-        }
-        match probe_on_path("ctr") {
-            Some(_) => Ok(()),
-            None => Err(BackendError::NotInstalled(BackendKind::Containerd)),
-        }
-    }
+/// Crate-internal accessor for the `explicit_path`
+/// probe. `containerd.rs` (Linux-gated) reads this
+/// in its `check_available` override; the field
+/// itself stays private so the public surface
+/// doesn't grow a redundant getter. Gated to
+/// Linux because the only caller is the
+/// `containerd` module (which is itself
+/// `#[cfg(target_os = "linux")]`).
+#[cfg(target_os = "linux")]
+pub(crate) fn containerd_explicit_path(
+    b: &ContainerdBackend,
+) -> Option<&std::path::Path> {
+    b.explicit_path.as_deref()
 }
+
+// The `impl RuntimeBackend for ContainerdBackend` block
+// (kind + check_available + run) lives in
+// `containerd.rs`
+// (`#[cfg(target_os = "linux")]`). The struct itself
+// and its constructors are cross-platform so the
+// `detect_backend` walker can probe on every host
+// (the trait's `check_available` will return
+// `NotInstalled` on Windows; the actual
+// `run` impl is Linux-gated).
 
 // -- auto-detection -------------------------------------------------------
 
@@ -377,45 +411,12 @@ mod tests {
         assert!(matches!(res, Err(BackendError::NotImplemented)));
     }
 
-    #[test]
-    fn gvisor_with_existing_explicit_path_passes() {
-        // `std::env::current_exe()` is guaranteed to be a
-        // file on every host that runs `cargo test`.
-        let exe = std::env::current_exe().expect("current_exe");
-        let b = GvisorBackend::with_explicit_path(exe);
-        assert!(b.check_available(&RuntimeConfig::default()).is_ok());
-    }
-
-    #[test]
-    fn gvisor_with_missing_explicit_path_falls_through() {
-        // A non-existent explicit path: check_available
-        // falls through to the PATH probe. On hosts without
-        // runsc, this should return NotInstalled; we just
-        // assert the kind is correct, regardless of outcome.
-        let b = GvisorBackend::with_explicit_path(PathBuf::from(
-            "/definitely/not/a/real/path/bicera-runsc-shim",
-        ));
-        let res = b.check_available(&RuntimeConfig::default());
-        if let Err(BackendError::NotInstalled(kind)) = res {
-            assert_eq!(kind, BackendKind::Gvisor);
-        }
-        // If runsc happens to be on the host, Ok is also
-        // acceptable.
-    }
-
-    #[test]
-    fn gvisor_default_check_returns_installed_or_not() {
-        // Default constructor: relies on PATH. We don't
-        // know whether the host has runsc, but the result
-        // must be either Ok or NotInstalled(Gvisor).
-        let b = GvisorBackend::new();
-        let res = b.check_available(&RuntimeConfig::default());
-        match res {
-            Ok(()) => {}
-            Err(BackendError::NotInstalled(kind)) => assert_eq!(kind, BackendKind::Gvisor),
-            Err(other) => panic!("unexpected error: {other:?}"),
-        }
-    }
+    // The `GvisorBackend` tests (kind / check_available
+    // / run) live in `gvisor.rs`
+    // (`#[cfg(all(target_os = "linux", target_arch =
+    // "x86_64"))]`); the trait impl is gated so these
+    // tests can't live in the cross-platform
+    // `backend.rs` test module.
 
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -444,24 +445,6 @@ mod tests {
     }
 
     #[test]
-    fn containerd_default_check_returns_installed_or_not() {
-        let b = ContainerdBackend::new();
-        let res = b.check_available(&RuntimeConfig::default());
-        match res {
-            Ok(()) => {}
-            Err(BackendError::NotInstalled(kind)) => assert_eq!(kind, BackendKind::Containerd),
-            Err(other) => panic!("unexpected error: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn containerd_with_explicit_path() {
-        let exe = std::env::current_exe().expect("current_exe");
-        let b = ContainerdBackend::with_explicit_path(exe);
-        assert!(b.check_available(&RuntimeConfig::default()).is_ok());
-    }
-
-    #[test]
     fn detect_backend_returns_some_backend() {
         // detect_backend is total: it always returns
         // *something* (NoopBackend is the fallback). We
@@ -477,10 +460,107 @@ mod tests {
         // *should* return gVisor — but it currently only
         // tries the default PATH probe, so this test
         // verifies the simpler invariant: the explicit-path
-        // API doesn't crash when called.
+        // API doesn't crash when called. (The actual
+        // `check_available` impl lives in `gvisor.rs`; we
+        // only call the cross-platform constructor here.)
         let exe = std::env::current_exe().expect("current_exe");
-        let b = GvisorBackend::with_explicit_path(exe);
-        let res = b.check_available(&RuntimeConfig::default());
-        assert!(res.is_ok());
+        let _ = GvisorBackend::with_explicit_path(exe);
+    }
+
+    // -- run_plan tests (Phase 3.6) ---------------------------------------
+
+    use crate::emitter::RuntimeEmitter;
+    use bicera_core::{Generation, Genome, Lineage, Trait};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Test backend that counts how many times `run` is
+    /// called. Used to verify the default `run_plan` impl
+    /// iterates `run` × N.
+    struct CountingBackend {
+        count: AtomicUsize,
+    }
+
+    impl RuntimeBackend for CountingBackend {
+        fn kind(&self) -> BackendKind {
+            BackendKind::Containerd
+        }
+        fn check_available(&self, _config: &RuntimeConfig) -> Result<(), BackendError> {
+            Ok(())
+        }
+        fn run(
+            &self,
+            _config: &RuntimeConfig,
+            _command: &str,
+            _args: &[&str],
+        ) -> Result<RunOutcome, BackendError> {
+            self.count.fetch_add(1, Ordering::SeqCst);
+            Ok(RunOutcome {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                duration_ms: 0,
+                hit_resource_cap: false,
+            })
+        }
+    }
+
+    /// A clean two-trait genome (the same shape used in
+    /// `emitter.rs`'s own tests).
+    fn two_trait_clean_genome() -> Genome {
+        Genome::new(
+            bicera_core::GenomeId(99),
+            vec![
+                Trait::ScanFile {
+                    path_pattern: "/var/log".into(),
+                    recursive: true,
+                },
+                Trait::LogAlert {
+                    severity: 3,
+                    channel: "ops".into(),
+                },
+            ],
+            Generation(0),
+            Lineage::seed(),
+            "test",
+        )
+        .expect("non-empty")
+    }
+
+    #[test]
+    fn runtime_plan_default_calls_run_n_times() {
+        // The default `run_plan` impl iterates `run` once
+        // per command. Build a two-trait plan, call
+        // `run_plan` on a backend that counts `run` calls,
+        // and assert the count is 2.
+        let plan = RuntimeEmitter::new()
+            .emit(&two_trait_clean_genome())
+            .expect("emit");
+        assert_eq!(plan.commands.len(), 2);
+
+        let backend = CountingBackend {
+            count: AtomicUsize::new(0),
+        };
+        let outcomes = backend
+            .run_plan(&RuntimeConfig::default(), &plan)
+            .expect("plan");
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(backend.count.load(Ordering::SeqCst), 2);
+        for o in &outcomes {
+            assert_eq!(o.exit_code, 0);
+        }
+    }
+
+    #[test]
+    fn runtime_plan_default_propagates_not_implemented() {
+        // A backend whose `run` returns `NotImplemented`
+        // (e.g. gVisor / containerd / NoopBackend) must
+        // surface that error from `run_plan` on the first
+        // command — the v0.1 baseline.
+        let plan = RuntimeEmitter::new()
+            .emit(&two_trait_clean_genome())
+            .expect("emit");
+        let b = NoopBackend;
+        let res = b.run_plan(&RuntimeConfig::default(), &plan);
+        assert!(matches!(res, Err(BackendError::NotImplemented)));
     }
 }

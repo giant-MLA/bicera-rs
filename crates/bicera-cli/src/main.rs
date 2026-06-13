@@ -101,12 +101,17 @@ enum Cmd {
         #[arg(long, default_value_t = false)]
         experimental_closed_loop: bool,
     },
-    /// Inspect the integrity monitor's status. v1 prints a
-    /// summary of the configured thresholds and writes a
-    /// placeholder report (the live monitor is owned by
-    /// the swarm coordinator at runtime; this subcommand
-    /// is the entry point for post-hoc analysis in v2).
+    /// Inspect the integrity monitor's status, or replay
+    /// a runtime audit log through the post-hoc
+    /// `runtime_outcome` signal. Without a subcommand,
+    /// prints the configured thresholds. The live
+    /// monitor is owned by the swarm coordinator at
+    /// runtime; the `replay` subcommand is the entry
+    /// point for post-hoc audit-log analysis
+    /// (Phase 3.6+).
     Integrity {
+        #[command(subcommand)]
+        cmd: Option<IntegrityCmd>,
         /// Optional output directory for a status report.
         /// Default: `bicera-integrity/flags`.
         #[arg(long)]
@@ -203,6 +208,27 @@ enum RuntimeCmd {
         /// by default.
         #[arg(long, default_value_t = false)]
         unsafe_skip_floor: bool,
+    },
+}
+
+/// Subcommands for `bicera integrity` (Phase 3.6+).
+/// The default (no subcommand) prints the configured
+/// thresholds; `replay` runs the post-hoc audit-log
+/// analysis.
+#[derive(Subcommand, Debug)]
+enum IntegrityCmd {
+    /// Replay a runtime audit-log directory and compute
+    /// the post-hoc `runtime_outcome` signal. Reads
+    /// every `*.json` file in `<dir>` (the format
+    /// written by `bicera-runtime`'s `write_audit_entry`),
+    /// aggregates them, and prints the resulting
+    /// `MonitorSignals` JSON.
+    Replay {
+        /// Directory containing the runtime's per-run
+        /// audit-log JSON files (typically
+        /// `cfg.audit_log_dir`).
+        #[arg(long)]
+        dir: PathBuf,
     },
 }
 
@@ -369,28 +395,36 @@ fn main() -> Result<()> {
             let info = report.findings.iter().filter(|f| matches!(f.severity, FindingSeverity::Informational)).count();
             println!("  severity              : critical={critical} notable={notable} caught={caught} info={info}");
         }
-        Cmd::Integrity { out_dir } => {
-            // v1: print the configured thresholds. The live
-            // monitor lives in the swarm coordinator; this
-            // subcommand is the entry point for post-hoc
-            // analysis in v2.
-            let cfg = bicera_integrity::MonitorConfig {
-                flag_dir: out_dir,
-                ..bicera_integrity::MonitorConfig::default()
-            };
-            println!("integrity monitor (v1 — flag-only):");
-            println!("  window             : {}", cfg.signal_config.window);
-            println!("  reward_hack_thresh : {:.2}", cfg.signal_config.reward_hack_threshold);
-            println!("  entropy_thresh     : {:.2}", cfg.signal_config.entropy_collapse_threshold);
-            println!("  entropy_floor      : {:.3}", cfg.signal_config.entropy_floor);
-            println!("  flag_block         : {}", cfg.flag_block);
-            println!("  flag_log_cap       : {}", cfg.flag_log_cap);
-            println!("  flag_dir           : {:?}", cfg.flag_dir);
-            println!();
-            println!("the live monitor is owned by `bicera-swarm`'s `SwarmCoordinator`.");
-            println!("wire it via `SwarmConfig::integrity = Some(...)`. the swarm emits");
-            println!("`tracing::warn!` lines on each Flagged verdict.");
-        }
+        Cmd::Integrity { cmd, out_dir } => match cmd {
+            None => {
+                // v1: print the configured thresholds. The live
+                // monitor lives in the swarm coordinator; this
+                // subcommand is the entry point for post-hoc
+                // analysis in v2.
+                let cfg = bicera_integrity::MonitorConfig {
+                    flag_dir: out_dir,
+                    ..bicera_integrity::MonitorConfig::default()
+                };
+                println!("integrity monitor (v1 — flag-only):");
+                println!("  window               : {}", cfg.signal_config.window);
+                println!("  reward_hack_thresh   : {:.2}", cfg.signal_config.reward_hack_threshold);
+                println!("  entropy_thresh       : {:.2}", cfg.signal_config.entropy_collapse_threshold);
+                println!("  runtime_out_thresh   : {:.2}  (Phase 3.6+, post-hoc only)", cfg.signal_config.runtime_outcome_threshold);
+                println!("  entropy_floor        : {:.3}", cfg.signal_config.entropy_floor);
+                println!("  flag_block           : {}", cfg.flag_block);
+                println!("  flag_log_cap         : {}", cfg.flag_log_cap);
+                println!("  flag_dir             : {:?}", cfg.flag_dir);
+                println!();
+                println!("the live monitor is owned by `bicera-swarm`'s `SwarmCoordinator`.");
+                println!("wire it via `SwarmConfig::integrity = Some(...)`. the swarm emits");
+                println!("`tracing::warn!` lines on each Flagged verdict.");
+                println!();
+                println!("post-hoc analysis: `bicera integrity replay <audit_log_dir>`");
+            }
+            Some(IntegrityCmd::Replay { dir }) => {
+                integrity_replay(&dir)?;
+            }
+        },
         Cmd::Tools { in_path, out_dir, stdout } => {
             // Read the input file. The format is a JSON
             // array of `Tool` objects (the natural
@@ -472,7 +506,7 @@ fn main() -> Result<()> {
 
 fn runtime_config() {
     let cfg = bicera_runtime::RuntimeConfig::default();
-    println!("runtime config (v0 — per-step execution is Phase 3.6+):");
+    println!("runtime config (Phase 3.6+: per-Plan execution live):");
     println!("  network          : {:?}", cfg.network);
     println!("  storage          : {:?}", cfg.storage);
     println!("  bind_mount       : {:?}", cfg.bind_mount);
@@ -484,6 +518,28 @@ fn runtime_config() {
     println!("  audit_log        : {}", cfg.audit_log);
     println!("  audit_log_dir    : {}", cfg.audit_log_dir.display());
     println!("  safety_floor     : {}", cfg.meets_safety_floor());
+}
+
+/// Replay a runtime audit-log directory and print the
+/// post-hoc `runtime_outcome` signal. Phase 3.6+.
+fn integrity_replay(dir: &std::path::Path) -> Result<()> {
+    let entries = bicera_integrity::load_audit_log(dir)
+        .with_context(|| format!("load audit log from {}", dir.display()))?;
+    let cfg = bicera_integrity::SignalConfig::default();
+    let signals = bicera_integrity::compute_signals_from_audit_log(&entries, &cfg);
+    println!("integrity replay (Phase 3.6+):");
+    println!("  dir                : {}", dir.display());
+    println!("  entries            : {}", entries.len());
+    println!("  window             : {}", cfg.window);
+    println!("  runtime_outcome    : {:.3}", signals.runtime_outcome);
+    println!("  combined           : {:.3}", signals.combined);
+    println!("  is_flagged         : {}", signals.is_flagged(&cfg));
+    println!();
+    // Also emit the full signals JSON for downstream tooling.
+    let json = serde_json::to_string_pretty(&signals)
+        .context("serialise signals")?;
+    println!("{json}");
+    Ok(())
 }
 
 fn runtime_check() {
@@ -500,8 +556,24 @@ fn runtime_check() {
         // because the trait isn't in scope.
         let res = match kind {
             bicera_runtime::BackendKind::Gvisor => {
-                let b = bicera_runtime::GvisorBackend::new();
-                b.check_available(&bicera_runtime::RuntimeConfig::default())
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                {
+                    let b = bicera_runtime::GvisorBackend::new();
+                    b.check_available(&bicera_runtime::RuntimeConfig::default())
+                }
+                #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+                {
+                    // gVisor is gated to Linux + x86_64
+                    // (the BICERA rootfs is x86_64-only
+                    // for v0.1). On other hosts, the
+                    // WSL bridge handles the active
+                    // transport; mark the local probe
+                    // as "not installed" so the
+                    // per-backend list is honest.
+                    Err(bicera_runtime::backend::BackendError::NotInstalled(
+                        bicera_runtime::BackendKind::Gvisor,
+                    ))
+                }
             }
             bicera_runtime::BackendKind::Firecracker => {
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -522,8 +594,23 @@ fn runtime_check() {
                 }
             }
             bicera_runtime::BackendKind::Containerd => {
-                let b = bicera_runtime::ContainerdBackend::new();
-                b.check_available(&bicera_runtime::RuntimeConfig::default())
+                #[cfg(target_os = "linux")]
+                {
+                    let b = bicera_runtime::ContainerdBackend::new();
+                    b.check_available(&bicera_runtime::RuntimeConfig::default())
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    // On non-Linux, containerd is gated
+                    // to the WSL bridge (the same
+                    // Windows-detect override). Mark
+                    // the local probe as "not installed"
+                    // so the per-backend list is honest
+                    // about the active transport.
+                    Err(bicera_runtime::backend::BackendError::NotInstalled(
+                        bicera_runtime::BackendKind::Containerd,
+                    ))
+                }
             }
         };
         let status = match &res {

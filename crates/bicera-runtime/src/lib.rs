@@ -11,15 +11,22 @@
 //!
 //! ## Status
 //!
-//! v0 of this crate is a **scaffold only**. It defines
-//! the configuration, the threat model, and the public
-//! API surface; the actual gVisor / Firecracker
-//! integration is Phase 3.2+. The scaffolding exists
-//! so the dependency direction is correct (other
-//! crates can depend on `bicera-runtime` types
-//! without pulling in the sandbox tech), and so the
-//! configuration can be reviewed *before* the
-//! integration ships.
+//! All three backends have live `run` impls (Phase
+//! 3.7+):
+//! - `FirecrackerBackend::run` boots a real
+//!   microVM on Linux + x86_64 and runs a single
+//!   command; `run_plan` boots once and runs N
+//!   commands, populating the per-`Command` audit
+//!   log with the plan's `genome_id` (Phase 3.6+).
+//! - `ContainerdBackend::run` uses the `ctr run
+//!   --rm` CLI shim on Linux with a vanilla Alpine
+//!   image (Phase 3.4+).
+//! - `GvisorBackend::run` spawns `runsc run
+//!   --bundle <dir> <id>` with the BICERA rootfs
+//!   and a programmatically-generated OCI
+//!   `config.json` (Phase 3.7+). v0.1 is ptrace
+//!   mode; v0.2 will add KVM mode and the
+//!   `runsc exec` fast path.
 //!
 //! ## Safety boundary
 //!
@@ -76,6 +83,24 @@ pub mod threat;
 // cleanly on every host.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod firecracker;
+// Phase 3.4: the containerd `run()` implementation is
+// Linux-only (containerd is a Linux userspace tool) but
+// arch-agnostic — works on x86_64 + aarch64. The
+// `ContainerdBackend` struct + `check_available` are in
+// `backend.rs` (cross-platform, Windows-testable); only
+// the `run` impl is gated to Linux.
+#[cfg(target_os = "linux")]
+pub mod containerd;
+// Phase 3.7: the gVisor `run()` implementation. Like
+// Firecracker, gated to Linux + x86_64 because the
+// BICERA rootfs is x86_64-only (v0.1). The v0.2 path
+// uses the OCI bundle from `tools/make-oci.sh` and
+// lifts the x86_64 restriction (the OCI bundle is
+// arch-portable). The `GvisorBackend` struct +
+// `check_available` are in `backend.rs` (cross-
+// platform, Windows-testable).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod gvisor;
 #[cfg(target_os = "windows")]
 pub mod wsl_bridge;
 
@@ -85,8 +110,8 @@ pub mod wsl_bridge;
 /// [`emitter::RuntimeEmitter`] + [`shell::Command`]
 /// pipeline.
 pub use backend::{
-    BackendKind, ContainerdBackend, FirecrackerBackend, GvisorBackend, NoopBackend,
-    RuntimeBackend,
+    BackendError, BackendKind, ContainerdBackend, FirecrackerBackend, GvisorBackend,
+    NoopBackend, RunOutcome, RuntimeBackend,
 };
 pub use config::{NetworkPolicy, ResourceLimits, RuntimeConfig, StoragePolicy};
 pub use emitter::{RuntimeEmitter, RuntimeError, RuntimeManifest, RuntimePlan};

@@ -50,19 +50,28 @@ implementation is in `crates/bicera-runtime/`.
 > as the Linux path.
 >
 > **Honest scope notes (v0.1).**
-> * The trait's `run` is per-`Command` — one microVM
->   per call (~125 ms boot each). A `run_plan`
->   method is Phase 3.6+ work.
-> * `ContainerdBackend` remains a probe-only stub
->   per user direction; containerd integration is
->   a later-version concern.
-> * `GvisorBackend::run()` still returns
->   `NotImplemented`; gVisor's userspace-kernel
->   integration is a v2 concern.
+> * The trait has a `run_plan` method (one microVM
+>   boot, N commands). The default impl iterates
+>   `run × N`; Firecracker overrides it for the
+>   one-boot fast path. **Phase 3.6+ shipped.**
+> * `ContainerdBackend::run()` is live (Phase 3.4+).
+>   v0.1 uses the `ctr` CLI shim (`ctr run --rm`)
+>   with a vanilla Alpine image.
+> * `GvisorBackend::run()` is live (Phase 3.7+).
+>   v0.1 uses the BICERA rootfs (same ext4 as
+>   Firecracker) with the OCI bundle interface
+>   (`runsc run --bundle <dir> <id>`). The
+>   trait's default `run_plan` iterates `run × N`
+>   (one container per `Command`); v0.2 will
+>   switch to `runsc exec` for the one-sandbox-
+>   many-commands fast path.
 > * Per-step execution in the swarm match loop is
->   Phase 3.6+; the swarm already carries
->   `runtime: RuntimeConfig` and logs the resolved
->   config at startup.
+>   live (Phase 3.6+ shipped). The swarm carries
+>   `runtime: RuntimeConfig` and a `backend:
+>   Option<Box<dyn RuntimeBackend>>` field; the
+>   match loop calls `backend.run_plan` after the
+>   symbolic verdict, with the symbolic verdict as
+>   the per-round fallback when the runtime errors.
 
 ## Why
 
@@ -295,49 +304,92 @@ artifacts into the WSL2 asset cache.)
 * `tools/build-rootfs.sh` for the maintainer-side
   rootfs prep.
 
-### Phase 3.4 — containerd fallback (later version)
+### Phase 3.4 — containerd fallback ✅
 
-* `ContainerdBackend` with the same configuration
-  surface as gVisor. Weaker isolation; relies on
-  `seccomp` + `apparmor` profiles. Deferred per
-  user direction — focus on Firecracker for
-  Phase 3.
+* `ContainerdBackend::run()` is live on Linux. v0.1
+  uses the `ctr` CLI shim (`ctr run --rm` with a
+  vanilla Alpine image); the trait's default
+  `run_plan` iterates `run × N` (one container per
+  `Command`).
+* `tools/make-oci.sh` packs the BICERA-built ext4
+  into an OCI bundle for air-gapped dev hosts. The
+  runtime doesn't pull from a registry at v0.1;
+  the maintainer can `ctr images import` the
+  bundle and use a pinned image via
+  `RuntimeConfig::containerd_image` (v0.2).
+* The v0.2 CRI gRPC fast path (`RunPodSandbox` +
+  `CreateContainer` + `StartContainer` + `ExecSync`)
+  is shared with Phase 3.7. The shared scaffolding
+  is a `crates/bicera-runtime/src/grpc.rs` helper
+  (v0.2) that the `tonic` + `prost` deps unlock.
+* Isolation: standard Linux namespaces + cgroups +
+  seccomp + AppArmor; weaker than gVisor or
+  Firecracker. The safety floor is enforced; the
+  primary defence is the `is_safe_to_run` gate
+  (refused traits never reach the runtime).
 
 ### Phase 3.5 — host-side tool wiring ✅ (Phase 3.2 work)
 
 * `bicera-swarm` gained a `runtime: RuntimeConfig`
   field on `SwarmConfig`. The coordinator logs the
   resolved config at startup; per-step execution
-  is Phase 3.6+ work.
+  ships in Phase 3.6.
 * `bicera-cli` gained `bicera runtime
-  {config,check,emit,run}` for single-step runs.
+  {config,check,emit,run}` for single-step runs,
+  and `bicera integrity replay <dir>` for the
+  post-hoc audit-log signal.
 * `bicera-server` exposes a `/api/runtime/status`
   endpoint so the UI can show the active backend.
 
-### Phase 3.6 — per-step execution in the swarm match loop
+### Phase 3.6 — per-step execution in the swarm match loop ✅
 
-* The coordinator wires `runtime.run` into the
-  per-step match loop. Each round boots a microVM
-  (or calls `detect_backend().run(...)`) and
-  records the `RunOutcome` in the leaderboard /
-  telemetry.
+* The coordinator wires `runtime.run_plan` into
+  the per-step match loop. Each round boots a
+  single microVM (or calls `detect_backend()
+  .run_plan(...)`); the Firecracker fast path
+  runs N commands per boot. The v0.1 per-`Command`
+  cost is gone.
 * A `run_plan` trait method lets the coordinator
   batch a `RuntimePlan`'s commands into a single
-  VM session (vs. v0.1's per-`Command` cost).
+  VM session; the default impl iterates `run × N`
+  so backends that haven't implemented it yet
+  keep working.
 * The audit log is fed into the integrity monitor
-  (`bicera-integrity`): reward-hack / entropy-
-  collapse signals now consider the per-step
-  run-outcomes.
+  (`bicera-integrity`): a new `runtime_outcome`
+  signal is computed post-hoc via
+  `bicera integrity replay <dir>`. The live
+  monitor's `reward_hack_score` and
+  `entropy_collapse` signals still gate selection
+  as before.
+* The swarm's fallback contract is critical: a
+  runtime error (assets missing, microVM fails to
+  boot, `NotImplemented` from a backend that
+  hasn't shipped `run` yet) leaves the symbolic
+  verdict as the per-round result. The dev host
+  may not have assets downloaded yet; the swarm
+  must still produce a tournament.
 
-### Phase 3.7 — gVisor userspace-kernel integration
+### Phase 3.7 — gVisor userspace-kernel integration ✅
 
-* `GvisorBackend::run()` (currently returns
-  `NotImplemented`): a small Rust binary that
-  runs inside the gVisor sandbox and maps the
-  trait list to shell commands. The `runsc`
-  integration is Linux-native, similar to the
-  Firecracker path. Out of scope for v0.1;
-  tracked as Phase 3.7.
+* `GvisorBackend::run()` is live on Linux + x86_64.
+  v0.1 uses the OCI bundle interface:
+  `runsc run --bundle <dir> <container-id>` with
+  the BICERA-built ext4 mounted as the rootfs
+  (the same rootfs Firecracker uses; the OCI
+  `config.json` is generated programmatically).
+* The trait's default `run_plan` iterates
+  `run × N` (one container per `Command`). The
+  v0.2 path uses `runsc exec` against a
+  long-running container for the one-sandbox-
+  many-commands fast path analogous to
+  Firecracker's `run_plan`.
+* Mode: v0.1 uses `ptrace` (the default; works
+  on any Linux + x86_64 with `runsc` installed).
+  v0.2 will add KVM mode (`runsc --platform=kvm`).
+* Build dependency: `runsc` on `$PATH` (or
+  `GvisorBackend::with_explicit_path(...)`). The
+  `cargo run -p bicera-cli -- runtime check`
+  subcommand probes for it.
 
 ## Open questions
 

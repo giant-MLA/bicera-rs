@@ -89,7 +89,7 @@ but the default must hold.
 | **No privileged operations** | enforced | No `setuid`, no `CAP_*`, no raw sockets. |
 | **CPU/memory caps** | 1 CPU, 512 MB | Limits the blast radius of a runaway genome. |
 | **Wall-clock cap** | 30 seconds | Prevents indefinite hangs. |
-| **Audit log** | every syscall | Reconstructable post-mortem. |
+| **Audit log** | every run (per `Command` when `run_plan` is used) | Reconstructable post-mortem; one JSON per `Command` with `genome_id` populated (Phase 3.6+). |
 
 The sandbox tech is **gVisor** (runsc) or **Firecracker**
 depending on deployment. Containerd + seccomp is the
@@ -146,6 +146,36 @@ The auditor's "closed loop" mode (forbidden-set
 updates) is the closest BICERA comes to a *runtime*
 safety mechanism. Even with the relaxed posture,
 it's still opt-in.
+
+### Integrity monitor signals (v1.1, Phase 3.6+)
+
+The integrity monitor emits three signals:
+
+* `reward_hack_score` — rolling divergence between
+  `monitor_satisfaction_rate` and `fitness_rate`
+  (live, computed per-round from the monitor's
+  per-agent history).
+* `entropy_collapse` — the recent drop in policy
+  entropy (live, from the policy weights).
+* `runtime_outcome` — the fraction of recent
+  runtime `RunOutcome`s whose `exit_code != 0` or
+  which hit a resource cap. **Post-hoc only:**
+  computed from the runtime's audit log via
+  `bicera integrity replay <dir>`, not by the
+  live monitor's `observe` loop.
+
+The `is_flagged` predicate uses the `max` of the
+three signals. The strict `both_signals_fire`
+conjunction (which gates `Quarantine` vs.
+`InspectGenome`) is the live 2-way conjunction of
+`reward_hack_score` and `entropy_collapse` only —
+the `runtime_outcome` is intentionally excluded
+from the conjunction to keep the real-time canary
+separate from the forensic check. The audit log
+*is* the safety trail: every per-`Command` run
+writes a `RunAuditEntry` to `cfg.audit_log_dir`,
+with the `genome_id` populated from the plan (Phase
+3.6+).
 
 ## Review cadence
 

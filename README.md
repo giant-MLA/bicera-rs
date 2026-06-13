@@ -93,7 +93,7 @@ defender policies.
 | `bicera-auditor` | **NEW** — structured fuzzing set (third population), JSON+Markdown audit reports, closed-loop opt-in |
 | `bicera-integrity` | **NEW** — tournament integrity monitor (reward-hack + entropy-collapse canary), flag-only by default |
 | `bicera-toolgen` | **NEW** — real tool emission: defender genomes → YARA / Sigma / Sysmon / bash artifacts |
-| `bicera-runtime` | **NEW (Phase 3.3 in progress)** — gVisor / Firecracker / containerd execution sandbox: config, threat model, **`is_safe_to_run` gate**, **trait → shell registry**, `RuntimeEmitter`, **concrete backends** (`GvisorBackend` probes `runsc`; `FirecrackerBackend` boots a microVM on Linux + x86_64 with API-socket protocol, 9p IPC, SHA-256-verified assets, audit log; containerd is a probe-only stub), **`detect_backend()`**, **`WslBridge` on Windows** |
+| `bicera-runtime` | **NEW (Phase 3.7 done)** — gVisor / Firecracker / containerd execution sandbox: config, threat model, **`is_safe_to_run` gate`, **trait → shell registry**, `RuntimeEmitter`, **concrete backends** (`GvisorBackend` spawns `runsc run --bundle` with the BICERA rootfs and an OCI `config.json`; `FirecrackerBackend` boots a microVM on Linux + x86_64 with API-socket protocol, 9p IPC, SHA-256-verified assets, audit log, `run_plan` for one-boot N-commands; `ContainerdBackend` runs `ctr run --rm` with a vanilla Alpine image, OCI bundle from `tools/make-oci.sh`), **`detect_backend()`**, **`WslBridge` on Windows** |
 | `bicera-datasets` | Bundled MITRE ATT&CK + D3FEND technique fingerprints |
 | `bicera-rl` | PPO trainer, envs, policy net, checkpoint save/load |
 | `bicera-swarm` | N×M coordinator, federated averaging, leaderboard, **per-pathogen novelty**, **integrity wiring**, **`runtime: RuntimeConfig`** |
@@ -148,12 +148,10 @@ Four-phase plan, documented in
   {config,check,emit,run}` CLI subcommands,
   `GET /api/runtime/status`). The
   `is_safe_to_run` gate refuses genomes carrying any
-  of the seven offensive `BehaviourTag`s. Per-step
-  execution in the swarm match loop is the next
-  phase; gVisor `run()` integration is Phase 3.7+.
-  Safety floor still enforced via
+  of the seven offensive `BehaviourTag`s. Safety
+  floor still enforced via
   `RuntimeConfig::meets_safety_floor`.
-  **Phase 3.3 in progress.** `FirecrackerBackend::run()`
+  **Phase 3.3 done.** `FirecrackerBackend::run()`
   actually boots a microVM on Linux + x86_64 (full
   API-socket protocol hand-rolled over
   `std::os::unix::net::UnixStream`; 9p share for
@@ -166,6 +164,34 @@ Four-phase plan, documented in
   should live in the WSL2 VFS (`~/projects/bicera-rs`),
   not on DrvFs. The maintainer-side rootfs prep
   is `crates/bicera-runtime/tools/build-rootfs.sh`.
+  **Phase 3.6 done.** The `RuntimeBackend` trait
+  gained a `run_plan` method (one VM boot, N
+  commands). `FirecrackerBackend::run_plan` is the
+  v0.2 fast path; the default impl iterates
+  `run × N` for backends that haven't shipped
+  `run_plan` yet. `SwarmCoordinator::step` calls
+  `backend.run_plan` per defender tool after the
+  symbolic verdict; runtime errors fall back to the
+  symbolic verdict. The audit log gets a
+  per-`Command` `RunAuditEntry` with `genome_id`
+  populated from the plan. The integrity monitor's
+  new `runtime_outcome` signal is computed post-hoc
+  via `bicera integrity replay <dir>`.
+  **Phase 3.4 done.** `ContainerdBackend::run()`
+  uses the `ctr` CLI shim (`ctr run --rm`) with a
+  vanilla Alpine image; `tools/make-oci.sh` packs
+  the BICERA-built ext4 into an OCI bundle for
+  air-gapped dev hosts. v0.1 is one container per
+  `Command`; v0.2 will use the CRI gRPC API for
+  one-sandbox-many-commands.
+  **Phase 3.7 done.** `GvisorBackend::run()` spawns
+  `runsc run --bundle <dir> <id>` with the BICERA
+  rootfs (the same ext4 as Firecracker) and a
+  programmatically-generated OCI `config.json`.
+  v0.1 is one container per `Command`; v0.2 will
+  use `runsc exec` for the one-sandbox-many-
+  commands fast path. The next per the reordered
+  roadmap is Phase 2 (ML scoring).
 * ⏳ **Phase 4 — Real CVE / MITRE feeds.** v2 work.
 
 ## Quick start

@@ -138,6 +138,15 @@ building on the Chapter-two RL upgrade. The major changes:
   via `--experimental-closed-loop`. v1 documents but
   does not implement a meta-monitor (the monitor is
   itself a fitness function; v2 work).
+* **Post-hoc `runtime_outcome` (Phase 3.6+)** — a
+  third signal computed from the runtime's audit log
+  via `bicera integrity replay <dir>`. The score is
+  the fraction of recent audit entries whose
+  `exit_code != 0` or `hit_resource_cap = true`.
+  Contributes to `is_flagged` (via the `combined`
+  max) but not to the strict `both_signals_fire`
+  conjunction — see the `lib.rs` doc-comment for
+  the design rationale.
 
 Tests: 213 → 271 passing (a +27 increase from Chapter 2).
 The single pre-existing failure is the

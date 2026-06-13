@@ -44,6 +44,31 @@
 //! signal could be a legitimate strategy shift; the
 //! conjunction is the canary.
 //!
+//! ## v1.1 (Phase 3.6+) — post-hoc `runtime_outcome`
+//!
+//! A third signal, `runtime_outcome`, is computed
+//! post-hoc from the runtime's audit log
+//! (`bicera_runtime::firecracker::write_audit_entry`).
+//! The score is the fraction of the most recent
+//! `config.window` audit entries whose `exit_code != 0`
+//! or whose `hit_resource_cap` is `true`. The live
+//! monitor's `observe` does not update it — the
+//! `runtime_outcome` field is `0.0` from
+//! `compute_signals` (the live path) and is
+//! populated by `compute_signals_from_audit_log` (the
+//! post-hoc path).
+//!
+//! `runtime_outcome` contributes to the
+//! `is_flagged` predicate (via the `combined` max)
+//! but does **not** participate in the strict
+//! `both_signals_fire` conjunction. The conjunction
+//! is the live monitor's escalation gate (it
+//! triggers `Quarantine` over `InspectGenome`);
+//! mixing a post-hoc signal into that gate would
+//! conflate the real-time canary with a forensic
+//! check. The CLI entry point is
+//! `bicera integrity replay <audit_log_dir>`.
+//!
 //! ## Effect on fitness
 //!
 //! v1 is **flag-only** by default — the score is recorded,
@@ -75,10 +100,12 @@
 #![deny(rust_2018_idioms)]
 #![warn(missing_docs)]
 
+pub mod audit_log;
 pub mod monitor;
 pub mod policy_entropy;
 pub mod signals;
 
+pub use audit_log::{compute_signals_from_audit_log, load_audit_log, AuditLogSummary};
 pub use monitor::{IntegrityFlag, IntegrityMonitor, MonitorConfig, RecommendedAction, FlagVerdict};
 pub use policy_entropy::{action_distribution_from_weights, policy_entropy, ENTROPY_DIM};
 pub use signals::{compute_signals, MonitorSignals, SignalConfig};

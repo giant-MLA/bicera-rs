@@ -20,17 +20,26 @@
 //! wheel assets: an out-of-band fetcher, a content-
 //! addressed cache, no in-runtime `curl`.
 //!
-//! ## Trait-cost honesty (v0.1 limitation)
+//! ## Per-`RuntimePlan` execution (Phase 3.6)
 //!
-//! v0.1 invokes one microVM per `Command` (the trait
-//! signature is `fn run(&self, &RuntimeConfig, &str,
-//! &[&str])`). Boot is ~125 ms; per-`RuntimePlan`
-//! execution is Phase 3.6+ work and will require a
-//! `run_plan` method on the trait.
+//! [`RuntimeBackend::run_plan`] is implemented in this
+//! module: one microVM boot, N commands, N per-Command
+//! `RunAuditEntry` writes (with `genome_id` populated
+//! from the plan). The guest's `/sbin/init` (built by
+//! `tools/build-rootfs.sh`) loops on a `next` sentinel
+//! file: the host writes the next `cmd.sh` and re-touches
+//! `next` between commands; the guest runs `cmd.sh`,
+//! writes `done`, and loops until the host stops setting
+//! `next`. The wall-clock cap from `cfg.limits` applies
+//! to each command. The per-`Command` `run` path is
+//! preserved for callers that only have a single
+//! (program, args) and don't want to build a
+//! `RuntimePlan` first.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use crate::config::{NetworkPolicy, RuntimeConfig};
+use crate::emitter::RuntimePlan;
 use crate::probe::probe_on_path;
 use crate::shell::shell_quote;
 use crate::backend::{BackendError, BackendKind, RunOutcome, RuntimeBackend};
@@ -76,6 +85,19 @@ pub const STDERR_FILE_NAME: &str = "stderr";
 /// Filename of the captured exit code (one byte: ASCII
 /// digit + newline).
 pub const EXIT_CODE_FILE_NAME: &str = "exit_code";
+/// Filename of the host→guest "next command" sentinel
+/// (Phase 3.6+). The guest's init loops while this file
+/// exists; the host creates it for each command in the
+/// plan and removes it after the last command.
+pub const NEXT_FILE_NAME: &str = "next";
+/// Filename of the guest→host "command done" sentinel.
+/// The guest touches this file after each command's
+/// `sync`; the host polls for it.
+pub const DONE_FILE_NAME: &str = "done";
+
+/// Default poll interval when waiting for the guest to
+/// signal `done`. 20 ms matches the v0.1 wall-clock poll.
+pub const DONE_POLL: Duration = Duration::from_millis(20);
 
 /// Default timeout for waiting on the API socket to
 /// appear after `firecracker` is spawned.
@@ -718,6 +740,292 @@ impl RuntimeBackend for crate::backend::FirecrackerBackend {
         }
         run_outcome
     }
+
+    /// Phase 3.6+: per-`RuntimePlan` execution. One VM
+    /// boot, N commands, N per-`Command` `RunAuditEntry`
+    /// writes (with `genome_id` populated from the plan).
+    ///
+    /// The guest's init (built by `tools/build-rootfs.sh`)
+    /// loops on a `next` sentinel: the host writes the next
+    /// `cmd.sh` and re-touches `next` between commands; the
+    /// guest runs `cmd.sh`, writes `done`, and loops until
+    /// the host stops setting `next`. The wall-clock cap
+    /// from `cfg.limits` applies to each command.
+    fn run_plan(
+        &self,
+        cfg: &RuntimeConfig,
+        plan: &RuntimePlan,
+    ) -> Result<Vec<RunOutcome>, BackendError> {
+        // 1. Safety floor + no-network (same contract as `run`).
+        if !cfg.meets_safety_floor() {
+            return Err(BackendError::IncompatibleConfig(
+                "config does not meet safety floor (see RuntimeConfig::meets_safety_floor)"
+                    .into(),
+            ));
+        }
+        if !matches!(cfg.network, NetworkPolicy::Disabled) {
+            return Err(BackendError::IncompatibleConfig(format!(
+                "firecracker microVM has no NIC; cfg.network = {:?} not supported",
+                cfg.network
+            )));
+        }
+        // 2. Empty plan: error (the v0.1 contract).
+        if plan.commands.is_empty() {
+            return Err(BackendError::Spawn("empty plan".into()));
+        }
+        // 3. Firecracker binary + assets.
+        let fc_path = probe_on_path("firecracker")
+            .ok_or(BackendError::NotInstalled(BackendKind::Firecracker))?;
+        let assets = FirecrackerAssets::discover(cfg)?;
+        // 4. Workdir + share dir. The share tag is the workdir
+        //    itself (the existing per-Command `run` uses the
+        //    same layout).
+        let workdir = std::env::temp_dir().join(format!(
+            "bicera-fc-plan-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        if let Err(e) = fs::create_dir_all(&workdir) {
+            return Err(BackendError::Spawn(format!("create workdir: {e}")));
+        }
+        let share_dir = workdir.clone();
+        let api_sock = workdir.join("api.sock");
+        let log_path = workdir.join("fc.log");
+        let done_path = share_dir.join(DONE_FILE_NAME);
+        let next_path = share_dir.join(NEXT_FILE_NAME);
+        // 5. Write the first command + `next` sentinel so
+        //    the guest's init-loop has work to do at boot.
+        let first = &plan.commands[0];
+        let first_args: Vec<&str> = first.args.iter().map(String::as_str).collect();
+        if let Err(e) = write_cmd_share(&share_dir, &first.program, &first_args) {
+            let _ = fs::remove_dir_all(&workdir);
+            return Err(BackendError::Spawn(format!("write share: {e}")));
+        }
+        if let Err(e) = fs::write(&next_path, b"") {
+            let _ = fs::remove_dir_all(&workdir);
+            return Err(BackendError::Spawn(format!("write next: {e}")));
+        }
+        // 6. Boot the VM ONCE.
+        let mem_size_mib = cfg.limits.memory_mb.max(256);
+        let spec = VmSpec::from_assets(&assets, &share_dir, mem_size_mib);
+        let mut child = match spawn_firecracker(&fc_path, &api_sock, &log_path) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&workdir);
+                return Err(e);
+            }
+        };
+        let pid = child.id();
+        if let Err(e) = put_json(&api_sock, "/machine-config", &spec) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_dir_all(&workdir);
+            return Err(e.into());
+        }
+        let boot = serde_json::json!({
+            "kernel_image_path": spec.kernel.kernel_image_path,
+            "boot_args": spec.kernel.boot_args,
+        });
+        if let Err(e) = put_json(&api_sock, "/boot-source", &boot) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_dir_all(&workdir);
+            return Err(e.into());
+        }
+        let rootfs = serde_json::json!({
+            "drive_id": spec.rootfs.drive_id,
+            "path_on_host": spec.rootfs.path_on_host,
+            "is_root_device": spec.rootfs.is_root_device,
+            "is_read_only": spec.rootfs.is_root_device,
+        });
+        if let Err(e) = put_json(&api_sock, "/drives/rootfs", &rootfs) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_dir_all(&workdir);
+            return Err(e.into());
+        }
+        let share = serde_json::json!({
+            "fs_id": spec.share.fs_id,
+            "path": spec.share.path,
+            "readonly": spec.share.readonly,
+        });
+        if let Err(e) = put_json(&api_sock, &format!("/fs/{}", spec.share.fs_id), &share) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_dir_all(&workdir);
+            return Err(e.into());
+        }
+        let start = serde_json::json!({ "action_type": "InstanceStart" });
+        if let Err(e) = put_json(&api_sock, "/actions", &start) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_dir_all(&workdir);
+            return Err(e.into());
+        }
+        // 7. Loop: poll for `done`, read result, write next
+        //    command. Per-command wall-clock cap.
+        let mut outcomes = Vec::with_capacity(plan.commands.len());
+        let wall = Duration::from_secs(cfg.limits.wall_clock_seconds as u64);
+        let assets_dir = assets
+            .kernel
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_default();
+        for (i, cmd) in plan.commands.iter().enumerate() {
+            let started = Instant::now();
+            let wait_start = Instant::now();
+            // 7a. Wait for the guest to write `done` (or
+            //     fail). The guest's `sleep 0.05` after
+            //     `touch done` gives the host time to write
+            //     the next `next` file before the guest
+            //     re-enters the `while` check.
+            loop {
+                if done_path.exists() {
+                    break;
+                }
+                if let Ok(Some(status)) = child.try_wait() {
+                    // VM died unexpectedly (kernel panic,
+                    // guest poweroff without a `done`).
+                    // Kill cleanly, mark the rest as
+                    // skipped.
+                    let _ = child.wait();
+                    let _ = fs::remove_dir_all(&workdir);
+                    let partial = read_share_result(&share_dir).unwrap_or_default();
+                    outcomes.push(partial_outcome(partial, started.elapsed().as_millis() as u64));
+                    for _ in (i + 1)..plan.commands.len() {
+                        outcomes.push(skipped_outcome("skipped: VM died"));
+                    }
+                    return Ok(outcomes);
+                }
+                if wait_start.elapsed() >= wall {
+                    // Watchdog — kill the VM and mark this
+                    // command + the rest as hit_resource_cap.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = fs::remove_dir_all(&workdir);
+                    let partial =
+                        read_share_result(&share_dir).unwrap_or_default();
+                    outcomes.push(partial_outcome(
+                        partial,
+                        started.elapsed().as_millis() as u64,
+                    ));
+                    for _ in (i + 1)..plan.commands.len() {
+                        outcomes.push(skipped_outcome("skipped: previous command timeout"));
+                    }
+                    return Ok(outcomes);
+                }
+                std::thread::sleep(DONE_POLL);
+            }
+            let cmd_wall = started.elapsed().as_millis() as u64;
+            // 7b. Read the result.
+            let result = match read_share_result(&share_dir) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = fs::remove_dir_all(&workdir);
+                    return Err(BackendError::ApiSocket(format!(
+                        "read share result: {e}"
+                    )));
+                }
+            };
+            let outcome = RunOutcome {
+                exit_code: result.exit_code,
+                stdout: result.stdout.clone(),
+                stderr: result.stderr.clone(),
+                duration_ms: cmd_wall,
+                hit_resource_cap: false,
+            };
+            // 7c. Per-Command audit entry. Phase 3.6:
+            //     populate `genome_id` from the plan.
+            let entry = RunAuditEntry {
+                ts: chrono::Utc::now().to_rfc3339(),
+                genome_id: Some(plan.genome_id.0.to_string()),
+                program: cmd.program.clone(),
+                args: cmd.args.clone(),
+                kernel_sha256: assets.kernel_sha256.clone(),
+                rootfs_sha256: assets.rootfs_sha256.clone(),
+                duration_ms: cmd_wall,
+                exit_code: result.exit_code,
+                hit_resource_cap: false,
+                stdout: result.stdout.clone(),
+                stderr: result.stderr.clone(),
+                firecracker_pid: Some(pid),
+                assets_dir: assets_dir.clone(),
+                audit_log_dir: cfg.audit_log_dir.clone(),
+            };
+            if let Err(e) = write_audit_entry(cfg, &entry) {
+                tracing::warn!(error = %e, "audit log write failed");
+            }
+            outcomes.push(outcome);
+            // 7d. If there are more commands, rewrite
+            //     `cmd.sh` and re-touch `next`. The guest
+            //     has a `sleep 0.05` after `touch done`
+            //     which gives us this window.
+            if i + 1 < plan.commands.len() {
+                let next_cmd = &plan.commands[i + 1];
+                let next_args: Vec<&str> =
+                    next_cmd.args.iter().map(String::as_str).collect();
+                if let Err(e) = write_cmd_share(&share_dir, &next_cmd.program, &next_args) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = fs::remove_dir_all(&workdir);
+                    return Err(BackendError::Spawn(format!(
+                        "rewrite share: {e}"
+                    )));
+                }
+                let _ = fs::remove_file(&done_path);
+                if let Err(e) = fs::write(&next_path, b"") {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = fs::remove_dir_all(&workdir);
+                    return Err(BackendError::Spawn(format!(
+                        "rewrite next: {e}"
+                    )));
+                }
+            } else {
+                // Last command — don't re-touch `next`, so
+                // the guest's `while` exits, umounts, and
+                // powers off.
+                let _ = fs::remove_file(&next_path);
+            }
+        }
+        // 8. Best-effort: wait for the guest to power off.
+        //     The VM should exit on its own after the last
+        //     command (no `next`). We don't fail the run if
+        //     the wait is slow — the per-Command outcomes
+        //     are already collected.
+        let _ = child.wait();
+        let _ = fs::remove_dir_all(&workdir);
+        Ok(outcomes)
+    }
+}
+
+/// Build a `RunOutcome` for a command that the host
+/// couldn't read a result for (VM died, watchdog). The
+/// exit_code is the partial result from the share; if the
+/// share was unreadable, exit_code = -1.
+fn partial_outcome(result: ShareResult, duration_ms: u64) -> RunOutcome {
+    RunOutcome {
+        exit_code: result.exit_code,
+        stdout: result.stdout,
+        stderr: result.stderr,
+        duration_ms,
+        hit_resource_cap: true,
+    }
+}
+
+/// Build a `RunOutcome` for a command the host never even
+/// tried to run (because an earlier command in the plan
+/// errored or timed out).
+fn skipped_outcome(reason: &str) -> RunOutcome {
+    RunOutcome {
+        exit_code: -1,
+        stdout: String::new(),
+        stderr: reason.into(),
+        duration_ms: 0,
+        hit_resource_cap: true,
+    }
 }
 
 enum WaitResult {
@@ -1054,5 +1362,117 @@ mod tests {
         assert!(outcome.stdout.is_empty());
         // The run should be fast (well under 30s).
         assert!(outcome.duration_ms < 30_000);
+    }
+
+    // -- run_plan tests (Phase 3.6) ----------------------------------------
+
+    use crate::emitter::RuntimeEmitter;
+    use bicera_core::{Generation, Genome, GenomeId, Lineage, Trait};
+
+    /// A two-trait clean genome for run_plan tests.
+    fn two_trait_genome() -> Genome {
+        Genome::new(
+            GenomeId(101),
+            vec![
+                Trait::ScanFile {
+                    path_pattern: "/var/log".into(),
+                    recursive: true,
+                },
+                Trait::LogAlert {
+                    severity: 3,
+                    channel: "ops".into(),
+                },
+            ],
+            Generation(0),
+            Lineage::seed(),
+            "test",
+        )
+        .expect("non-empty")
+    }
+
+    #[test]
+    fn next_and_done_file_names_match_guest_init() {
+        // The guest's init (build-rootfs.sh) reads/writes
+        // /etc/bicera/next and /etc/bicera/done. The host's
+        // run_plan uses the constants below. If the guest
+        // and host drift, the loop deadlocks. This test is
+        // a string-level guard against that drift.
+        assert_eq!(NEXT_FILE_NAME, "next");
+        assert_eq!(DONE_FILE_NAME, "done");
+        // The constants are also referenced by the share
+        // layout — the existing per-Command `run` path
+        // doesn't touch them, but the per-Plan path uses
+        // them on every iteration.
+        assert_ne!(NEXT_FILE_NAME, CMD_SCRIPT_NAME);
+        assert_ne!(DONE_FILE_NAME, CMD_SCRIPT_NAME);
+    }
+
+    #[test]
+    fn run_plan_refuses_empty_plan() {
+        // An empty plan is rejected before any asset
+        // discovery, so this test does not require
+        // firecracker or cached assets.
+        let cfg = RuntimeConfig::default();
+        let backend: Box<dyn RuntimeBackend> =
+            Box::new(crate::backend::FirecrackerBackend::new());
+        let empty_plan = RuntimePlan {
+            genome_id: GenomeId(0),
+            commands: vec![],
+            manifest: crate::emitter::RuntimeManifest {
+                n_commands: 0,
+                n_refused: 0,
+                refused_tags: vec![],
+                timestamp: String::new(),
+                config: cfg.clone(),
+                fingerprint: 0,
+            },
+        };
+        let res = backend.run_plan(&cfg, &empty_plan);
+        match res {
+            Err(BackendError::Spawn(msg)) => assert!(msg.contains("empty plan")),
+            other => panic!("expected Spawn(\"empty plan\"), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_plan_refuses_unsafe_config() {
+        // A config that violates the safety floor is
+        // rejected before any asset discovery. Mirrors
+        // the v0.1 `run` contract.
+        let mut cfg = RuntimeConfig::default();
+        cfg.audit_log = false; // violates the floor
+        let plan = RuntimeEmitter::new()
+            .emit(&two_trait_genome())
+            .expect("emit");
+        let backend: Box<dyn RuntimeBackend> =
+            Box::new(crate::backend::FirecrackerBackend::new());
+        let res = backend.run_plan(&cfg, &plan);
+        match res {
+            Err(BackendError::IncompatibleConfig(msg)) => {
+                assert!(msg.contains("safety floor"), "got: {msg}");
+            }
+            other => panic!("expected IncompatibleConfig, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_plan_refuses_unsafe_config_with_loopback_network() {
+        // Same shape as the v0.1 `run` test: a
+        // non-Disabled network also fails the safety
+        // floor.
+        let mut cfg = RuntimeConfig::default();
+        cfg.network = NetworkPolicy::Loopback;
+        let plan = RuntimeEmitter::new()
+            .emit(&two_trait_genome())
+            .expect("emit");
+        let backend: Box<dyn RuntimeBackend> =
+            Box::new(crate::backend::FirecrackerBackend::new());
+        let res = backend.run_plan(&cfg, &plan);
+        match res {
+            Err(BackendError::IncompatibleConfig(msg)) => {
+                assert!(msg.contains("safety floor"), "got: {msg}");
+            }
+            other => panic!("expected IncompatibleConfig, got {other:?}"),
+        }
     }
 }
