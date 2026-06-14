@@ -17,6 +17,7 @@ members = [
     "crates/bicera-rl",
     "crates/bicera-swarm",
     "crates/bicera-server",
+    "crates/bicera-cve-feeds",
 ]
 
 [workspace.package]
@@ -41,6 +42,7 @@ bicera-integrity = { path = "crates/bicera-integrity" }
 bicera-toolgen   = { path = "crates/bicera-toolgen" }
 bicera-runtime   = { path = "crates/bicera-runtime" }
 bicera-datasets  = { path = "crates/bicera-datasets" }
+bicera-cve-feeds = { path = "crates/bicera-cve-feeds" }
 bicera-rl        = { path = "crates/bicera-rl" }
 bicera-swarm     = { path = "crates/bicera-swarm" }
 bicera-server    = { path = "crates/bicera-server" }
@@ -67,6 +69,7 @@ tower       = "0.4"
 tower-http  = { version = "0.5", features = ["cors", "fs", "trace"] }
 # WebSockets via axum's built-in support
 uuid        = { version = "1", features = ["v4", "serde"] }
+chrono      = "0.4"
 # RL: pure-Rust PPO implementation (see `docs/training.md` for why we
 # did not pull in Burn). A `PolicyNet` trait abstracts the network so
 # a Burn backend can be swapped in later.

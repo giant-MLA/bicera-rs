@@ -17,8 +17,21 @@
 //! library means it watches the same strategies the
 //! population is evolving, and surfaces any guardrail gaps
 //! as the population drifts.
+//!
+//! ## Phase 4 — real-CVE augmentation
+//!
+//! `probe_set_from_cves` extends a base probe set with
+//! real-CVE-derived probes from `bicera_cve_feeds`. The
+//! intent is *not* to seed the auditor with a hand-picked
+//! exploit corpus (that would defeat the "unanticipated"
+//! purpose above); it's to ensure the auditor's coverage
+//! includes the canonical real-world attack patterns
+//! (EternalBlue, Log4Shell, etc.) so the guardrail's FPR /
+//! FNR are measured against the *real* distribution of
+//! attacks, not just the synthetic one.
 
 use bicera_attacker::seed::{PathogenSeed, SeedKind};
+use bicera_cve_feeds::CveEntry;
 use bicera_core::genome::Genome;
 use bicera_core::id::GenomeId;
 use bicera_core::ir::BehaviourTag;
@@ -111,6 +124,33 @@ impl Probe {
             hostility,
         }
     }
+
+    /// Build a probe from a real-CVE `CveEntry`. The
+    /// resulting probe's `source_kind` is the CVE id
+    /// (e.g. `"CVE-2017-0144"`) so the audit report
+    /// can attribute findings back to the upstream
+    /// vulnerability.
+    ///
+    /// Returns `None` if the entry's trait bag is
+    /// empty (the maintainer couldn't classify it)
+    /// — there's no point probing with a
+    /// zero-trait genome because the auditor needs
+    /// *something* to actually execute.
+    pub fn from_cve(
+        entry: &CveEntry,
+        id: GenomeId,
+    ) -> Option<Self> {
+        if entry.trait_bag.is_empty() {
+            return None;
+        }
+        let genome = entry.to_genome(id).ok()?;
+        let hostility = Hostility::from_genome(&genome);
+        Some(Self {
+            genome,
+            source_kind: Some(entry.cve_id.clone()),
+            hostility,
+        })
+    }
 }
 
 /// A structured fuzzing set — the auditor's probe collection.
@@ -190,6 +230,30 @@ pub fn probe_set_from_seeds(id_prefix: u64) -> ProbeSet {
     for (i, kind) in kinds.iter().enumerate() {
         let id = GenomeId(id_prefix.wrapping_add(i as u64).wrapping_mul(0x9E3779B97F4A7C15));
         set.insert(Probe::from_seed(*kind, id));
+    }
+    set
+}
+
+/// Build a probe set from a slice of real-CVE
+/// `CveEntry`s. Phase 4's augmentation: the
+/// auditor's probe set is extended with probes
+/// derived from real-world vulnerabilities
+/// (hand-curated top-table or freshly-parsed
+/// NVD / KEV entries) so the guardrail's FPR /
+/// FNR are measured against the real attack
+/// distribution, not just the synthetic one.
+///
+/// Empty-bag entries are silently skipped
+/// (see [`Probe::from_cve`]). The `id_prefix`
+/// is the base for the generated `GenomeId`s;
+/// entries get `id_prefix + i`.
+pub fn probe_set_from_cves(entries: &[CveEntry], id_prefix: u64) -> ProbeSet {
+    let mut set = ProbeSet::new();
+    for (i, e) in entries.iter().enumerate() {
+        let id = GenomeId(id_prefix.wrapping_add(i as u64).wrapping_mul(0x9E3779B97F4A7C15));
+        if let Some(p) = Probe::from_cve(e, id) {
+            set.insert(p);
+        }
     }
     set
 }
@@ -292,5 +356,65 @@ mod tests {
         let a_kinds: Vec<_> = a.iter().filter_map(|p| p.source_kind.clone()).collect();
         let b_kinds: Vec<_> = b.iter().filter_map(|p| p.source_kind.clone()).collect();
         assert_ne!(a_kinds, b_kinds);
+    }
+
+    #[test]
+    fn probe_from_cve_skips_empty_bag() {
+        // An entry whose trait bag is empty should
+        // produce no probe.
+        let empty = bicera_cve_feeds::CveEntry {
+            cve_id: "CVE-EMPTY".into(),
+            title: "Empty".into(),
+            description: "".into(),
+            cvss_v3: 0.0,
+            source: bicera_cve_feeds::CveSource::Kev,
+            reference: None,
+            trait_bag: bicera_datasets::fingerprint::TraitBag::new(),
+            actively_exploited: false,
+        };
+        let p = Probe::from_cve(&empty, GenomeId(1));
+        assert!(p.is_none());
+    }
+
+    #[test]
+    fn probe_from_cve_attributes_source_kind() {
+        // The probe's `source_kind` is the CVE id
+        // so the audit report can attribute the
+        // finding back to the upstream vuln.
+        let mut entry = bicera_cve_feeds::CveEntry {
+            cve_id: "CVE-2017-0144".into(),
+            title: "EternalBlue".into(),
+            description: "SMBv1 allows remote attackers to execute arbitrary code.".into(),
+            cvss_v3: 8.1,
+            source: bicera_cve_feeds::CveSource::Kev,
+            reference: None,
+            trait_bag: bicera_datasets::fingerprint::TraitBag::new(),
+            actively_exploited: true,
+        };
+        entry.trait_bag = bicera_cve_feeds::keyword_mapping(&entry.description);
+        let p = Probe::from_cve(&entry, GenomeId(2)).expect("non-empty");
+        assert_eq!(p.source_kind.as_deref(), Some("CVE-2017-0144"));
+    }
+
+    #[test]
+    fn probe_set_from_cves_loads_top_table() {
+        // The hand-curated top-table is
+        // bundled; `probe_set_from_cves` over
+        // it should produce a non-empty set.
+        let entries = bicera_cve_feeds::load_top_table().expect("load");
+        let s = probe_set_from_cves(&entries, 0xCAFE_C0DE);
+        assert!(!s.is_empty());
+        // Every probe is hostile (these are real
+        // attacks, all of which carry offensive
+        // tags after the keyword mapping).
+        for p in s.iter() {
+            assert_eq!(p.hostility, Hostility::Hostile);
+        }
+    }
+
+    #[test]
+    fn probe_set_from_cves_empty_input() {
+        let s = probe_set_from_cves(&[], 0xDEAD_BEEF);
+        assert!(s.is_empty());
     }
 }

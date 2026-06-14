@@ -7,11 +7,13 @@ license.workspace = true
 description = "Immune agent that analyses pathogens and repurposes their genomes into benign tools."
 
 [dependencies]
-bicera-core    = { workspace = true }
-bicera-sandbox = { workspace = true }
-bicera-memory  = { workspace = true }
-bicera-wetware = { workspace = true }
-bicera-attacker = { workspace = true }
+bicera-core      = { workspace = true }
+bicera-sandbox   = { workspace = true }
+bicera-memory    = { workspace = true }
+bicera-wetware   = { workspace = true }
+bicera-attacker  = { workspace = true }
+bicera-datasets  = { workspace = true }
+bicera-cve-feeds = { workspace = true }
 serde          = { workspace = true }
 serde_json     = { workspace = true }
 thiserror      = { workspace = true }

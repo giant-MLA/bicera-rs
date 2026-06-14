@@ -24,6 +24,7 @@ bicera-toolgen   = { workspace = true }
 bicera-rl        = { workspace = true }
 bicera-swarm     = { workspace = true }
 bicera-runtime   = { workspace = true }
+bicera-cve-feeds = { workspace = true }
 clap             = { workspace = true }
 anyhow           = { workspace = true }
 serde            = { workspace = true }

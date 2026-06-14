@@ -727,6 +727,20 @@ impl DefenderAgent {
                     .expect("non-empty seed"),
             );
         }
+        // Phase 4: real-CVE seed material. The
+        // hand-curated top-table is bundled into the
+        // binary; load it and add a handful of
+        // CVE-derived seeds so the defender
+        // population starts with exposure to
+        // real-world attack patterns. Failures
+        // (empty table, parser error) are silent —
+        // we just skip the seed-augmentation step.
+        // The defender's GA still works without it.
+        if let Ok(entries) = bicera_cve_feeds::load_top_table() {
+            let id_base = GenomeId(0xC1A0_BEEF);
+            let cve_seeds = crate::seed::seeds_from_cves(&entries, id_base);
+            raw.extend(cve_seeds);
+        }
         // Apply the diversity filter. Rejected seeds are
         // dropped; we don't top up with fillers because the
         // defender's seed library is small (6) and a strict

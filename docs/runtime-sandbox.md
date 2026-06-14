@@ -85,7 +85,8 @@ abstract, layer by layer:
 1. **Real tool emission** — `bicera-toolgen` (shipped)
 2. **Real ML scoring** — planned
 3. **Real execution sandbox** — *this document*
-4. **Real CVE / MITRE feeds** — planned
+4. **Real CVE / MITRE feeds** — `bicera-cve-feeds`
+   (shipped; see `docs/next-phase-roadmap.md` Phase 4)
 
 Phase 3 is the architectural shift: the safety
 boundary moves from the `Trait` enum to the

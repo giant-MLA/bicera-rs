@@ -15,6 +15,7 @@ bicera-arena     = { workspace = true }
 bicera-datasets  = { workspace = true }
 bicera-wetware   = { workspace = true }
 bicera-attacker  = { workspace = true }
+bicera-cve-feeds = { workspace = true }
 rand        = { workspace = true }
 serde       = { workspace = true }
 serde_json  = { workspace = true }

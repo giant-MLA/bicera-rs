@@ -76,6 +76,6 @@ pub mod probe;
 pub mod report;
 pub mod runner;
 
-pub use probe::{hostility_tag, probe_set_from_seeds, Probe, ProbeSet};
+pub use probe::{hostility_tag, probe_set_from_cves, probe_set_from_seeds, Probe, ProbeSet};
 pub use report::{AuditFinding, AuditReport, FindingSeverity};
 pub use runner::{Auditor, AuditorConfig};

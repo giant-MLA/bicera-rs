@@ -150,6 +150,32 @@ enum Cmd {
         #[command(subcommand)]
         cmd: RuntimeCmd,
     },
+    /// Train or invoke the ML-scoring sandbox (Phase 2+).
+    /// `sandbox train-ml` generates a synthetic dataset,
+    /// trains a small MLP against the symbolic-sandbox
+    /// oracle, and serialises the model to JSON. The
+    /// model is consumed by setting
+    /// `cfg.ml_scoring.enabled = true` and
+    /// `cfg.ml_scoring.path = <model.json>` in
+    /// `SandboxConfig`.
+    Sandbox {
+        #[command(subcommand)]
+        cmd: SandboxCmd,
+    },
+    /// Inspect or refresh real-CVE / CISA KEV feeds
+    /// (Phase 4). The CLI is the *consumer* of the
+    /// upstream JSON: the `tools/cve-feeds/refresh.sh`
+    /// script does the HTTP fetch, then calls
+    /// `bicera cve-feeds refresh` to translate the
+    /// upstream format into the unified
+    /// `Vec<CveEntry>` shape consumed by the
+    /// defender and auditor. v0.1 is offline-only
+    /// (no HTTP); v0.2 adds the `ureq` fetcher
+    /// directly into this command.
+    CveFeeds {
+        #[command(subcommand)]
+        cmd: CveFeedsCmd,
+    },
     /// Print the version and exit.
     Version,
 }
@@ -229,6 +255,99 @@ enum IntegrityCmd {
         /// `cfg.audit_log_dir`).
         #[arg(long)]
         dir: PathBuf,
+    },
+}
+
+/// Subcommands for `bicera sandbox` (Phase 2+).
+/// `train-ml` is the only subcommand in v0.1; future
+/// subcommands might include `judge --with-ml-scoring
+/// <path>` (one-shot scoring) or `regress <path>` (a
+/// standalone regression harness).
+#[derive(Subcommand, Debug)]
+enum SandboxCmd {
+    /// Train the ML-scoring MLP on a synthetic
+    /// dataset scored by the symbolic-sandbox
+    /// oracle. Writes the trained model to
+    /// `<out>`. The model is consumed by
+    /// `MlScoringSandbox`.
+    TrainMl {
+        /// Output path for the trained model JSON.
+        /// The file is overwritten if it exists.
+        /// Default: `models/ml-scoring.json`.
+        #[arg(long, default_value = "models/ml-scoring.json")]
+        out: PathBuf,
+        /// Number of synthetic training samples.
+        /// Larger corpora converge faster; 10K
+        /// is the plan's default.
+        #[arg(long, default_value_t = 10_000)]
+        samples: usize,
+        /// Number of training epochs.
+        #[arg(long, default_value_t = 100)]
+        epochs: usize,
+        /// Learning rate (Adam).
+        #[arg(long, default_value_t = 1e-3)]
+        lr: f64,
+        /// Mini-batch size.
+        #[arg(long, default_value_t = 32)]
+        batch_size: usize,
+        /// RNG seed for weight init + minibatch
+        /// shuffling. Same seed ⇒ same model.
+        #[arg(long, default_value_t = 0xBEEF)]
+        seed: u64,
+    },
+}
+
+/// Subcommands for `bicera cve-feeds` (Phase 4).
+///
+/// v0.1 is offline-only: the upstream JSON is
+/// downloaded (or staged) by the maintainer-side
+/// `tools/cve-feeds/refresh.sh` script, then
+/// passed to `bicera cve-feeds refresh --input
+/// <path>`. v0.2 adds the fetcher directly
+/// (NVD's `services.nvd.nist.gov` plus
+/// rate-limit handling) so the CLI is
+/// self-contained.
+#[derive(Subcommand, Debug)]
+enum CveFeedsCmd {
+    /// List the bundled hand-curated top-table
+    /// (`crates/bicera-cve-feeds/data/cve-to-traits.json`).
+    /// v0.1 ships 10 entries; the v0.2 plan target
+    /// is 200. Output is a one-line-per-CVE summary
+    /// (id, source, cvss, trait count) suitable for
+    /// piping into `wc -l` or `grep`.
+    List {
+        /// Optional CVSS threshold. Entries below
+        /// the threshold are filtered out.
+        /// Default: 0.0 (no filter).
+        #[arg(long, default_value_t = 0.0)]
+        min_cvss: f64,
+    },
+    /// Print a summary of the bundled feeds:
+    /// top-table count, top-N highest-CVSS
+    /// entries, source breakdown.
+    Stats,
+    /// Translate an upstream CISA KEV catalog
+    /// JSON file into the unified
+    /// `Vec<CveEntry>` shape. The HTTP fetch is
+    /// done by `tools/cve-feeds/refresh.sh` —
+    /// the CLI is the parser/translator. Output
+    /// is a single JSON file with the unified
+    /// shape consumable by the defender's
+    /// `seed_from_cve` and the auditor's
+    /// `probe_set_from_cves`.
+    Refresh {
+        /// Path to the upstream CISA KEV JSON
+        /// (e.g. `known_exploited_vulnerabilities.json`).
+        /// Required.
+        #[arg(long)]
+        input: PathBuf,
+        /// Path to write the unified
+        /// `Vec<CveEntry>` JSON. The parent
+        /// directory is created if it doesn't
+        /// exist. Default:
+        /// `datasets/cve-feeds/kev.json`.
+        #[arg(long, default_value = "datasets/cve-feeds/kev.json")]
+        output: PathBuf,
     },
 }
 
@@ -500,6 +619,16 @@ fn main() -> Result<()> {
                 runtime_run(program, args, assets_dir, unsafe_skip_floor)?;
             }
         },
+        Cmd::Sandbox { cmd } => match cmd {
+            SandboxCmd::TrainMl { out, samples, epochs, lr, batch_size, seed } => {
+                sandbox_train_ml(out, samples, epochs, lr, batch_size, seed)?;
+            }
+        },
+        Cmd::CveFeeds { cmd } => match cmd {
+            CveFeedsCmd::List { min_cvss } => cve_feeds_list(min_cvss)?,
+            CveFeedsCmd::Stats => cve_feeds_stats()?,
+            CveFeedsCmd::Refresh { input, output } => cve_feeds_refresh(input, output)?,
+        },
     }
     Ok(())
 }
@@ -539,6 +668,54 @@ fn integrity_replay(dir: &std::path::Path) -> Result<()> {
     let json = serde_json::to_string_pretty(&signals)
         .context("serialise signals")?;
     println!("{json}");
+    Ok(())
+}
+
+/// Train the ML-scoring MLP on a synthetic
+/// dataset scored by the symbolic-sandbox oracle
+/// (Phase 2+). Writes the trained model to
+/// `<out>`. The model is consumed by
+/// `bicera_sandbox::MlScoringSandbox`.
+fn sandbox_train_ml(
+    out: PathBuf,
+    samples: usize,
+    epochs: usize,
+    lr: f64,
+    batch_size: usize,
+    seed: u64,
+) -> Result<()> {
+    use bicera_sandbox::{generate_synthetic_dataset, train, Policy, ScoringModel, TrainConfig};
+    println!("ml-scoring: generating {samples} synthetic samples (seed=0x{seed:x})");
+    let samples = generate_synthetic_dataset(
+        samples,
+        seed,
+        64,
+        &Policy::default(),
+    );
+    println!("ml-scoring: training for {epochs} epochs (lr={lr}, batch={batch_size})");
+    let cfg = TrainConfig {
+        epochs,
+        lr,
+        batch_size,
+        seed,
+    };
+    let model = ScoringModel::random(seed);
+    let trained = train(model, &samples, &cfg);
+    if let Some(parent) = out.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create out dir {}", parent.display()))?;
+        }
+    }
+    trained
+        .save(&out)
+        .with_context(|| format!("save model to {}", out.display()))?;
+    println!(
+        "ml-scoring: model written to {} ({} parameters, schema v{})",
+        out.display(),
+        trained.num_parameters,
+        bicera_sandbox::ScoringModel::SCHEMA_VERSION
+    );
     Ok(())
 }
 
@@ -731,6 +908,95 @@ fn init_tracing() {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")))
         .with_target(false)
         .try_init();
+}
+
+/// Phase 4: print the bundled hand-curated top-table.
+/// One line per CVE: `id  title  cvss  trait_count  source`.
+/// The output is grep-friendly for ops who want to spot-check
+/// the table.
+fn cve_feeds_list(min_cvss: f64) -> Result<()> {
+    let entries = bicera_cve_feeds::load_top_table()
+        .map_err(|e| anyhow::anyhow!("load bundled top-table: {e}"))?;
+    let mut shown = 0_usize;
+    for e in &entries {
+        if e.cvss_v3 < min_cvss {
+            continue;
+        }
+        shown += 1;
+        println!(
+            "{:<18}  {:<28}  cvss={:>4.1}  traits={:>2}  source={}",
+            e.cve_id,
+            truncate(&e.title, 28),
+            e.cvss_v3,
+            e.trait_bag.weights.len(),
+            e.source.name(),
+        );
+    }
+    println!();
+    println!("(top-table: {} entries shown, {} total)", shown, entries.len());
+    Ok(())
+}
+
+/// Phase 4: print a stats summary of the bundled feeds.
+/// Useful as a sanity check that the bundled table is
+/// loaded at runtime (a no-op if the table is empty
+/// would suggest a build-script issue).
+fn cve_feeds_stats() -> Result<()> {
+    let entries = bicera_cve_feeds::load_top_table()
+        .map_err(|e| anyhow::anyhow!("load bundled top-table: {e}"))?;
+    if entries.is_empty() {
+        println!("top-table is empty (this is a build / packaging bug)");
+        return Ok(());
+    }
+    // Source breakdown (the top-table is all `TopTable` in
+    // v0.1; the breakdown is here for the v0.2 merge with
+    // NVD / KEV refresh output).
+    let mut by_source: std::collections::BTreeMap<&str, usize> =
+        std::collections::BTreeMap::new();
+    for e in &entries {
+        *by_source.entry(e.source.name()).or_insert(0) += 1;
+    }
+    // CVSS histogram.
+    let high = entries.iter().filter(|e| e.cvss_v3 >= 9.0).count();
+    let medium = entries.iter().filter(|e| e.cvss_v3 >= 7.0 && e.cvss_v3 < 9.0).count();
+    let low = entries.iter().filter(|e| e.cvss_v3 < 7.0).count();
+    println!("cve-feeds stats (Phase 4):");
+    println!("  bundled top-table entries : {}", entries.len());
+    println!("  CVSS ≥ 9.0 (critical)     : {}", high);
+    println!("  CVSS 7.0 – 8.9 (high)     : {}", medium);
+    println!("  CVSS < 7.0                : {}", low);
+    println!("  by source:");
+    for (src, n) in &by_source {
+        println!("    {:<10} : {}", src, n);
+    }
+    Ok(())
+}
+
+/// Phase 4: translate an upstream CISA KEV catalog
+/// into the unified `Vec<CveEntry>` shape and write
+/// it to disk. The HTTP fetch is the script's
+/// responsibility; this handler is the parser +
+/// writer.
+fn cve_feeds_refresh(input: PathBuf, output: PathBuf) -> Result<()> {
+    let text = std::fs::read_to_string(&input)
+        .with_context(|| format!("read KEV catalog from {}", input.display()))?;
+    let report = bicera_cve_feeds::refresh_kev_to(&text, &output)
+        .context("refresh KEV catalog")?;
+    println!("cve-feeds refresh:");
+    println!("  source     : {}", report.source);
+    println!("  output     : {}", report.output_path);
+    println!("  entries    : {}", report.entries);
+    println!("  timestamp  : {}", report.timestamp);
+    Ok(())
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let truncated: String = s.chars().take(max.saturating_sub(1)).collect();
+        format!("{truncated}…")
+    }
 }
 
 fn inspect() {

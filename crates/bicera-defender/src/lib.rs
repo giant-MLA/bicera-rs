@@ -13,7 +13,9 @@
 pub mod agent;
 pub mod analyzer;
 pub mod policy;
+pub mod seed;
 
 pub use agent::{DefenderAgent, DefenderConfig, DefenderReport};
 pub use analyzer::Analyzer;
 pub use policy::DefenderPolicy;
+pub use seed::{seed_from_cve, seeds_from_cves};

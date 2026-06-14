@@ -135,7 +135,12 @@ Four-phase plan, documented in
   artifacts in the smoke test.
 * ⏳ **Phase 2 — Real ML scoring.** Replace the
   hand-crafted `CombinationRules` with learned
-  models. v2 work.
+  models. *Landed in this commit:* a hand-rolled
+  MLP in `bicera-sandbox/src/ml.rs` learns the
+  symbolic-sandbox oracle from synthetic data;
+  `bicera sandbox train-ml` is the CLI entry
+  point; `MlScoringSandbox` falls back to the
+  hand-written rules on any failure.
 * 🟡 **Phase 3 — Real execution sandbox (in
   progress).** `bicera-runtime` ships the trait → shell
   registry, the `RuntimeEmitter` that turns a clean
@@ -192,7 +197,19 @@ Four-phase plan, documented in
   use `runsc exec` for the one-sandbox-many-
   commands fast path. The next per the reordered
   roadmap is Phase 2 (ML scoring).
-* ⏳ **Phase 4 — Real CVE / MITRE feeds.** v2 work.
+* ✅ **Phase 4 done.** `bicera-cve-feeds` crate ships
+  CISA KEV + NVD per-CVE parsers, a hand-curated
+  top-table of 10 representative CVEs (EternalBlue,
+  Log4Shell, BlueKeep, ProxyLogon, Spring4Shell,
+  PrintNightmare, Heartbleed, SMBGhost, etc.),
+  a keyword-mapping fallback for *new* CVEs, an
+  idempotent refresh layer, and the consumer paths:
+  `bicera-defender::seed_from_cve` and
+  `bicera-auditor::probe_set_from_cves`. CLI:
+  `bicera cve-feeds {list,stats,refresh}`. Refresh
+  tooling: `crates/bicera-cve-feeds/tools/refresh.sh`.
+  See `docs/next-phase-roadmap.md` "Phase 4" for the
+  design record.
 
 ## Quick start
 
@@ -224,6 +241,15 @@ cargo run -p bicera-cli -- runtime check
 cargo run -p bicera-cli -- runtime emit --in-path <genome.json> --out-dir <dir>
 # Hit the server's runtime endpoint from the same config.
 curl http://localhost:8080/api/runtime/status
+
+# Inspect the bundled CVE top-table (10 representative CVEs
+# in v0.1; the v0.2 plan target is 200).
+cargo run -p bicera-cli -- cve-feeds stats
+cargo run -p bicera-cli -- cve-feeds list --min-cvss 9.0
+# Refresh the CISA KEV corpus end-to-end. The HTTP fetch
+# lives in `tools/refresh.sh`; the CLI is the
+# parser/translator.
+./crates/bicera-cve-feeds/tools/refresh.sh
 ```
 
 ### Examples

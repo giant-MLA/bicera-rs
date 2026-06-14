@@ -45,8 +45,8 @@ the symbolic sandbox; runtime execution is a
 | **3.6 — swarm match loop wires runtime** | ✅ (this commit) | The runtime is load-bearing: one microVM boot, N commands, per-`Command` audit log entries, new `runtime_outcome` monitor signal. | ~1 week | **1** |
 | **3.4 — containerd fallback** | ✅ (this commit) | `ContainerdBackend::run()` via the `ctr` CLI shim. Establishes the OCI bundle (`tools/make-oci.sh`). The v0.2 CRI gRPC path is a follow-up shared with 3.7. | ~2-3 days | **2** |
 | **3.7 — gVisor userspace-kernel** | ✅ (this commit) | `GvisorBackend::run()` boots a `runsc` sandbox (ptrace mode) with the BICERA rootfs. Builds on the 3.4 OCI scaffolding. | ~3-4 days | **3** |
-| **Phase 2 — Real ML scoring** | ⏳ | Replace hand-crafted `CombinationRules` with a learned policy. PPO infra in `bicera-rl` is reused. | ~2-3 weeks | **4** |
-| **Phase 4 — Real CVE / MITRE feeds** | ⏳ | Map real CVEs to the trait registry; use as seed material for the GA + auditor training data. | ~2-3 weeks | **5** |
+| **Phase 2 — Real ML scoring** | ✅ (this commit) | Hand-rolled MLP in `bicera-sandbox/src/ml.rs` learns the symbolic-sandbox oracle from synthetic data. CLI: `bicera sandbox train-ml`. Fallback to the hand-written rules when the model is missing or the inference fails. | ~2-3 weeks | **4** |
+| **Phase 4 — Real CVE / MITRE feeds** | ✅ (this commit) | Map real CVEs to the trait registry; use as seed material for the GA + auditor training data. The `bicera-cve-feeds` crate ships the KEV + NVD parsers, the hand-curated top-table, the keyword-mapping fallback, and the refresh tooling; `bicera-defender::seed_from_cve` + `bicera-auditor::probe_set_from_cves` are the consumer paths; `bicera cve-feeds {list,stats,refresh}` is the operator interface. | ~2-3 weeks | **5** |
 | **Meta: persistence** | ⏳ | Postgres backend for the memory graph, leaderboard, audit log. | ~1 week | **6** |
 | **Meta: distribution** | ⏳ | Publish the runtime assets as a GitHub release tarball; pin SHA-256s in `firecracker.rs`. | ~1 day | **7** |
 | **Meta: auth** | ⏳ | OAuth2 at the reverse proxy; no in-server auth. | ~2-3 days | **8** |
@@ -485,6 +485,18 @@ inherit the same default.
 
 ## Phase 2 — Real ML scoring
 
+> **Status: ✅ done (this commit).** A hand-rolled
+> MLP lives in `crates/bicera-sandbox/src/ml.rs`;
+> `bicera sandbox train-ml` generates a synthetic
+> corpus, trains the model, and serialises it to
+> JSON. `MlScoringSandbox` is the integration
+> point: when `cfg.ml_scoring.enabled = true` and
+> the model path is set, the wrapper uses the
+> learned model; on any failure (file missing,
+> schema mismatch, inference error), it
+> transparently falls back to the symbolic
+> sandbox. Section below is the design record.
+
 **Goal.** Replace the hand-crafted `CombinationRules` in
 `crates/bicera-sandbox/src/policy.rs` (and the related
 scoring logic) with a learned policy. The natural
@@ -591,6 +603,18 @@ on `SandboxConfig` lets the operator opt in.
 ---
 
 ## Phase 4 — Real CVE / MITRE feeds
+
+> **Status: ✅ done (this commit).** The
+> `bicera-cve-feeds` crate ships the CISA KEV and NVD
+> per-CVE parsers, the hand-curated top-table (10
+> representative CVEs in v0.1, target 200 in v0.2), the
+> keyword-mapping fallback for new CVEs, the
+> idempotent refresh layer, the defender's
+> `seed_from_cve` integration, the auditor's
+> `probe_set_from_cves` augmentation, and the operator
+> CLI (`bicera cve-feeds {list,stats,refresh}`) plus
+> the maintainer-side `tools/refresh.sh` script.
+> Section below is the design record.
 
 **Goal.** Pull real CVE data from NVD / MITRE ATT&CK,
 map CVEs to trait sequences, use as seed material for
