@@ -170,7 +170,7 @@ The major changes:
   `BashTemplate` are the four default impls. `ToolEmitter`
   is the orchestrator. 159 defender tools in a 15-round
   run rendered to 607 valid artifacts in the smoke test.
-* **`bicera-runtime` (Phase 3.2 + 3.3, 🟡)** — the trait →
+* **`bicera-runtime` (Phases 3.2 + 3.3, ✅)** — the trait →
   shell translation layer. `shell::Command` +
   `is_safe_to_run` + `shell_for_trait` map each non-refused
   `Trait` to a shell-quoted program+args pair.
@@ -213,18 +213,117 @@ remains the only failure on the master branch — unrelated
 to these changes.
 
 Honest scope notes:
-* The trait's `run()` is per-`Command` — one microVM per
-  call (~125 ms boot each). A `run_plan` method is
-  Phase 3.6+.
-* `ContainerdBackend::run()` remains a probe-only stub
-  per user direction; containerd integration is a later
-  version.
-* `GvisorBackend::run()` returns `NotImplemented`; the
-  userspace-kernel integration is Phase 3.7+.
-* Per-step execution in the swarm match loop is
-  Phase 3.6+; the swarm already carries
-  `runtime: RuntimeConfig` and logs the resolved config
-  at startup.
+* v0.1 of the runtime is per-`RuntimePlan` (one boot,
+  N commands via `run_plan`) on Firecracker; per-`Command`
+  on containerd + gVisor. The v0.2 CRI gRPC + `runsc
+  exec` fast path is shared between containerd and gVisor.
+* v0.1 of `bicera-storage` is opt-in write-through;
+  the in-memory mirror is the default. v0.2 drops the
+  in-memory mirror and adds read-through caching,
+  batched audit-log writes, and TLS.
+* v0.1 of the CVE top-table is 10 representative CVEs;
+  the v0.2 plan target is 200.
+* Postgres tests are JSON-only (no DB needed); CI
+  integration tests with a service container are
+  v0.2 work.
+* The pre-existing `diversity::filter_by_bucket`
+  doctest in `bicera-wetware` is a known bug —
+  independent of this work.
+
+## Recent changes (Chapter 5 — "real backends + real data + durability")
+
+This revision is "Chapter five" of the BICERA narrative,
+building on the Chapter-four "making the system real" work.
+The remaining main phases (3.6, 3.4, 3.7, 2, 4) and the
+first meta-phase (Postgres persistence) all land here.
+
+* **Per-`RuntimePlan` execution in the swarm match loop
+  (Phase 3.6, ✅)** — the `RuntimeBackend` trait gains a
+  `run_plan` method that boots once and runs N commands.
+  `FirecrackerBackend::run_plan` implements it via a
+  per-`Command` file layout in the 9p share (one script
+  per trait, the guest's `/sbin/init` iterates them in
+  `trait_index` order); `read_share_result` reads back
+  N `(stdout, stderr, exit_code)` triples. The
+  per-`Command` `RunAuditEntry` is written with the
+  `genome_id` populated. The swarm coordinator's
+  `step()` calls `backend.run_plan(...)` after the
+  symbolic verdict and feeds the
+  `MonitorSignals::runtime_outcome` signal (computed
+  post-hoc via `bicera integrity replay <dir>`). If the
+  runtime errors (assets missing, microVM boot fails),
+  the symbolic verdict is the fallback.
+* **`ContainerdBackend::run()` (Phase 3.4, ✅)** — uses
+  the `ctr` CLI shim (`ctr run --rm`) on Linux with a
+  vanilla Alpine image. `tools/make-oci.sh` packs the
+  BICERA-built ext4 into an OCI Image Spec v1.1
+  bundle for air-gapped dev hosts. v0.1 is one
+  container per `Command`; the v0.2 CRI gRPC fast path
+  (one sandbox, N commands) is shared with Phase 3.7.
+* **`GvisorBackend::run()` (Phase 3.7, ✅)** — spawns
+  `runsc run --bundle <dir> <id>` with the BICERA
+  rootfs (the same ext4 as Firecracker) and a
+  programmatically-generated OCI `config.json`. ptrace
+  mode only in v0.1; the v0.2 KVM mode and the `runsc
+  exec` fast path (analogous to Firecracker's
+  `run_plan`) are deferred.
+* **Real ML scoring (Phase 2, ✅)** — a hand-rolled
+  MLP lives in `bicera-sandbox/src/ml.rs`; it learns
+  the symbolic-sandbox oracle from synthetic data. The
+  `bicera sandbox train-ml` CLI command generates a
+  synthetic corpus, trains the MLP, and serialises it
+  to JSON. `MlScoringSandbox` is the integration point:
+  when `cfg.ml_scoring.enabled = true` and the model
+  path is set, the wrapper uses the learned model; on
+  any failure (file missing, schema mismatch,
+  inference error), it transparently falls back to the
+  symbolic sandbox. The model is a 3-layer, 64-hidden
+  MLP, input 17-dim bag-of-traits, output the 6
+  `Scores` fields; trained for 100 epochs on 10K
+  synthetic genomes.
+* **Real CVE / CISA KEV feeds (Phase 4, ✅)** — new
+  `bicera-cve-feeds` crate. Hand-curated top-table of
+  10 representative CVEs (EternalBlue, Log4Shell,
+  BlueKeep, ProxyLogon, Spring4Shell, PrintNightmare,
+  Heartbleed, SMBGhost, etc.) in
+  `data/cve-to-traits.json`. CISA KEV + NVD per-CVE
+  JSON parsers, keyword-mapping fallback for new CVEs,
+  idempotent refresh layer. `CveEntry::to_genome()`
+  materialises a BICERA `Genome` from the entry's
+  trait bag. Consumer paths:
+  `bicera-defender::seed_from_cve()` +
+  `bicera-auditor::probe_set_from_cves()`. CLI:
+  `bicera cve-feeds {list,stats,refresh}`. Maintainer
+  tooling: `crates/bicera-cve-feeds/tools/refresh.sh`.
+* **Postgres persistence (Meta: persistence, ✅
+  v0.1)** — new `bicera-storage` crate wrapping
+  `sqlx::PgPool`. Four tables (`memory_nodes`,
+  `memory_edges`, `leaderboard_entries`, `audit_log`)
+  with six indexes; schema in `tools/init-db.sql` +
+  `bicera-storage/src/schema.rs::SCHEMA_SQL` (kept
+  byte-equal by a `schema_sql_matches_tools_init_db_sql`
+  test). Three backends:
+  `PostgresMemoryGraph` (upsert_node / upsert_edge /
+  read_all_*), `PostgresLeaderboard` (insert /
+  insert_batch / recent / count_for_job),
+  `PostgresAuditLog` (insert / recent_for_genome /
+  count_for_genome). v0.1 is **opt-in write-through**;
+  the in-memory mirror stays. CLI: `bicera storage
+  {init,migrate,stats}`. Operator guide:
+  `docs/persistence.md`.
+* **Crate count: 14 → 16.** New:
+  `bicera-cve-feeds` (CVE / KEV / NVD ingestion +
+  trait mapping), `bicera-storage` (Postgres
+  persistence).
+* **CLI subcommand count: 9 → 13.** New: `cve-feeds
+  {list,stats,refresh}` and `storage
+  {init,migrate,stats}` (storage is async; the CLI
+  builds a per-dispatch tokio runtime).
+
+Tests: 385 → 445 passing. The pre-existing
+`diversity::filter_by_bucket` doctest in `bicera-wetware`
+remains the only failure on the master branch —
+unrelated to these changes.
 
 ## Data flow
 
@@ -249,6 +348,8 @@ Honest scope notes:
                           ┌────────────────────────────┐
                           │  DefenderAgent             │
                           │  (Vec<ValidatedGenome>)    │
+                          │  (seeds: ← bicera-cve-feeds│
+                          │   top-table when shipped)  │
                           └─────────────┬──────────────┘
                                         │ 4. mint Tools
                                         ▼
@@ -258,14 +359,24 @@ Honest scope notes:
                                  Memory graph (5-tier: ShortTerm →
                                         Episodic → Semantic →
                                         Restricted → Expired)
+                                        │
+                                        │ write-through
+                                        ▼
+                              bicera-storage ──► Postgres
+                              (memory_nodes,   (4 tables,
+                               memory_edges,    6 indexes)
+                               leaderboard,
+                               audit_log)
                                         ▲
                                         │ (each tier promotion runs
                                         │  through HeuristicGate +
                                         │  sampled human review)
                                         │
                                    Auditor (probes)         Integrity monitor
-                                   (forbidden-set            (reward-hack +
-                                    gaps)                    entropy-collapse)
+                                   (← bicera-cve-feeds       (reward-hack +
+                                    top-table when          entropy-collapse +
+                                    shipped; probes ×       runtime_outcome
+                                    guardrail × sandbox)    post-hoc)
 ```
 
 ## Crates, in dependency order
@@ -717,16 +828,17 @@ WSL2 bridge) are both shipped.
   **`AuditLog(String)`**. The four bolded variants
   were added in Phase 3.3 for the real
   `run()` pipeline's failure modes.
-* `backend::GvisorBackend` — Phase 3.2's real
-  probe. `check_available` resolves the
-  configured `runsc` path (or
+* `backend::GvisorBackend` — Phase 3.7's real
+  backend (✅ in Chapter 5). `check_available`
+  resolves the configured `runsc` path (or
   `probe_on_path("runsc")`) and returns `Ok(())`
   if the file exists,
   `BackendError::NotInstalled(Gvisor)` otherwise.
-  `with_explicit_path(p)` pins the binary
-  location for tests and operator overrides.
-  `run()` still returns `NotImplemented`; the
-  userspace-kernel integration is Phase 3.7+.
+  `run()` spawns `runsc run --bundle <dir> <id>`
+  with the BICERA rootfs and a programmatically-
+  generated OCI `config.json`. ptrace mode only
+  in v0.1; the v0.2 KVM mode and the `runsc
+  exec` fast path are deferred.
 * `backend::FirecrackerBackend` — Phase 3.3's
   real backend. The Linux-only `run()`
   implementation lives in
@@ -734,10 +846,14 @@ WSL2 bridge) are both shipped.
   target_arch = "x86_64"))]`); the struct is
   here. On Windows, the `WslBridge` (see below)
   takes the place of `FirecrackerBackend`.
-* `backend::ContainerdBackend` — probe-only
-  stub for the Phase 3.4+ integration. Same
-  shape as `GvisorBackend`; probes for `ctr`.
-  `run()` still returns `NotImplemented`.
+* `backend::ContainerdBackend` — Phase 3.4's
+  real backend (✅ in Chapter 5). Same probe
+  shape as `GvisorBackend`; `run()` uses the
+  `ctr` CLI shim (`ctr run --rm`) on Linux with
+  a vanilla Alpine image. The v0.1 contract is
+  one container per `Command`; the v0.2 CRI
+  gRPC fast path (one sandbox, N commands) is
+  shared with Phase 3.7.
 * `backend::NoopBackend` — the test stub and
   the fallback in `detect_backend()`. Always
   passes `check_available`; `run()` returns
@@ -848,11 +964,114 @@ WSL2 bridge) are both shipped.
   older TOML/JSON). The coordinator logs the
   resolved config at startup and exposes it via
   `SwarmCoordinator::runtime_config()`. Per-step
-  execution in the match loop is Phase 3.6+.
+  execution in the match loop is **live**
+  (Phase 3.6, Chapter 5): `SwarmCoordinator::step`
+  calls `backend.run_plan(...)` after the symbolic
+  verdict; per-`Command` `RunAuditEntry`s are
+  written with `genome_id` populated; runtime
+  errors fall back to the symbolic verdict.
 
 ### `bicera-cli`
 
-`bicera <cmd>` with subcommands `run`, `tournament`, `demo`, `inspect`, `train`, `serve`, `audit`, `integrity`, `tools`, **`runtime`**, `version`.
+`bicera <cmd>` with subcommands `run`, `tournament`, `demo`, `inspect`, `train`, `serve`, `audit`, `integrity`, `tools`, **`runtime`**, **`cve-feeds`**, **`storage`**, `version`.
+
+### `bicera-cve-feeds`
+
+Chapter 5 — Phase 4 of `docs/runtime-sandbox.md`.
+Real-world CVE data as seed material for the
+defender's GA and the auditor's probe set.
+
+* `parsers::parse_kev_catalog` / `parsers::parse_nvd_cve` —
+  pure parsers for CISA KEV + NVD per-CVE JSON.
+  KEV requires the `vulnerabilities` field
+  (missing → `MissingVulnerabilities` error);
+  NVD reads the `en` description and the
+  v3.1/v3.0 CVSS in that order.
+* `mapping::load_top_table` — load the bundled
+  hand-curated top-table (10 representative
+  CVEs in v0.1; the v0.2 plan target is 200).
+  `TopTableEntry::to_cve_entry()` falls back to
+  the keyword mapper when the maintainer hasn't
+  classified the entry's trait bag.
+* `refresh::refresh_kev_to` — idempotent
+  write-through: `KEV JSON (text) → unified
+  Vec<CveEntry> JSON (file)`. `RefreshReport`
+  carries the timestamp + entry count for the
+  CLI's summary.
+* `keyword_mapping(&str) -> TraitBag` — the
+  per-description mapping. The keyword set
+  covers RCE, privilege escalation, persistence,
+  exfiltration, lateral movement, encryption /
+  ransomware, DoS / log clear, anti-analysis,
+  and command & control. The v0.1 keyword set
+  is conservative (empty bag = "skip"); v0.2
+  adds the fuzzy-match fallback.
+* `CveEntry::to_genome(GenomeId) -> Genome` —
+  materialise the entry's trait bag as a BICERA
+  `Genome`. This is the *only* function the
+  defender and auditor need; both call it
+  indirectly via `seed_from_cve` /
+  `Probe::from_cve`.
+
+### `bicera-storage`
+
+Chapter 5 — Meta: persistence. v0.1 of the
+Postgres backend for the memory graph,
+leaderboard, and audit log. Opt-in
+write-through; the in-memory mirror stays
+the default until v0.2.
+
+* `pool::Storage` — the top-level handle
+  owning `sqlx::PgPool` (max 8 conns, 5s
+  acquire timeout). Cheap to `clone`.
+* `schema::init_db` — idempotent schema
+  initialisation (4 tables, 6 indexes).
+  `SCHEMA_SQL` is the source of truth;
+  `tools/init-db.sql` is a byte-equal copy
+  for operators (the
+  `schema_sql_matches_tools_init_db_sql`
+  test guards against drift).
+* `memory::PostgresMemoryGraph` —
+  `upsert_node` / `upsert_edge` (write-
+  through), `read_all_nodes` /
+  `read_all_edges` (server's
+  `/api/swarm/:id/graph`), `node_count` /
+  `edge_count`. The `node_from_observation`
+  helper classifies tool / pathogen / other
+  from an `Observation` (mirrors
+  `bicera-memory::graph::classify_node`).
+* `leaderboard::PostgresLeaderboard` —
+  `insert` / `insert_batch` (single
+  transaction), `recent` (per-job read),
+  `count_for_job`. Idempotent via
+  `ON CONFLICT (job_id, seed) DO UPDATE`.
+* `audit::PostgresAuditLog` — `insert`
+  (per-`Command` from the runtime's
+  audit-log writer), `recent_for_genome`,
+  `count_for_genome`.
+
+### `bicera-cli` (updated)
+
+The CLI is the operator-facing surface for the
+new crates. v0.1 adds two new top-level
+subcommands:
+
+* `bicera cve-feeds {list,stats,refresh}` —
+  the CVE-feeds operator interface. `refresh`
+  is the parser/translator (the HTTP fetch
+  lives in `tools/refresh.sh`); `list` and
+  `stats` are read-side helpers.
+* `bicera storage {init,migrate,stats}` —
+  the persistence operator interface. The
+  URL resolves `--url` flag >
+  `BICERA_STORAGE_URL` env var. `init` is
+  the idempotent schema initialiser;
+  `migrate` reads a `TournamentResult` JSON
+  file and inserts per-match rows into
+  `leaderboard_entries`; `stats` is a row-
+  count summary. The storage handlers are
+  async (sqlx is async-only); the CLI builds
+  a per-dispatch tokio runtime.
 
 ## Multi-objective fitness
 

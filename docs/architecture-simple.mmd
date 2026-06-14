@@ -53,6 +53,26 @@ id: b7c0e1d4-3a8a-4b4f-9b8b-b0d1b4f6c2a1
 %% `runtime {config,check,emit,run}` subcommands
 %% (`runtime run` is the new Phase 3.3 entry point).
 %%
+%% Chapter-5 upgrades visible in the diagram: a new
+%% `Data` namespace is added (bicera-cve-feeds: CISA KEV
+%% + NVD parsers, hand-curated top-table of 10
+%% representative CVEs in v0.1 — 200 in v0.2 — keyword
+%% mapping, idempotent refresh; bicera-storage: sqlx-
+%% based Postgres backend with 4 tables + 6 indexes +
+%% 3 write-through backends). The runtime backends are
+%% all real now (Phases 3.3 + 3.7 + 3.4); the
+%% `RuntimeBackend` trait gains `run_plan` (Phase 3.6,
+%% one boot + N commands) implemented on
+%% `FirecrackerBackend` via per-Command file layout in
+%% the 9p share; containerd + gVisor inherit the default
+%% (N×run) for v0.1. The bicera-sandbox crate gains a
+%% hand-rolled MLP (Phase 2) with transparent fallback
+%% to the symbolic sandbox. The CLI gains
+%% `cve-feeds {list,stats,refresh}` and
+%% `storage {init,migrate,stats}` subcommands. The
+%% defender's `seed_from_cve` + the auditor's
+%% `probe_set_from_cves` consume the CVE feeds.
+%%
 %% Universal-renderer note: this is plain Mermaid class
 %% diagram syntax (Mermaid ≥ 8.7 for namespaces). It does
 %% NOT use `block-beta` or `architecture-beta`, which need
@@ -119,6 +139,14 @@ classDiagram
     namespace Execution {
         class toolgen["bicera-toolgen"]
         class runtime["bicera-runtime"]
+    }
+
+    %% ============================================================
+    %% Data layer (Chapter 5 — real-world data + durability)
+    %% ============================================================
+    namespace Data {
+        class cvefeeds["bicera-cve-feeds"]
+        class storage["bicera-storage"]
     }
 
     %% ============================================================
@@ -226,11 +254,28 @@ classDiagram
     runtime : shell::is_safe_to_run (gate, superset of is_defensive)
     runtime : shell::Command per Trait
     runtime : RuntimeEmitter → *.sh + manifest.json
-    runtime : GvisorBackend (probes runsc)
-    runtime : FirecrackerBackend (probe-only stub)
-    runtime : ContainerdBackend (probe-only stub)
+    runtime : FirecrackerBackend (real run, 9p IPC, run_plan)
+    runtime : GvisorBackend (real run, runsc run)
+    runtime : ContainerdBackend (real run, ctr run --rm)
+    runtime : WslBridge (Windows)
     runtime : detect_backend()
     runtime : threat::ThreatModel (8 threats × severity)
+    runtime : run_plan (Phase 3.6, one boot, N commands)
+
+    %% ============================================================
+    %% Data internals (Chapter 5)
+    %% ============================================================
+    cvefeeds : parse_kev_catalog + parse_nvd_cve
+    cvefeeds : top-table (10 CVEs v0.1; 200 v0.2)
+    cvefeeds : keyword_mapping (RCE / privesc / persist / exfil / etc.)
+    cvefeeds : refresh_kev_to (idempotent)
+    cvefeeds : CveEntry::to_genome (consumer path)
+    storage : sqlx::PgPool (max 8 conns)
+    storage : 4 tables (memory_nodes, _edges, leaderboard, audit_log)
+    storage : 6 indexes
+    storage : PostgresMemoryGraph (write-through)
+    storage : PostgresLeaderboard (insert_batch, idempotent)
+    storage : PostgresAuditLog (per-Command)
 
     %% ============================================================
     %% Compile-time dependency edges
@@ -297,16 +342,27 @@ classDiagram
     runtime --> bicera_sandbox
     runtime --> bicera_core
 
+    %% Chapter 5 edges — data crate deps.
+    cvefeeds --> bicera_core
+    cvefeeds --> bicera_datasets
+    defender --> cvefeeds
+    auditor --> cvefeeds
+    storage --> bicera_core
+    storage --> bicera_sandbox
+    storage --> bicera_memory
+    swarm --> storage
+
     %% ============================================================
     %% Styling — same palette as architecture.mmd
     %% ============================================================
-    cssClass "bicera_core,bi-era_datasets" foundation
+    cssClass "bicera_core,bicera_datasets" foundation
     cssClass "ga,cmaes,pso,aco_cfg" algo
     cssClass "pathogen,defender" agent
     cssClass "match,guard,tournament" arena
     cssClass "swarm,rl,server" orch
     cssClass "auditor,integrity" safety
     cssClass "toolgen,runtime" execution
+    cssClass "cvefeeds,storage" data
 
     classDef foundation fill:#eef,stroke:#557,stroke-width:1px
     classDef algo fill:#efe,stroke:#575,stroke-width:1px
@@ -315,3 +371,4 @@ classDiagram
     classDef orch fill:#fed,stroke:#a73,stroke-width:1px
     classDef safety fill:#fdf,stroke:#a3a,stroke-width:1px
     classDef execution fill:#dff,stroke:#377,stroke-width:2px
+    classDef data fill:#fec,stroke:#a83,stroke-width:2px

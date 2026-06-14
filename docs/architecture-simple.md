@@ -31,6 +31,34 @@ Chapter-3 additions are marked **★ NEW ★**:
 * `bicera-auditor` and `bicera-integrity` are new safety
   crates (see "Safety" layer below).
 
+Chapter-4 additions are marked **▶ Chapter 4 ◀**:
+* `bicera-toolgen` (real tool emission: defender
+  genomes → YARA / Sigma / Sysmon / bash artifacts).
+* `bicera-runtime` (real execution sandbox; trait →
+  shell registry, RuntimeEmitter, three concrete
+  backends with Firecracker + 9p IPC + WSL2 bridge
+  for Windows).
+
+Chapter-5 additions are marked **✦ Chapter 5 ✦**:
+* `bicera-cve-feeds` (Phase 4) — CISA KEV + NVD
+  parsers, hand-curated top-table of 10
+  representative CVEs, keyword-mapping fallback.
+  The defender's seed population and the
+  auditor's probe set consume it.
+* `bicera-storage` (Meta: persistence) — Postgres
+  backend (sqlx) for the memory graph, leaderboard,
+  and audit log. v0.1 is opt-in write-through;
+  v0.2 drops the in-memory mirror.
+* The runtime backends are now real: Firecracker
+  + gVisor + containerd all have working `run()`
+  impls (Phases 3.3, 3.7, 3.4). The
+  `RuntimeBackend` trait gains `run_plan` (one
+  boot, N commands) for Phase 3.6.
+* `bicera-sandbox` gains a hand-rolled MLP in
+  `src/ml.rs` (Phase 2). `MlScoringSandbox`
+  wraps `SymbolicSandbox`; on a missing /
+  failed model it transparently falls back.
+
 ```
 ┌─────────────────────────────────────────────────────────────────────┐
 │  Foundation  (no BICERA-internal deps; the shared vocabulary + data) │
@@ -145,6 +173,8 @@ Chapter-3 additions are marked **★ NEW ★**:
 │   │   (fitness-weighted      │   │ - DensePolicyNet +           │   │
 │   │    + momentum) ★        │   │   checkpoints               │   │
 │   │ - Leaderboard            │   │                              │   │
+│   │ - runtime: RuntimeConfig │   │                              │   │
+│   │ - ★ run_plan wiring ★    │   │                              │   │
 │   └──────────────────────────┘   └──────────────────────────────┘   │
 │                                                                     │
 │   ┌────────────────────────────────────────────────────────────────┐ │
@@ -152,14 +182,38 @@ Chapter-3 additions are marked **★ NEW ★**:
 │   │                       (consumed by the Yew SPA in `ui/`)        │ │
 │   └────────────────────────────────────────────────────────────────┘ │
 └─────────────────────────────────────────────────────────────────────┘
-                                  │
-                                  ▼
+                                   │
+                                   ▼
+┌─────────────────────────────────────────────────────────────────────┐
+│  ✦ Chapter 5 — Data ✦ (real-world inputs + durability)             │
+│                                                                     │
+│   ┌──────────────────────────┐   ┌──────────────────────────────┐   │
+│   │ ✦ bicera-cve-feeds ✦      │   │ ✦ bicera-storage ✦           │   │
+│   │                          │   │                              │   │
+│   │ ✦ Phase 4 ✦               │   │ ✦ Meta: persistence ✦        │   │
+│   │ - KEV + NVD parsers      │   │ - sqlx::PgPool (max 8 conns) │   │
+│   │ - top-table (10 CVEs     │   │ - 4 tables, 6 indexes         │   │
+│   │   in v0.1; 200 in v0.2)  │   │   (memory_nodes, _edges,      │   │
+│   │ - keyword mapping        │   │    leaderboard_entries,       │   │
+│   │   (v0.1; fuzzy v0.2)     │   │    audit_log)                 │   │
+│   │ - idempotent refresh     │   │ - 3 backends (write-through;  │   │
+│   │ - seed_from_cve /        │   │   in-memory mirror is v0.1   │   │
+│   │   probe_set_from_cves    │   │   default; v0.2 drops it)     │   │
+│   └──────────────────────────┘   └──────────────────────────────┘   │
+│                                                                     │
+│   Both ship opt-in via the CLI:                                     │
+│   ✦ `bicera cve-feeds {list,stats,refresh}` ✦                       │
+│   ✦ `bicera storage {init,migrate,stats}` ✦                         │
+└─────────────────────────────────────────────────────────────────────┘
+                                   │
+                                   ▼
 ┌─────────────────────────────────────────────────────────────────────┐
 │  User  (the entry points)                                           │
 │                                                                     │
 │   ┌────────────────────────────────────────────────────────────────┐ │
 │   │ bicera  CLI  —  run · demo · tournament · inspect · train ·     │ │
-│   │                   serve · audit · integrity · version            │ │
+│   │                   serve · audit · integrity · tools · runtime ·  │ │
+│   │                   ✦ cve-feeds · storage ✦ · version              │ │
 │   └────────────────────────────────────────────────────────────────┘ │
 │                                                                     │
 │   ┌────────────────────────────────────────────────────────────────┐ │
@@ -175,6 +229,8 @@ Foundation       ←  Algorithms      ←  Agents      ←  Arena      ←  Safe
                                                                        ↑
                                                                        └── Orchestration (optional layer on top)
                                                                                           ↑
+                                                                                          ├── Data (Chapter 5)
+                                                                                          │
                                                                                           └── User
 ```
 
@@ -184,6 +240,9 @@ Foundation       ←  Algorithms      ←  Agents      ←  Arena      ←  Safe
 * **Agents** depend on `bicera-wetware` (algorithms) +
   `bicera-sandbox` (to judge) + `bicera-memory` (for social
   influence) + `bicera-datasets` (for trait embeddings).
+  In Chapter 5, the **defender** also depends on
+  `bicera-cve-feeds` (the seed population is augmented with
+  real-CVE genomes).
 * **Arena** owns one `MemoryGraph` + `InfluenceStore` shared
   by the agents it drives.
 * **Safety** (Chapter 3) sits next to the arena:
@@ -193,29 +252,43 @@ Foundation       ←  Algorithms      ←  Agents      ←  Arena      ←  Safe
   are flag-only by default; closed-loop behaviours
   (forbidden-set updates, memory `→ Restricted` writes,
   genome block) are opt-in via the same
-  `--experimental-closed-loop` flag.
+  `--experimental-closed-loop` flag. In Chapter 5,
+  `bicera-auditor` also depends on `bicera-cve-feeds`
+  (the probe set is augmented with real-CVE probes).
 * **Orchestration** crates (`bicera-swarm`, `bicera-rl`,
   `bicera-server`) sit on top of the agents and arena; they
   don't add new domain primitives, they coordinate or train
   what's already there.
+* **Data** (Chapter 5) is the side layer that brings
+  real-world inputs and durability:
+  `bicera-cve-feeds` is consumed by the defender
+  (`seed_from_cve`) and the auditor
+  (`probe_set_from_cves`); `bicera-storage` is consumed by
+  the swarm coordinator (write-through on memory + audit
+  + leaderboard), the runtime (v0.2), and the server
+  (v0.2). Both are opt-in via the CLI in v0.1.
 * **User** (CLI + Yew SPA) is the only outward-facing surface.
 
 ## Crate map (one-liner per crate)
 
 | Crate | Role |
 |---|---|
-| `bicera-core` | Shared types — `Trait`, `Genome`, `Phenotype`, `Tool`, `Fitness`, IDs, **ValidatedGenome newtype**. |
-| `bicera-sandbox` | Deterministic judge. Walks a genome's traits and produces a `Phenotype` + scores. |
-| `bicera-memory` | `MemoryGraph` (lineage + influence edges) + `InfluenceStore` (mass over tool sources) + **TieredMemory (5 tiers)** + **HeuristicGate**. |
+| `bicera-core` | Shared types — `Trait`, `Genome`, `Phenotype`, `Tool`, `Fitness`, IDs, `ValidatedGenome` newtype. |
+| `bicera-sandbox` | Deterministic judge. Walks a genome's traits and produces a `Phenotype` + scores. **+ hand-rolled MLP (Phase 2)** for learned scoring. |
+| `bicera-memory` | `MemoryGraph` (lineage + influence edges) + `InfluenceStore` (mass over tool sources) + `TieredMemory` (5 tiers) + `HeuristicGate`. |
 | `bicera-datasets` | MITRE ATT&CK + D3FEND corpora mapped to BICERA traits; learned 4-dim trait embeddings. |
-| `bicera-wetware` | `ga` (Tournament, StripHarmful, **SubstituteHarmful**, **Validator hook**), `cmaes` (**default tuner**), `pso` (kept for ablation), `aco`, `cfg`, **diversity**, **novelty / NSGA-II**. |
-| `bicera-attacker` | `PathogenAgent`: population + GA + **CMA-ES tuner** + **diversity-gated seeds**. |
-| `bicera-defender` | `DefenderAgent`: population + GA + **CMA-ES tuner** + **Seed C softmax** + **SubstituteHarmful** + **diversity-gated seeds**. |
-| `bicera-arena` | `Match` (per-round loop), `EthicsGuardrail` (**data-driven ForbiddenSet**), **memory_gate (ForbiddenSet adapter)**, `tournament` (**serial-vs-parallel fingerprint check**). |
-| `bicera-auditor` | **NEW** — `Auditor` + structured `ProbeSet` (from attacker seeds), `AuditReport` (JSON+Markdown), closed-loop opt-in. |
-| `bicera-integrity` | **NEW** — `IntegrityMonitor` (reward-hack + entropy-collapse), per-agent history, flag-only by default. |
-| `bicera-swarm` | `SwarmCoordinator`, `Leaderboard`, **fitness-proportionate pairing**, **federated avg with momentum**, **per-pathogen novelty archive**, **integrity monitor wiring**. |
-| `bicera-rl` | PPO trainer with **analytical backprop** (FD as debug), **17-dim bag-of-traits state**, `DensePolicyNet`, checkpoints. |
-| `bicera-server` | REST + WebSocket hub, telemetry, graph snapshots. |
-| `bicera-cli` | `bicera <cmd>` with `run` / `demo` / `tournament` / `inspect` / `train` / `serve` / `audit` / `integrity` / `version`. |
+| `bicera-wetware` | `ga` (Tournament, StripHarmful, SubstituteHarmful, Validator hook), `cmaes` (default tuner), `pso` (kept for ablation), `aco`, `cfg`, `diversity`, `novelty / NSGA-II`. |
+| `bicera-attacker` | `PathogenAgent`: population + GA + CMA-ES tuner + diversity-gated seeds. |
+| `bicera-defender` | `DefenderAgent`: population + GA + CMA-ES tuner + Seed C softmax + SubstituteHarmful + diversity-gated seeds + **seed_from_cve (Chapter 5)**. |
+| `bicera-arena` | `Match` (per-round loop), `EthicsGuardrail` (data-driven ForbiddenSet), `memory_gate` (ForbiddenSet adapter), `tournament` (serial-vs-parallel fingerprint check). |
+| `bicera-auditor` | `Auditor` + structured `ProbeSet` (from attacker seeds), `AuditReport` (JSON+Markdown), closed-loop opt-in + **probe_set_from_cves (Chapter 5)**. |
+| `bicera-integrity` | `IntegrityMonitor` (reward-hack + entropy-collapse + **runtime_outcome post-hoc, Chapter 5**), per-agent history, flag-only by default. |
+| `bicera-toolgen` | **▶ Chapter 4 ◀** — `classify::is_defensive` gate + `ToolTemplate` (YARA / Sigma / Sysmon / bash) + `ToolEmitter` + `Manifest`. |
+| `bicera-runtime` | **▶ Chapter 4 ◀** — `RuntimeConfig` + safety floor + `shell::is_safe_to_run` + `RuntimeEmitter` + **three real backends (Chapter 5)**: `FirecrackerBackend` (9p IPC + run_plan), `GvisorBackend` (runsc), `ContainerdBackend` (ctr CLI shim), `WslBridge` (Windows). |
+| `bicera-cve-feeds` | **✦ Chapter 5 ✦** — CISA KEV + NVD parsers, hand-curated top-table (10 CVEs in v0.1; 200 in v0.2), keyword mapping, idempotent refresh. |
+| `bicera-storage` | **✦ Chapter 5 ✦** — sqlx-based Postgres backend. 4 tables (memory_nodes, memory_edges, leaderboard_entries, audit_log) + 6 indexes + 3 write-through backends. v0.1 opt-in; v0.2 drops the in-memory mirror. |
+| `bicera-swarm` | `SwarmCoordinator`, `Leaderboard`, fitness-proportionate pairing, federated avg with momentum, per-pathogen novelty archive, integrity monitor wiring, **runtime: RuntimeConfig + run_plan dispatch (Chapter 5)**. |
+| `bicera-rl` | PPO trainer with analytical backprop (FD as debug), 17-dim bag-of-traits state, `DensePolicyNet`, checkpoints. |
+| `bicera-server` | REST + WebSocket hub, telemetry, graph snapshots, `/api/runtime/status`. |
+| `bicera-cli` | `bicera <cmd>` with `run` / `demo` / `tournament` / `inspect` / `train` / `serve` / `audit` / `integrity` / `tools` / `runtime` / **✦ `cve-feeds` / `storage` ✦** / `version`. |
 | `ui/` | Yew + WASM SPA (consumes the server's API). |

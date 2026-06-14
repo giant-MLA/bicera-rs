@@ -94,6 +94,53 @@ id: a1e0d784-20f1-4466-be96-2c9ca565f17a
 %% See `docs/architecture.md` "Recent changes (Chapter 4)"
 %% and `docs/runtime-sandbox.md` for the full Phase 3
 %% design.
+%%
+%% Chapter-5 note: the diagram is extended with a sixth
+%% subgraph (DATA) covering the two crates that bring
+%% real-world data and durability into the system:
+%%   - bicera-cve-feeds (Phase 4, ✅): CISA KEV + NVD
+%%     parsers, hand-curated top-table (10 representative
+%%     CVEs in v0.1; v0.2 target is 200), keyword-mapping
+%%     fallback, idempotent refresh layer. Consumers:
+%%     bicera-defender::seed_from_cve (augments the seed
+%%     population with real-CVE genomes) and
+%%     bicera-auditor::probe_set_from_cves (augments the
+%%     probe set with real-CVE probes).
+%%   - bicera-storage (Meta: persistence, ✅ v0.1):
+%%     sqlx-based Postgres backend. Four tables
+%%     (memory_nodes, memory_edges, leaderboard_entries,
+%%     audit_log) with six indexes. Three backends
+%%     (PostgresMemoryGraph, PostgresLeaderboard,
+%%     PostgresAuditLog). v0.1 is opt-in write-through;
+%%     the in-memory mirror stays. v0.2 drops the mirror.
+%%   - The runtime backends are now real: Firecracker +
+%%     gVisor + containerd all have working run() impls
+%%     (Phases 3.3, 3.7, 3.4). GvisorBackend spawns
+%%     `runsc run --bundle <dir> <id>`; ContainerdBackend
+%%     uses the `ctr` CLI shim (`ctr run --rm`).
+%%   - The RuntimeBackend trait gains `run_plan`
+%%     (Phase 3.6, ✅): one boot, N commands. The
+%%     FirecrackerBackend implements it (per-Command
+%%     file layout in the 9p share, the guest's
+%%     /sbin/init iterates cmds/ in trait_index order).
+%%     ContainerdBackend + GvisorBackend inherit the
+%%     default (N×run) for v0.1; the v0.2 CRI gRPC +
+%%     `runsc exec` fast path is shared between them.
+%%   - The integrity monitor gains a third signal,
+%%     `runtime_outcome`, computed post-hoc from the
+%%     audit log via `bicera integrity replay <dir>`.
+%%   - bicera-sandbox gains a learned MLP in
+%%     `src/ml.rs` (Phase 2, ✅). MlScoringSandbox
+%%     wraps SymbolicSandbox; on a missing / failed
+%%     model it transparently falls back.
+%%   - bicera-cli gains `cve-feeds {list,stats,refresh}`
+%%     and `storage {init,migrate,stats}` subcommands.
+%%     The storage handlers are async (sqlx is async-
+%%     only); the CLI builds a per-dispatch tokio
+%%     runtime.
+%% See `docs/architecture.md` "Recent changes
+%% (Chapter 5)" and `docs/persistence.md` for the
+%% full design.
 
 flowchart TB
     %% ============================================================
@@ -162,13 +209,22 @@ flowchart TB
     subgraph EXECUTION["<b>Execution</b> (Chapter 4 — symbolic → real)"]
         direction TB
         TOOLGEN["<b>bicera-toolgen</b><br/>classify::is_defensive (gate),<br/>ToolTemplate (Yara / Sigma / Sysmon / bash),<br/>ToolEmitter, ToolArtifact,<br/>Manifest index"]
-        RUNTIME["<b>bicera-runtime</b><br/>RuntimeConfig (safety floor),<br/><b>shell::is_safe_to_run</b> (gate),<br/><b>shell::Command</b> per Trait,<br/>RuntimeEmitter → *.sh + manifest.json,<br/><b>GvisorBackend</b> (probes runsc),<br/><b>FirecrackerBackend / ContainerdBackend</b><br/>(probe-only stubs),<br/>detect_backend()"]
+        RUNTIME["<b>bicera-runtime</b><br/>RuntimeConfig (safety floor),<br/><b>shell::is_safe_to_run</b> (gate),<br/><b>shell::Command</b> per Trait,<br/>RuntimeEmitter → *.sh + manifest.json,<br/><b>FirecrackerBackend</b> (real run, 9p IPC,<br/>SHA-256-verified assets),<br/><b>· run_plan (one boot, N commands)</b>,<br/><b>GvisorBackend</b> (runsc run),<br/><b>ContainerdBackend</b> (ctr run --rm),<br/>detect_backend(), WslBridge (Windows)"]
+    end
+
+    %% ============================================================
+    %% Layer 4e — Data (Chapter 5 — real-world data + durability)
+    %% ============================================================
+    subgraph DATA["<b>Data</b> (Chapter 5 — real inputs + durability)"]
+        direction TB
+        CVEFEEDS["<b>bicera-cve-feeds</b><br/>(Phase 4, ✅)<br/>KEV + NVD parsers,<br/>top-table (10 CVEs in v0.1;<br/>200 in v0.2), keyword mapping,<br/>refresh_kev_to (idempotent)"]
+        STORAGE["<b>bicera-storage</b><br/>(Meta: persistence, ✅ v0.1)<br/>sqlx::PgPool, 4 tables<br/>(memory_nodes, memory_edges,<br/>leaderboard_entries, audit_log),<br/>3 backends (write-through),<br/>CLI: bicera storage {init,migrate,stats}"]
     end
 
     %% ============================================================
     %% Layer 5 — The user-facing binary
     %% ============================================================
-    CLI["<b>bicera</b> CLI<br/>run · demo · tournament · inspect · train · serve<br/><b>· audit · integrity · tools · runtime</b> · version"]
+    CLI["<b>bicera</b> CLI<br/>run · demo · tournament · inspect · train · serve<br/><b>· audit · integrity · tools · runtime</b><br/><b>· cve-feeds · storage</b> · version"]
 
     %% ============================================================
     %% Edges — crate dependencies
@@ -216,6 +272,18 @@ flowchart TB
     TOOLGEN --> SANDBOX
     RUNTIME --> CORE
     RUNTIME --> SANDBOX
+
+    %% Chapter 5 edges — data crate deps.
+    CVEFEEDS --> CORE
+    CVEFEEDS --> DATASETS
+    IMMUNE --> CVEFEEDS
+    AUDITOR --> CVEFEEDS
+    STORAGE --> CORE
+    STORAGE --> SANDBOX
+    STORAGE --> MEMORY
+    SWARM --> STORAGE
+    INTEGRITY --> STORAGE
+
     CLI --> MATCH
     CLI --> TOURNAMENT
     CLI --> RL
@@ -223,6 +291,8 @@ flowchart TB
     CLI --> INTEGRITY
     CLI --> TOOLGEN
     CLI --> RUNTIME
+    CLI --> CVEFEEDS
+    CLI --> STORAGE
 
     %% ============================================================
     %% Per-round data flow (highlighted in colour)
@@ -267,10 +337,24 @@ flowchart TB
     TOOLGEN -- "YARA / Sigma / Sysmon / bash" --> OUT_ARTIFACTS[("<b>artifacts</b><br/>+ manifest.json")]
     G1 -. "6a. emit (if is_safe_to_run)" .-> RUNTIME
     RUNTIME -- "*.sh scripts<br/>+ manifest.json" --> OUT_SCRIPTS[("<b>staging dir</b><br/>(per-genome)")]
+    RUNTIME -. "run_plan: 1 boot, N commands" .-> OUT_SCRIPTS
+    RUNTIME -. "audit_log (per Command)" .-> INTEGRITY
     CLI -- "tools --in-path" --> TOOLGEN
-    CLI -- "runtime emit / config / check" --> RUNTIME
+    CLI -- "runtime emit / config / check / run" --> RUNTIME
     SERVER -- "GET /api/runtime/status" --> RUNTIME
-    SWARM -. "runtime: RuntimeConfig<br/>(per-step execution: Phase 3.6+)" .-> RUNTIME
+    SWARM -. "runtime: RuntimeConfig<br/>(per-step execution: Phase 3.6 ✅)" .-> RUNTIME
+
+    %% ============================================================
+    %% Chapter-5 data flow: real-world data + durability
+    %% ============================================================
+    IMMUNE -. "seed_from_cve (top-table)" .-> CVEFEEDS
+    AUDITOR -. "probe_set_from_cves" .-> CVEFEEDS
+    CLI -- "cve-feeds refresh / list / stats" --> CVEFEEDS
+    MEMORY -. "upsert_node / upsert_edge" .-> STORAGE
+    TOURNAMENT -. "insert_batch (per-match)" .-> STORAGE
+    RUNTIME -. "insert (per Command, v0.2)" .-> STORAGE
+    CLI -- "storage init / migrate / stats" --> STORAGE
+    STORAGE --> OUT_PG[("<b>Postgres</b><br/>4 tables, 6 indexes")]
 
     %% ============================================================
     %% Styling
@@ -282,6 +366,7 @@ flowchart TB
     classDef orch fill:#fed,stroke:#a73,stroke-width:1px
     classDef safety fill:#fdf,stroke:#a3a,stroke-width:1px
     classDef execution fill:#dff,stroke:#377,stroke-width:2px
+    classDef data fill:#fec,stroke:#a83,stroke-width:2px
     classDef cli fill:#fde,stroke:#a37,stroke-width:1px
     classDef flow fill:#fff,stroke:#888,stroke-dasharray: 4 3
 
@@ -292,5 +377,6 @@ flowchart TB
     class ORCH,SWARM,RL,SERVER orch
     class SAFETY,AUDITOR,INTEGRITY safety
     class EXECUTION,TOOLGEN,RUNTIME execution
+    class DATA,CVEFEEDS,STORAGE data
     class CLI cli
-    class G1,G2,OUT_ARTIFACTS,OUT_SCRIPTS flow
+    class G1,G2,OUT_ARTIFACTS,OUT_SCRIPTS,OUT_PG flow
