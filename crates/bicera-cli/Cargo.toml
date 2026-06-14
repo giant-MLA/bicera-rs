@@ -25,6 +25,9 @@ bicera-rl        = { workspace = true }
 bicera-swarm     = { workspace = true }
 bicera-runtime   = { workspace = true }
 bicera-cve-feeds = { workspace = true }
+bicera-storage   = { workspace = true }
+tokio            = { workspace = true }
+uuid             = { workspace = true }
 clap             = { workspace = true }
 anyhow           = { workspace = true }
 serde            = { workspace = true }

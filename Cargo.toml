@@ -18,6 +18,7 @@ members = [
     "crates/bicera-swarm",
     "crates/bicera-server",
     "crates/bicera-cve-feeds",
+    "crates/bicera-storage",
 ]
 
 [workspace.package]
@@ -43,6 +44,7 @@ bicera-toolgen   = { path = "crates/bicera-toolgen" }
 bicera-runtime   = { path = "crates/bicera-runtime" }
 bicera-datasets  = { path = "crates/bicera-datasets" }
 bicera-cve-feeds = { path = "crates/bicera-cve-feeds" }
+bicera-storage   = { path = "crates/bicera-storage" }
 bicera-rl        = { path = "crates/bicera-rl" }
 bicera-swarm     = { path = "crates/bicera-swarm" }
 bicera-server    = { path = "crates/bicera-server" }

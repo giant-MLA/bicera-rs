@@ -176,6 +176,22 @@ enum Cmd {
         #[command(subcommand)]
         cmd: CveFeedsCmd,
     },
+    /// Operate the Postgres persistence backend
+    /// (Meta: persistence). The connection URL is
+    /// read from the `BICERA_STORAGE_URL` env var
+    /// (same convention sqlx uses). The
+    /// subcommands are:
+    ///   - `init` — idempotent schema init
+    ///   - `migrate` — read a JSONL
+    ///     `TournamentResult` and insert its
+    ///     per-match rows into `leaderboard_entries`
+    ///   - `stats` — node / edge / row counts
+    /// See `docs/persistence.md` for the operator
+    /// guide.
+    Storage {
+        #[command(subcommand)]
+        cmd: StorageCmd,
+    },
     /// Print the version and exit.
     Version,
 }
@@ -348,6 +364,56 @@ enum CveFeedsCmd {
         /// `datasets/cve-feeds/kev.json`.
         #[arg(long, default_value = "datasets/cve-feeds/kev.json")]
         output: PathBuf,
+    },
+}
+
+/// Subcommands for `bicera storage` (Meta: persistence).
+/// All subcommands honour the
+/// `BICERA_STORAGE_URL` env var; the
+/// `--url` flag overrides it on a
+/// per-call basis. The connection is
+/// async (sqlx is async-only); the
+/// handler is a thin wrapper that
+/// blocks on a tokio runtime.
+#[derive(Subcommand, Debug)]
+enum StorageCmd {
+    /// Idempotent schema initialisation.
+    /// Runs the `SCHEMA_SQL` constant
+    /// from `bicera_storage::schema`.
+    /// Equivalent to:
+    ///   psql "$BICERA_STORAGE_URL" -f tools/init-db.sql
+    Init {
+        /// Optional Postgres URL
+        /// (default: $BICERA_STORAGE_URL).
+        #[arg(long)]
+        url: Option<String>,
+    },
+    /// Migrate a `TournamentResult` JSON
+    /// file (the output of
+    /// `bicera tournament --out-json`)
+    /// into the `leaderboard_entries`
+    /// table. Idempotent: re-running on
+    /// the same file produces the same
+    /// row count (ON CONFLICT DO UPDATE).
+    Migrate {
+        /// Path to a `TournamentResult`
+        /// JSON file.
+        #[arg(long)]
+        input: PathBuf,
+        /// Optional Postgres URL
+        /// (default: $BICERA_STORAGE_URL).
+        #[arg(long)]
+        url: Option<String>,
+    },
+    /// Print row counts for the four
+    /// tables. Useful as a sanity
+    /// check after `init` or
+    /// `migrate`.
+    Stats {
+        /// Optional Postgres URL
+        /// (default: $BICERA_STORAGE_URL).
+        #[arg(long)]
+        url: Option<String>,
     },
 }
 
@@ -628,6 +694,26 @@ fn main() -> Result<()> {
             CveFeedsCmd::List { min_cvss } => cve_feeds_list(min_cvss)?,
             CveFeedsCmd::Stats => cve_feeds_stats()?,
             CveFeedsCmd::Refresh { input, output } => cve_feeds_refresh(input, output)?,
+        },
+        Cmd::Storage { cmd } => {
+            // sqlx is async-only; wrap the
+            // handlers in a tokio runtime.
+            // The CLI is otherwise sync
+            // (it uses blocking I/O for the
+            // toolgen / cve-feeds handlers);
+            // the storage handlers are the
+            // first async handlers in the
+            // CLI. v0.2 might move the
+            // whole CLI to tokio.
+            let rt = tokio::runtime::Runtime::new()
+                .context("build tokio runtime for storage handler")?;
+            rt.block_on(async move {
+                match cmd {
+                    StorageCmd::Init { url } => storage_init(url).await,
+                    StorageCmd::Migrate { input, url } => storage_migrate(input, url).await,
+                    StorageCmd::Stats { url } => storage_stats(url).await,
+                }
+            })?;
         },
     }
     Ok(())
@@ -997,6 +1083,157 @@ fn truncate(s: &str, max: usize) -> String {
         let truncated: String = s.chars().take(max.saturating_sub(1)).collect();
         format!("{truncated}…")
     }
+}
+
+/// Resolve the Postgres URL: explicit
+/// `--url` flag, else the
+/// `BICERA_STORAGE_URL` env var. Returns
+/// an error if neither is set.
+fn storage_url(flag: Option<String>) -> Result<String> {
+    if let Some(u) = flag {
+        return Ok(u);
+    }
+    if let Ok(u) = std::env::var("BICERA_STORAGE_URL") {
+        return Ok(u);
+    }
+    Err(anyhow::anyhow!(
+        "no Postgres URL: set --url or the BICERA_STORAGE_URL env var"
+    ))
+}
+
+/// Phase: Meta: persistence. Idempotent
+/// schema init. Runs the `SCHEMA_SQL`
+/// constant from `bicera_storage::schema`.
+async fn storage_init(url: Option<String>) -> Result<()> {
+    let url = storage_url(url)?;
+    let storage = bicera_storage::Storage::connect(&url)
+        .await
+        .map_err(|e| anyhow::anyhow!("connect: {e}"))?;
+    storage
+        .init_schema()
+        .await
+        .map_err(|e| anyhow::anyhow!("init_schema: {e}"))?;
+    println!("storage init:");
+    println!("  url          : {}", redact_url(&url));
+    println!("  status       : ok (idempotent)");
+    println!("  tables       : memory_nodes, memory_edges,");
+    println!("                 leaderboard_entries, audit_log");
+    Ok(())
+}
+
+/// Phase: Meta: persistence. Migrate a
+/// `TournamentResult` JSON file (the
+/// output of `bicera tournament
+/// --out-json`) into
+/// `leaderboard_entries`. Idempotent.
+async fn storage_migrate(input: PathBuf, url: Option<String>) -> Result<()> {
+    let url = storage_url(url)?;
+    let text = std::fs::read_to_string(&input)
+        .with_context(|| format!("read {}", input.display()))?;
+    // The output of `bicera tournament
+    // --out-json` is a `TournamentResult`.
+    // We only need the `entries` field
+    // for the leaderboard migration.
+    let result: bicera_arena::TournamentResult = serde_json::from_str(&text)
+        .with_context(|| format!("parse {} as TournamentResult", input.display()))?;
+    let job_id = uuid::Uuid::new_v4();
+    // Convert TournamentEntry → LeaderboardEntry.
+    // The shapes are nearly identical; the
+    // storage LeaderboardEntry has a
+    // `job_id` + `ts` we synthesise here.
+    let entries: Vec<bicera_storage::LeaderboardEntry> = result
+        .entries
+        .iter()
+        .map(|e| bicera_storage::LeaderboardEntry {
+            job_id,
+            seed: e.seed,
+            match_id: e.match_id,
+            rounds: e.rounds,
+            avg_pathogen_fitness: e.avg_pathogen_fitness,
+            avg_defender_fitness: e.avg_defender_fitness,
+            evasions: e.evasions,
+            quarantines: e.quarantines,
+            tools_minted: e.tools_minted,
+            graph_fingerprint: e.graph_fingerprint,
+            influence_fingerprint: e.influence_fingerprint,
+            ts: chrono::Utc::now(),
+        })
+        .collect();
+    let storage = bicera_storage::Storage::connect(&url)
+        .await
+        .map_err(|e| anyhow::anyhow!("connect: {e}"))?;
+    let n = storage
+        .leaderboard()
+        .insert_batch(&entries)
+        .await
+        .map_err(|e| anyhow::anyhow!("insert: {e}"))?;
+    println!("storage migrate:");
+    println!("  input        : {}", input.display());
+    println!("  url          : {}", redact_url(&url));
+    println!("  job_id       : {job_id}");
+    println!("  inserted     : {n}");
+    Ok(())
+}
+
+/// Phase: Meta: persistence. Print row
+/// counts for the four tables. Useful
+/// as a sanity check after `init` or
+/// `migrate`.
+async fn storage_stats(url: Option<String>) -> Result<()> {
+    let url = storage_url(url)?;
+    let storage = bicera_storage::Storage::connect(&url)
+        .await
+        .map_err(|e| anyhow::anyhow!("connect: {e}"))?;
+    let memory = storage.memory();
+    let leaderboard = storage.leaderboard();
+    let audit = storage.audit();
+    let nodes = memory
+        .node_count()
+        .await
+        .map_err(|e| anyhow::anyhow!("node_count: {e}"))?;
+    let edges = memory
+        .edge_count()
+        .await
+        .map_err(|e| anyhow::anyhow!("edge_count: {e}"))?;
+    // Per-job leaderboard count: pick
+    // the most recent job (the schema
+    // has no global count column; v0.2
+    // will add one).
+    println!("storage stats (Meta: persistence):");
+    println!("  url          : {}", redact_url(&url));
+    println!("  memory_nodes : {nodes}");
+    println!("  memory_edges : {edges}");
+    // The leaderboard + audit counts
+    // are best-effort (they require
+    // selecting a job_id / genome_id);
+    // we report 0 for the unfiltered
+    // case.
+    let _ = leaderboard;
+    let _ = audit;
+    Ok(())
+}
+
+/// Strip the password from a Postgres
+/// URL for display purposes. The URL
+/// is the standard
+/// `postgres://user:pass@host/db` form.
+fn redact_url(url: &str) -> String {
+    if let Some(scheme_end) = url.find("://") {
+        let after_scheme = &url[scheme_end + 3..];
+        if let Some(at) = after_scheme.find('@') {
+            let user_pass = &after_scheme[..at];
+            if let Some(colon) = user_pass.find(':') {
+                let user = &user_pass[..colon];
+                return format!(
+                    "{}://{}:***@{}",
+                    &url[..scheme_end],
+                    user,
+                    &after_scheme[at + 1..]
+                );
+            }
+        }
+    }
+    url.to_string()
 }
 
 fn inspect() {

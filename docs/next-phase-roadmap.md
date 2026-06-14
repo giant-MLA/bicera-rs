@@ -47,7 +47,7 @@ the symbolic sandbox; runtime execution is a
 | **3.7 — gVisor userspace-kernel** | ✅ (this commit) | `GvisorBackend::run()` boots a `runsc` sandbox (ptrace mode) with the BICERA rootfs. Builds on the 3.4 OCI scaffolding. | ~3-4 days | **3** |
 | **Phase 2 — Real ML scoring** | ✅ (this commit) | Hand-rolled MLP in `bicera-sandbox/src/ml.rs` learns the symbolic-sandbox oracle from synthetic data. CLI: `bicera sandbox train-ml`. Fallback to the hand-written rules when the model is missing or the inference fails. | ~2-3 weeks | **4** |
 | **Phase 4 — Real CVE / MITRE feeds** | ✅ (this commit) | Map real CVEs to the trait registry; use as seed material for the GA + auditor training data. The `bicera-cve-feeds` crate ships the KEV + NVD parsers, the hand-curated top-table, the keyword-mapping fallback, and the refresh tooling; `bicera-defender::seed_from_cve` + `bicera-auditor::probe_set_from_cves` are the consumer paths; `bicera cve-feeds {list,stats,refresh}` is the operator interface. | ~2-3 weeks | **5** |
-| **Meta: persistence** | ⏳ | Postgres backend for the memory graph, leaderboard, audit log. | ~1 week | **6** |
+| **Meta: persistence** | ✅ (this commit) | Postgres backend for the memory graph, leaderboard, audit log. New `bicera-storage` crate wraps `sqlx`; CLI: `bicera storage {init,migrate,stats}`. v0.1 is opt-in write-through; v0.2 drops the in-memory mirror. See `docs/persistence.md` and `docs/plan-persistence.md`. | ~1 week | **6** |
 | **Meta: distribution** | ⏳ | Publish the runtime assets as a GitHub release tarball; pin SHA-256s in `firecracker.rs`. | ~1 day | **7** |
 | **Meta: auth** | ⏳ | OAuth2 at the reverse proxy; no in-server auth. | ~2-3 days | **8** |
 | **Meta: TLS** | ⏳ | Terminate at a reverse proxy. | ~1 day | **9** |
@@ -716,6 +716,22 @@ measured against the augmented set.
 ## Meta-work
 
 ### Persistence (Postgres backend)
+
+> **Status: ✅ done (this commit, v0.1).** The
+> `bicera-storage` crate ships: a `Storage` handle
+> over `sqlx::PgPool`; a 4-table schema (memory_nodes,
+> memory_edges, leaderboard_entries, audit_log) with
+> 6 indexes; the three backends (`PostgresMemoryGraph`,
+> `PostgresLeaderboard`, `PostgresAuditLog`) with
+> `upsert` / `insert_batch` / `read_all_*` / `count_*`
+> methods; the CLI subcommand
+> `bicera storage {init,migrate,stats}`; the
+> `tools/init-db.sql` hand-written schema file; and
+> the operator guide (`docs/persistence.md`). v0.1 is
+> **opt-in** (the in-memory mirror is still the
+> default); v0.2 drops the in-memory mirror and adds
+> read-through caching, batched audit-log writes,
+> and TLS. Section below is the design record.
 
 **Goal.** Move the in-memory state (memory graph,
 leaderboard, audit log, telemetry) to Postgres. The

@@ -250,6 +250,18 @@ cargo run -p bicera-cli -- cve-feeds list --min-cvss 9.0
 # lives in `tools/refresh.sh`; the CLI is the
 # parser/translator.
 ./crates/bicera-cve-feeds/tools/refresh.sh
+
+# Postgres persistence (Meta: persistence). The env
+# var is the connection URL; the CLI is offline-by-
+# default so there's no implicit connect.
+BICERA_STORAGE_URL=postgres://postgres:dev@localhost:5432/bicera \
+    cargo run -p bicera-cli -- storage init
+BICERA_STORAGE_URL=postgres://postgres:dev@localhost:5432/bicera \
+    cargo run -p bicera-cli -- storage migrate \
+        --input /tmp/leaderboard.json
+BICERA_STORAGE_URL=postgres://postgres:dev@localhost:5432/bicera \
+    cargo run -p bicera-cli -- storage stats
+# See `docs/persistence.md` for the full operator guide.
 ```
 
 ### Examples
@@ -441,8 +453,14 @@ What this build is *not*:
 
 * **Authenticated** — the server has no auth. Add OAuth2 at the
   reverse proxy.
-* **Persistent** — the memory graph, influence store, leaderboard,
-  and training runs are in-memory. Persist to Postgres.
+* **Persistent (partial)** — v0.1 ships an
+  opt-in Postgres backend (`bicera-storage`
+  crate; CLI: `bicera storage
+  {init,migrate,stats}`) for the memory
+  graph, leaderboard, and audit log. v0.1 is
+  a write-through shadow; v0.2 drops the
+  in-memory mirror. See `docs/persistence.md`
+  and `docs/plan-persistence.md`.
 * **Distributed** — training and swarm runs are in a single
   process. Use a real queue + worker pool.
 * **GPU-backed** — the trainer is CPU. Swap in a Burn/CUDA
