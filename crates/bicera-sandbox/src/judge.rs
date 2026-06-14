@@ -1,5 +1,6 @@
 //! Core sandbox judge.
 
+use crate::ml::MlScoringConfig;
 use crate::observation::Observation;
 use crate::policy::{CombinationRules, Policy};
 use bicera_core::fitness::clamp_unit;
@@ -22,6 +23,14 @@ pub struct SandboxConfig {
     /// Maximum genome length we are willing to evaluate. Longer genomes
     /// are rejected with an error.
     pub max_genome_length: usize,
+    /// Optional ML-scoring configuration (Phase 2+). When enabled and
+    /// a model path is set, `MlScoringSandbox` uses the trained model
+    /// for scoring; on any failure (file missing, schema mismatch,
+    /// inference error), the wrapper falls back to the symbolic
+    /// sandbox. `#[serde(default)]` keeps older JSON without this
+    /// field deserialisable.
+    #[serde(default)]
+    pub ml_scoring: MlScoringConfig,
 }
 
 impl Default for SandboxConfig {
@@ -31,6 +40,7 @@ impl Default for SandboxConfig {
             rules: CombinationRules::default(),
             detection_threshold: 0.55,
             max_genome_length: 64,
+            ml_scoring: MlScoringConfig::default(),
         }
     }
 }
