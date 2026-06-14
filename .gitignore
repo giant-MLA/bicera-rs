@@ -24,3 +24,14 @@ Cargo.lock.bak
 .vscode/
 *.swp
 *.tmp
+
+# Phase / planning docs. These are session-scoped
+# handoff artefacts between the model and the operator
+# (e.g. `docs/plan-*.md`, `docs/next-phase-roadmap.md`).
+# They're useful for the current session's reference
+# but shouldn't be in the public repo — the durable
+# record is the commit messages + the design sections
+# in the per-phase doc (`docs/runtime-sandbox.md`,
+# `docs/persistence.md`, etc.).
+docs/plan-*.md
+docs/next-phase-roadmap.md
