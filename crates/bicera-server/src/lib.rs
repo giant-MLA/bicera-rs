@@ -38,6 +38,7 @@ pub fn router(state: state::AppState) -> Router {
         .route("/api/swarm", post(api::swarm::start))
         .route("/api/swarm/:job_id", get(api::swarm::status).delete(api::swarm::cancel))
         .route("/api/swarm/:job_id/leaderboard", get(api::leaderboard::get))
+        .route("/api/swarm/:job_id/pareto", get(api::pareto::get))
         .route("/api/swarm/:job_id/graph", get(api::graph::get))
         .route("/api/runtime/status", get(api::runtime::status))
         .route("/api/jobs", get(api::jobs::list))
@@ -47,8 +48,18 @@ pub fn router(state: state::AppState) -> Router {
 
 /// Server entry point. Blocks on the tokio runtime until the
 /// listener is shut down.
-pub async fn run(bind: SocketAddr, model_dir: PathBuf, ui_dir: Option<PathBuf>) -> anyhow::Result<()> {
-    let state = state::AppState::new(model_dir, ui_dir);
+pub async fn run(
+    bind: SocketAddr,
+    model_dir: PathBuf,
+    ui_dir: Option<PathBuf>,
+    storage: Option<std::sync::Arc<bicera_storage::Storage>>,
+) -> anyhow::Result<()> {
+    let state = state::AppState::with_runtime_and_storage(
+        model_dir,
+        ui_dir,
+        bicera_runtime::RuntimeConfig::default(),
+        storage,
+    );
     let app = router(state);
     tracing::info!(%bind, "bicera-server listening");
     let listener = tokio::net::TcpListener::bind(bind).await?;

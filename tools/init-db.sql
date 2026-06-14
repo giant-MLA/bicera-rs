@@ -36,19 +36,22 @@ CREATE INDEX IF NOT EXISTS memory_edges_src_idx ON memory_edges (src);
 CREATE INDEX IF NOT EXISTS memory_edges_dst_idx ON memory_edges (dst);
 
 CREATE TABLE IF NOT EXISTS leaderboard_entries (
-    id           BIGSERIAL PRIMARY KEY,
-    job_id       UUID NOT NULL,
-    agent_id     BIGINT NOT NULL,
-    role         TEXT NOT NULL,
-    seed         BIGINT NOT NULL,
-    fitness      DOUBLE PRECISION NOT NULL,
-    evasions     INT NOT NULL,
-    quarantines  INT NOT NULL,
-    tools_minted INT NOT NULL,
-    ts           TIMESTAMPTZ NOT NULL DEFAULT now()
+    id              BIGSERIAL PRIMARY KEY,
+    job_id          UUID NOT NULL,
+    agent_id        BIGINT NOT NULL,
+    role            TEXT NOT NULL,
+    seed            BIGINT NOT NULL,
+    fitness         DOUBLE PRECISION NOT NULL,
+    novelty         DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    evasions        INT NOT NULL,
+    quarantines     INT NOT NULL,
+    tools_minted    INT NOT NULL,
+    rounds_played   INT NOT NULL DEFAULT 0,
+    ts              TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS leaderboard_job_idx ON leaderboard_entries (job_id);
 CREATE INDEX IF NOT EXISTS leaderboard_agent_idx ON leaderboard_entries (agent_id);
+CREATE INDEX IF NOT EXISTS leaderboard_role_idx ON leaderboard_entries (job_id, role);
 
 CREATE TABLE IF NOT EXISTS audit_log (
     id              BIGSERIAL PRIMARY KEY,

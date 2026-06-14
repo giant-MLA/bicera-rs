@@ -4,6 +4,7 @@ use anyhow::Context;
 use clap::Parser;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Parser, Debug)]
 #[command(name = "bicera-server", version, about = "BICERA web UI backend")]
@@ -19,6 +20,13 @@ struct Cli {
     /// server is API-only.
     #[arg(long)]
     ui_dir: Option<PathBuf>,
+    /// Optional Postgres URL for the persistence
+    /// backend. When set, the server writes per-agent
+    /// leaderboard rows after every round and
+    /// `GET /api/swarm/:id/pareto` is live. Also
+    /// honoured via the `BICERA_STORAGE_URL` env var.
+    #[arg(long)]
+    storage_url: Option<String>,
 }
 
 #[tokio::main]
@@ -28,7 +36,49 @@ async fn main() -> anyhow::Result<()> {
     let model_dir = cli.model_dir.canonicalize().unwrap_or_else(|_| cli.model_dir.clone());
     std::fs::create_dir_all(&model_dir).with_context(|| format!("create {}", model_dir.display()))?;
     let ui_dir = cli.ui_dir.as_ref().map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()));
-    bicera_server::run(cli.bind, model_dir, ui_dir).await
+    // Resolve the storage URL: --storage-url
+    // flag > BICERA_STORAGE_URL env var.
+    let storage = match cli.storage_url.clone().or_else(|| std::env::var("BICERA_STORAGE_URL").ok()) {
+        Some(url) => {
+            tracing::info!("connecting to Postgres: {}", redact_url(&url));
+            match bicera_storage::Storage::connect(&url).await {
+                Ok(s) => {
+                    s.init_schema().await.with_context(|| "init schema")?;
+                    Some(Arc::new(s))
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "storage: connect failed ({e}); running without Postgres"
+                    );
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    bicera_server::run(cli.bind, model_dir, ui_dir, storage).await
+}
+
+/// Strip the password from a Postgres URL
+/// for display. Standard
+/// `postgres://user:pass@host/db` form.
+fn redact_url(url: &str) -> String {
+    if let Some(scheme_end) = url.find("://") {
+        let after_scheme = &url[scheme_end + 3..];
+        if let Some(at) = after_scheme.find('@') {
+            let user_pass = &after_scheme[..at];
+            if let Some(colon) = user_pass.find(':') {
+                let user = &user_pass[..colon];
+                return format!(
+                    "{}://{}:***@{}",
+                    &url[..scheme_end],
+                    user,
+                    &after_scheme[at + 1..]
+                );
+            }
+        }
+    }
+    url.to_string()
 }
 
 fn init_tracing() {

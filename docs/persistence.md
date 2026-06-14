@@ -139,7 +139,116 @@ overrides the env var on a per-call basis.
 * ✅ Per-table round-trip tests (no DB
   needed — they're JSON-only)
 
+## v0.2 — per-agent leaderboard + Pareto viz (Phase 5.1)
+
+> **Status.** v0.2 of the storage layer
+> shipped in commit `…` (Phase 5.1).
+> The per-agent leaderboard rows, the
+> `GET /api/swarm/:job_id/pareto` server
+> endpoint, the live `GET /api/swarm/:job_id/
+> leaderboard` (which used to return an
+> empty stub), and the
+> `bicera storage diff` cross-tournament
+> comparison command are all live.
+
+* ✅ Per-agent `leaderboard_entries`
+  rows. v0.1 collapsed per-agent data
+  into a single `agent_id=0, role='match'`
+  row; v0.2 stores the real
+  `agent_id` + `role` (pathogen /
+  immune) per row. The schema adds
+  three columns: `novelty` (per-agent
+  novelty score, 0.0 for defenders),
+  `rounds_played` (per-agent round
+  count), and a `(job_id, role)`
+  composite index. The migrate tool
+  stays back-compat (its collapsed
+  rows still parse correctly).
+* ✅ `PostgresLeaderboard::insert_agent`
+  / `insert_agent_batch` for the
+  per-agent writes.
+* ✅ `PostgresLeaderboard::recent_agents`
+  reads per-agent rows for a `job_id`,
+  with an optional `role` filter
+  (the `(job_id, role)` index makes
+  the role filter cheap).
+* ✅ Server: `GET /api/swarm/:job_id/leaderboard`
+  now returns the live per-agent
+  entries (the v0.1 endpoint was
+  stubbed to return an empty list;
+  the v0.2 endpoint reads from the
+  per-round snapshot that the swarm's
+  `on_round` callback stores on the
+  job).
+* ✅ Server: `GET /api/swarm/:job_id/pareto?k=10`
+  new endpoint. Returns the top-K
+  pathogens by NSGA-II Pareto rank in
+  (mean_fitness, mean_novelty) space.
+  Useful for the UI's "fitness-vs-
+  novelty frontier" view.
+* ✅ CLI: `bicera storage diff
+  --left <a.json> --right <b.json>`
+  compares two `TournamentResult`
+  JSONs. Reports the symmetric
+  difference in per-match entries
+  (by `graph_fingerprint`) and the
+  delta in summary metrics (mean
+  pathogen / defender fitness). Sync
+  (no DB required).
+* ✅ The server's on_round callback
+  writes per-agent rows to Postgres
+  when storage is configured. The
+  write is best-effort (errors are
+  logged but don't fail the round).
+  Constructed at startup via
+  `BICERA_STORAGE_URL` env var (or
+  the `--storage-url` CLI flag on
+  `bicera-server`).
+
 ## v0.2 scope (deferred)
+
+> **Status.** v0.1 of the storage layer shipped in
+> commit `2233ff5`. The v0.2 items below
+> document what's *not yet* in the binary — each
+> is a small, well-bounded piece of work.
+
+* `MemoryGraph::to_jsonl` /
+  `from_jsonl` so the in-memory graph
+  can be migrated (the v0.1 migrate
+  tool only handles the leaderboard).
+* Batched audit-log writes (v0.1 is
+  per-`Command` `INSERT`; v0.2 uses
+  `COPY` or a background flush).
+* Read-through cache for `MemoryGraph`
+  (v0.1 is in-memory only; v0.2 caches
+  Postgres reads in a small LRU).
+* TLS for the Postgres connection
+  (`sslmode=require` for prod).
+* Schema migrations (v0.1 is
+  first-install only; v0.2 adds a
+  `schema_version` row + the
+  `sqlx::migrate!` macro).
+* Integration with `bicera-runtime`'s
+  per-`Command` audit-log writer (the
+  9p share is the v0.1 source of truth;
+  the Postgres copy is best-effort in
+  v0.1).
+* Integration with `bicera-server`'s
+  `/api/swarm/:id/graph` endpoint (the
+  server reads from the in-process
+  `MemoryGraph` in v0.1; v0.2 reads
+  directly from Postgres).
+* **Per-agent leaderboard rows** —
+  *(DONE in v0.2 — see "v0.2 — per-agent
+  leaderboard + Pareto viz (Phase 5.1)"
+  above.)*
+* **Cross-tournament comparison** —
+  *(DONE in v0.2 — see Phase 5.1 above;
+  `bicera storage diff --left
+  <a.json> --right <b.json>`.)*
+* **Pareto-front visualisation** —
+  *(DONE in v0.2 — see Phase 5.1 above;
+  `GET /api/swarm/:job_id/pareto?k=N`.)*
 
 * `MemoryGraph::to_jsonl` /
   `from_jsonl` so the in-memory graph

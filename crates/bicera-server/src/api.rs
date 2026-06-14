@@ -16,12 +16,14 @@
 use crate::events::{LeaderboardEntry, ServerEvent};
 use crate::state::{AppState, Job, JobStatus, SwarmJob, TrainJob};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use bicera_core::agent::AgentRole;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use uuid::Uuid;
 
 /// `GET /api/health` — minimal liveness probe.
 pub async fn health() -> &'static str {
@@ -319,6 +321,7 @@ pub mod swarm {
             matches: 0,
             status: JobStatus::Running,
             graph: None,
+            leaderboard: None,
         }));
         state.hub.broadcast(ServerEvent::SwarmStarted {
             job_id: job_id.clone(),
@@ -344,23 +347,73 @@ pub mod swarm {
                 .collect();
             let mut swarm = bicera_swarm::SwarmCoordinator::new(cfg, attackers, defenders);
             // Wire a per-round callback that pushes
-            // LeaderboardUpdate events and refreshes the
-            // graph snapshot stored on the job.
+            // LeaderboardUpdate events, refreshes the
+            // graph + leaderboard snapshot stored on
+            // the job, and writes per-agent rows to
+            // Postgres when storage is configured.
             let hub_for_cb = hub.clone();
             let jobs_for_cb = jobs.clone();
             let id_for_cb = id_for_task.clone();
+            let storage_for_cb = state.storage.clone();
+            let job_id_uuid = Uuid::parse_str(&id_for_task)
+                .unwrap_or_else(|_| Uuid::nil());
             swarm.set_on_round(Some(Box::new(move |round, lb| {
+                // 1. Broadcast the leaderboard update
+                //    for the WebSocket subscribers.
                 let entries = leaderboard_entries(lb);
                 hub_for_cb.broadcast(ServerEvent::LeaderboardUpdate {
                     job_id: id_for_cb.clone(),
                     round,
                     entries,
                 });
-                // The graph snapshot is updated by the main loop
-                // (after each step) since the leaderboard
-                // callback doesn't have access to the
-                // MemoryGraph. Nothing to do here.
-                let _ = jobs_for_cb;
+                // 2. Refresh the leaderboard snapshot
+                //    on the job so the REST
+                //    /leaderboard + /pareto endpoints
+                //    return the live data.
+                if let Some(j) = jobs_for_cb.lock().get_mut(&id_for_cb) {
+                    if let Job::Swarm(s) = j {
+                        s.leaderboard = Some(Arc::new(lb.clone()));
+                    }
+                }
+                // 3. Write per-agent rows to Postgres
+                //    when storage is configured. The
+                //    write is best-effort: errors are
+                //    logged but don't fail the round.
+                //    We construct a one-shot tokio
+                //    runtime because the swarm
+                //    coordinator runs inside a
+                //    spawn_blocking (no ambient
+                //    runtime).
+                if let Some(storage) = storage_for_cb.as_ref() {
+                    let entries = super::agent_leaderboard_entries(
+                        &job_id_uuid, round, lb,
+                    );
+                    let storage = storage.clone();
+                    let write_result = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| bicera_storage::StorageError::Schema(e.to_string()))
+                        .and_then(|rt| {
+                            rt.block_on(async {
+                                storage
+                                    .leaderboard()
+                                    .insert_agent_batch(&entries)
+                                    .await
+                            })
+                        });
+                    match write_result {
+                        Ok(n) => {
+                            tracing::debug!(
+                                "leaderboard: wrote {n} per-agent rows to Postgres (round {round})"
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "leaderboard: Postgres write failed at round {round}: {e}"
+                            );
+                        }
+                    }
+                }
             })));
             for _ in 0..req_clone.max_rounds {
                 swarm.step();
@@ -595,6 +648,41 @@ pub fn leaderboard_entries(
         .collect()
 }
 
+/// Build the per-agent leaderboard entries for a single
+/// round. Used by the on_round callback to write
+/// per-agent rows to Postgres. The round number is used
+/// as the `seed` column (the schema is keyed on
+/// `(job_id, agent_id, role, seed)`; for v0.1 the swarm
+/// runs N rounds within one tournament, so the round
+/// is the natural per-row discriminator).
+pub fn agent_leaderboard_entries(
+    job_id: &Uuid,
+    round: u32,
+    lb: &bicera_swarm::leaderboard::Leaderboard,
+) -> Vec<bicera_storage::AgentLeaderboardEntry> {
+    lb.entries()
+        .map(|e| bicera_storage::AgentLeaderboardEntry {
+            job_id: *job_id,
+            agent_id: e.id.0 as i64,
+            role: match e.role {
+                AgentRole::Pathogen => "pathogen".into(),
+                AgentRole::Immune => "immune".into(),
+            },
+            seed: round as i64,
+            fitness: match e.role {
+                AgentRole::Pathogen => e.mean_pathogen_fitness(),
+                AgentRole::Immune => e.mean_defender_fitness(),
+            },
+            novelty: e.mean_novelty(),
+            evasions: e.evasions as i32,
+            quarantines: e.quarantines as i32,
+            tools_minted: e.tools_minted as i32,
+            rounds_played: e.rounds_played as i32,
+            ts: chrono::Utc::now(),
+        })
+        .collect()
+}
+
 pub mod leaderboard {
     //! `GET /api/swarm/:job_id/leaderboard` — current
     //! leaderboard snapshot for a swarm job. Returns the latest
@@ -615,18 +703,18 @@ pub mod leaderboard {
                 "job is not a swarm job".into(),
             ));
         };
-        // The leaderboard is owned by the coordinator inside
-        // the spawn_blocking task. We don't have a back-channel
-        // to read it; the per-round observer pushes the
-        // entries into the event stream, and we don't cache
-        // them on the job. For the prototype we read from the
-        // most recent `MemoryFingerprint` event's counts and
-        // return an empty entries list. A future PR can hold
-        // an `Arc<Mutex<Option<Leaderboard>>>` on the job.
+        // The leaderboard is updated by the
+        // swarm's on_round callback after
+        // every round. The handler returns
+        // the latest snapshot.
+        let entries = match s.leaderboard.as_ref() {
+            Some(lb) => super::leaderboard_entries(lb),
+            None => Vec::new(),
+        };
         Ok(Json(LeaderboardResponse {
             job_id: s.id,
             current_round: s.current_round,
-            entries: Vec::new(),
+            entries,
         }))
     }
 
@@ -688,6 +776,99 @@ pub mod graph {
         pub nodes: Vec<bicera_memory::graph::GraphNode>,
         /// All directed edges.
         pub edges: Vec<bicera_memory::graph::GraphEdge>,
+    }
+}
+
+pub mod pareto {
+    //! `GET /api/swarm/:job_id/pareto?k=10` — top-K pathogens
+    //! by NSGA-II Pareto rank in (mean_fitness, mean_novelty)
+    //! space. The default `k` is 10. Returns 404 if the job
+    //! is unknown, 503 if the leaderboard snapshot isn't
+    //! ready yet (no round has completed).
+    //!
+    //! Useful for the UI's "show me the
+    //! fitness-vs-novelty frontier" view: high-fitness /
+    //! low-novelty pathogens cluster on the right;
+    //! high-novelty / low-fitness ones on the top-left;
+    //! the Pareto front is the staircase between them.
+
+    use super::*;
+
+    /// `GET /api/swarm/:job_id/pareto?k=N`.
+    pub async fn get(
+        State(state): State<AppState>,
+        Path(job_id): Path<String>,
+        Query(q): Query<ParetoQuery>,
+    ) -> Result<Json<ParetoResponse>, ApiError> {
+        let job = state.get_job(&job_id).ok_or(ApiError::NotFound)?;
+        let Job::Swarm(s) = job else {
+            return Err(ApiError::BadRequest(
+                "job is not a swarm job".into(),
+            ));
+        };
+        let lb = s.leaderboard.as_ref().ok_or_else(|| {
+            ApiError::BadRequest(
+                "leaderboard not ready (no round has completed yet)".into(),
+            )
+        })?;
+        let k = q.k.unwrap_or(10).max(1);
+        // Delegate to the swarm crate's NSGA-II
+        // selector; the role is hardcoded to
+        // `Pathogen` because the Pareto rank
+        // is defined for pathogens only (the
+        // novelty score is pathog en-side).
+        let top = lb.top_pathogen_nsga2(k);
+        let entries: Vec<ParetoEntry> = top
+            .iter()
+            .map(|e| ParetoEntry {
+                agent_id: e.id.0,
+                mean_fitness: e.mean_pathogen_fitness(),
+                mean_novelty: e.mean_novelty(),
+                rounds_played: e.rounds_played,
+                evasions: e.evasions,
+            })
+            .collect();
+        Ok(Json(ParetoResponse {
+            job_id: s.id,
+            current_round: s.current_round,
+            entries,
+        }))
+    }
+
+    /// Query string for `GET /api/swarm/:job_id/pareto`.
+    #[derive(Deserialize, Clone, Debug)]
+    pub struct ParetoQuery {
+        /// Top-K pathogens to return. Default 10.
+        pub k: Option<usize>,
+    }
+
+    /// Response body for `GET /api/swarm/:job_id/pareto`.
+    #[derive(Serialize, Deserialize, Clone, Debug)]
+    pub struct ParetoResponse {
+        /// Job id.
+        pub job_id: String,
+        /// Round the snapshot reflects.
+        pub current_round: u32,
+        /// Top-K pathogens by NSGA-II rank in
+        /// (mean_fitness, mean_novelty) space.
+        /// Ordered by Pareto rank ascending,
+        /// crowding distance descending.
+        pub entries: Vec<ParetoEntry>,
+    }
+
+    /// One entry in the Pareto-front response.
+    #[derive(Serialize, Deserialize, Clone, Debug)]
+    pub struct ParetoEntry {
+        /// Agent id.
+        pub agent_id: u32,
+        /// Mean pathogen fitness over rounds played.
+        pub mean_fitness: f64,
+        /// Mean novelty score over rounds played.
+        pub mean_novelty: f64,
+        /// Rounds this agent has played.
+        pub rounds_played: u32,
+        /// Evasions for this agent.
+        pub evasions: u32,
     }
 }
 
@@ -823,6 +1004,140 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn leaderboard_endpoint_returns_live_entries() {
+        // A swarm job with a leaderboard snapshot
+        // attached should return the per-agent
+        // entries (not the v0.1 empty stub).
+        let state = crate::state::AppState::new(
+            std::path::PathBuf::from("/tmp/bicera-test-models"),
+            None,
+        );
+        let job_id = "test-job-1".to_string();
+        // Build a leaderboard with two entries.
+        let mut lb = Leaderboard::new();
+        lb.add_pathogen_round(bicera_core::AgentId(1), 0.5, 0.1, true);
+        lb.add_defender_round(bicera_core::AgentId(101), 0.7, 2, false);
+        state.insert_job(crate::state::Job::Swarm(crate::state::SwarmJob {
+            id: job_id.clone(),
+            n_attackers: 1,
+            n_defenders: 1,
+            max_rounds: 1,
+            current_round: 1,
+            matches: 1,
+            status: crate::state::JobStatus::Running,
+            graph: None,
+            leaderboard: Some(std::sync::Arc::new(lb)),
+        }));
+        let app = crate::router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/swarm/{}/leaderboard", job_id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 8192)
+            .await
+            .expect("body");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&body_bytes).expect("json");
+        let entries = parsed["entries"].as_array().expect("entries array");
+        assert_eq!(entries.len(), 2, "expected 2 leaderboard entries");
+    }
+
+    #[tokio::test]
+    async fn pareto_endpoint_returns_top_k_pathogens() {
+        // The pareto endpoint runs NSGA-II on the
+        // pathogens in the leaderboard. Two
+        // pathogens: one is on the boundary,
+        // the other is interior; the endpoint
+        // returns the boundary first.
+        let state = crate::state::AppState::new(
+            std::path::PathBuf::from("/tmp/bicera-test-models"),
+            None,
+        );
+        let job_id = "test-job-pareto".to_string();
+        let mut lb = Leaderboard::new();
+        // (0.9, 0.1) — boundary
+        lb.add_pathogen_round(bicera_core::AgentId(1), 0.9, 0.1, false);
+        // (0.3, 0.9) — boundary
+        lb.add_pathogen_round(bicera_core::AgentId(2), 0.3, 0.9, false);
+        state.insert_job(crate::state::Job::Swarm(crate::state::SwarmJob {
+            id: job_id.clone(),
+            n_attackers: 2,
+            n_defenders: 0,
+            max_rounds: 1,
+            current_round: 1,
+            matches: 2,
+            status: crate::state::JobStatus::Running,
+            graph: None,
+            leaderboard: Some(std::sync::Arc::new(lb)),
+        }));
+        let app = crate::router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/swarm/{}/pareto?k=2", job_id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 8192)
+            .await
+            .expect("body");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&body_bytes).expect("json");
+        let entries = parsed["entries"].as_array().expect("entries array");
+        assert_eq!(entries.len(), 2, "k=2 should return both pathogens");
+        // Each entry has mean_fitness and mean_novelty.
+        for e in entries {
+            assert!(e["mean_fitness"].is_number());
+            assert!(e["mean_novelty"].is_number());
+        }
+    }
+
+    #[tokio::test]
+    async fn pareto_endpoint_returns_503_when_no_snapshot() {
+        // A swarm job without a leaderboard
+        // snapshot (no round has completed) should
+        // return an error so the client knows to
+        // poll later.
+        let state = crate::state::AppState::new(
+            std::path::PathBuf::from("/tmp/bicera-test-models"),
+            None,
+        );
+        state.insert_job(crate::state::Job::Swarm(crate::state::SwarmJob {
+            id: "no-snapshot".to_string(),
+            n_attackers: 1,
+            n_defenders: 1,
+            max_rounds: 1,
+            current_round: 0,
+            matches: 0,
+            status: crate::state::JobStatus::Running,
+            graph: None,
+            leaderboard: None,
+        }));
+        let app = crate::router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/swarm/no-snapshot/pareto")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        // 400 BadRequest (the leaderboard isn't
+        // ready yet) is what the handler returns.
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

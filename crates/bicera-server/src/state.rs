@@ -2,6 +2,7 @@
 
 use crate::events::ServerEvent;
 use bicera_memory::graph::GraphSnapshot;
+use bicera_swarm::Leaderboard;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -76,6 +77,12 @@ pub struct SwarmJob {
     /// coordinator after each round; served by
     /// `GET /api/swarm/:id/graph`.
     pub graph: Option<GraphSnapshot>,
+    /// Latest full leaderboard snapshot. Updated by
+    /// the swarm's on_round callback after each round;
+    /// served by `GET /api/swarm/:id/leaderboard`
+    /// and `GET /api/swarm/:id/pareto`. `None`
+    /// until the first round completes.
+    pub leaderboard: Option<Arc<Leaderboard>>,
 }
 
 /// Job status.
@@ -134,13 +141,26 @@ pub struct AppState {
     /// Surfaced via `GET /api/runtime/status`. Shared
     /// immutably (the config is set once at startup).
     pub runtime_config: Arc<bicera_runtime::RuntimeConfig>,
+    /// Optional Postgres storage handle. When
+    /// `Some`, the server writes per-agent leaderboard
+    /// rows after every round and serves
+    /// `GET /api/swarm/:id/pareto` from the in-memory
+    /// snapshot (the SQL is for durability, not
+    /// read-through — v0.1 of the storage layer is
+    /// write-through only).
+    pub storage: Option<Arc<bicera_storage::Storage>>,
 }
 
 impl AppState {
     /// Build a new state with the given model and UI directories
     /// and the default runtime config.
     pub fn new(model_dir: PathBuf, ui_dir: Option<PathBuf>) -> Self {
-        Self::with_runtime(model_dir, ui_dir, bicera_runtime::RuntimeConfig::default())
+        Self::with_runtime_and_storage(
+            model_dir,
+            ui_dir,
+            bicera_runtime::RuntimeConfig::default(),
+            None,
+        )
     }
 
     /// Build a new state with an explicit runtime config. Used
@@ -151,12 +171,27 @@ impl AppState {
         ui_dir: Option<PathBuf>,
         runtime_config: bicera_runtime::RuntimeConfig,
     ) -> Self {
+        Self::with_runtime_and_storage(model_dir, ui_dir, runtime_config, None)
+    }
+
+    /// Build a new state with an explicit runtime config
+    /// **and** an optional Postgres storage handle. The
+    /// storage handle is `Arc`-shaped so the per-round
+    /// callback can hold a clone without re-constructing
+    /// the pool.
+    pub fn with_runtime_and_storage(
+        model_dir: PathBuf,
+        ui_dir: Option<PathBuf>,
+        runtime_config: bicera_runtime::RuntimeConfig,
+        storage: Option<Arc<bicera_storage::Storage>>,
+    ) -> Self {
         Self {
             jobs: Arc::new(Mutex::new(HashMap::new())),
             hub: EventHub::new(1024),
             model_dir,
             ui_dir,
             runtime_config: Arc::new(runtime_config),
+            storage,
         }
     }
 

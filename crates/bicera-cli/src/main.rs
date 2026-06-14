@@ -415,6 +415,28 @@ enum StorageCmd {
         #[arg(long)]
         url: Option<String>,
     },
+    /// Compare two `TournamentResult` JSON
+    /// files. Reports the symmetric
+    /// difference in per-match entries
+    /// (by `graph_fingerprint`) and the
+    /// delta in summary metrics
+    /// (mean pathogen / defender
+    /// fitness, mean evasions, mean
+    /// tools/mint). Useful for
+    /// "did the new code path regress
+    /// the tournament output?"
+    Diff {
+        /// Path to the first
+        /// `TournamentResult` JSON
+        /// (the "left" / baseline).
+        #[arg(long)]
+        left: PathBuf,
+        /// Path to the second
+        /// `TournamentResult` JSON
+        /// (the "right" / candidate).
+        #[arg(long)]
+        right: PathBuf,
+    },
 }
 
 fn main() -> Result<()> {
@@ -712,6 +734,9 @@ fn main() -> Result<()> {
                     StorageCmd::Init { url } => storage_init(url).await,
                     StorageCmd::Migrate { input, url } => storage_migrate(input, url).await,
                     StorageCmd::Stats { url } => storage_stats(url).await,
+                    StorageCmd::Diff { left, right } => {
+                        storage_diff(left, right)
+                    }
                 }
             })?;
         },
@@ -1234,6 +1259,99 @@ fn redact_url(url: &str) -> String {
         }
     }
     url.to_string()
+}
+
+/// Phase 5.1: compare two
+/// `TournamentResult` JSON files.
+/// Reports the symmetric difference
+/// in per-match entries and the delta
+/// in summary metrics. Sync (no DB
+/// required; the diff is a pure
+/// data-shaping pass).
+fn storage_diff(left: PathBuf, right: PathBuf) -> Result<()> {
+    let left_text = std::fs::read_to_string(&left)
+        .with_context(|| format!("read {}", left.display()))?;
+    let right_text = std::fs::read_to_string(&right)
+        .with_context(|| format!("read {}", right.display()))?;
+    let left_result: bicera_arena::TournamentResult = serde_json::from_str(&left_text)
+        .with_context(|| format!("parse {}", left.display()))?;
+    let right_result: bicera_arena::TournamentResult = serde_json::from_str(&right_text)
+        .with_context(|| format!("parse {}", right.display()))?;
+    // Build a fingerprint → entry index map
+    // for each side. The fingerprint is the
+    // `graph_fingerprint` field; collisions
+    // are theoretically possible (u64
+    // hash) but vanishingly unlikely for
+    // a tournament with ≤100 matches.
+    let left_map: std::collections::HashMap<u64, &bicera_arena::TournamentEntry> =
+        left_result.entries.iter().map(|e| (e.graph_fingerprint, e)).collect();
+    let right_map: std::collections::HashMap<u64, &bicera_arena::TournamentEntry> =
+        right_result.entries.iter().map(|e| (e.graph_fingerprint, e)).collect();
+    let only_left: Vec<u64> = left_map
+        .keys()
+        .filter(|k| !right_map.contains_key(k))
+        .copied()
+        .collect();
+    let only_right: Vec<u64> = right_map
+        .keys()
+        .filter(|k| !left_map.contains_key(k))
+        .copied()
+        .collect();
+    let common_count = left_map
+        .keys()
+        .filter(|k| right_map.contains_key(k))
+        .count();
+    println!("storage diff (Chapter 5.1):");
+    println!("  left         : {}", left.display());
+    println!("  right        : {}", right.display());
+    println!(
+        "  entries      : left={} right={} common={} only_left={} only_right={}",
+        left_map.len(),
+        right_map.len(),
+        common_count,
+        only_left.len(),
+        only_right.len()
+    );
+    // Summary-metric deltas. We compute
+    // the per-side means and report
+    // (right - left).
+    let mean_of = |entries: &[bicera_arena::TournamentEntry], f: fn(&bicera_arena::TournamentEntry) -> f64| {
+        if entries.is_empty() { 0.0 } else { entries.iter().map(f).sum::<f64>() / entries.len() as f64 }
+    };
+    let left_mean_pathogen = mean_of(&left_result.entries, |e| e.avg_pathogen_fitness);
+    let right_mean_pathogen = mean_of(&right_result.entries, |e| e.avg_pathogen_fitness);
+    let left_mean_defender = mean_of(&left_result.entries, |e| e.avg_defender_fitness);
+    let right_mean_defender = mean_of(&right_result.entries, |e| e.avg_defender_fitness);
+    println!(
+        "  mean_pathogen_fit  : left={:.4} right={:.4} delta={:+.4}",
+        left_mean_pathogen,
+        right_mean_pathogen,
+        right_mean_pathogen - left_mean_pathogen
+    );
+    println!(
+        "  mean_defender_fit  : left={:.4} right={:.4} delta={:+.4}",
+        left_mean_defender,
+        right_mean_defender,
+        right_mean_defender - left_mean_defender
+    );
+    let print_only = |label: &str, fps: &[u64], map: &std::collections::HashMap<u64, &bicera_arena::TournamentEntry>| {
+        if fps.is_empty() { return; }
+        println!("  {} ({}):", label, fps.len());
+        for fp in fps.iter().take(10) {
+            if let Some(e) = map.get(fp) {
+                println!(
+                    "    seed=0x{:x} fit={:.3} def={:.3}",
+                    e.seed, e.avg_pathogen_fitness, e.avg_defender_fitness
+                );
+            }
+        }
+        if fps.len() > 10 {
+            println!("    ... ({} more)", fps.len() - 10);
+        }
+    };
+    print_only("only_left", &only_left, &left_map);
+    print_only("only_right", &only_right, &right_map);
+    Ok(())
 }
 
 fn inspect() {

@@ -70,7 +70,7 @@ pub mod pool;
 pub mod schema;
 
 pub use audit::{AuditEntry, PostgresAuditLog};
-pub use leaderboard::{LeaderboardEntry, PostgresLeaderboard};
+pub use leaderboard::{AgentLeaderboardEntry, LeaderboardEntry, PostgresLeaderboard};
 pub use memory::PostgresMemoryGraph;
 pub use pool::{Storage, StorageError};
 pub use schema::init_db;

@@ -325,6 +325,94 @@ Tests: 385 → 445 passing. The pre-existing
 remains the only failure on the master branch —
 unrelated to these changes.
 
+## Recent changes (Chapter 6 — "per-agent telemetry + Pareto viz")
+
+This revision is the first sub-phase of the
+Chapter-6 "expanding the surface area" work:
+the per-agent leaderboard schema, the live
+`GET /api/swarm/:job_id/leaderboard` endpoint,
+the new `GET /api/swarm/:job_id/pareto?k=N`
+endpoint, and the `bicera storage diff` CLI
+command. The work unblocks the next two
+sub-phases (ML calibration, MITRE STIX
+refresh) by closing the per-agent data gap.
+
+* **Per-agent leaderboard rows
+  (✅ v0.2 of the storage layer)** —
+  the v0.1 schema collapsed per-agent
+  data into one `agent_id=0,
+  role='match'` row; v0.2 stores the
+  real `agent_id` + `role` (pathogen /
+  immune) per row. The schema adds
+  three columns (`novelty`,
+  `rounds_played`, plus a
+  `(job_id, role)` composite index).
+  `PostgresLeaderboard::insert_agent`
+  / `insert_agent_batch` /
+  `recent_agents` are the new
+  entry points. The v0.1 collapsed
+  rows stay readable for back-compat
+  with the existing migrate tool.
+* **Live `GET /api/swarm/:job_id/leaderboard`**
+  — the v0.1 endpoint returned an
+  empty entries list (the live
+  leaderboard was owned by the
+  spawn_blocking task with no
+  back-channel to the handler).
+  v0.2 stores the per-round snapshot
+  on the `SwarmJob` (the swarm's
+  `on_round` callback updates it);
+  the handler returns the live data.
+* **`GET /api/swarm/:job_id/pareto?k=N`**
+  — new endpoint. Returns the top-K
+  pathogens by NSGA-II Pareto rank in
+  (mean_fitness, mean_novelty) space.
+  Uses the swarm's existing
+  `Leaderboard::top_pathogen_nsga2`
+  selector. Returns 400 (BadRequest)
+  with a clear "leaderboard not
+  ready" message when the snapshot
+  isn't there yet (no round has
+  completed).
+* **`bicera storage diff --left <a> --right <b>`**
+  — new CLI subcommand. Compares two
+  `TournamentResult` JSONs (per-match
+  entries by `graph_fingerprint`,
+  plus the delta in mean pathogen /
+  defender fitness). Sync, no DB
+  required. Useful for "did the new
+  code path regress the tournament
+  output?"
+* **Server-side storage wiring** —
+  `bicera-server` now reads
+  `BICERA_STORAGE_URL` (or the
+  `--storage-url` CLI flag) at
+  startup, connects via
+  `bicera_storage::Storage::connect`,
+  runs `init_schema()`, and stashes
+  the handle in `AppState`. The
+  swarm's `on_round` callback writes
+  per-agent rows to Postgres when
+  the handle is `Some`. The write is
+  best-effort (errors are logged but
+  don't fail the round). The server
+  constructs a per-callback tokio
+  runtime because the swarm task is
+  spawned via `spawn_blocking`.
+
+Tests: 445 → 456 passing (+11: 1 new storage
+test for the per-agent JSON round-trip,
+3 new server tests for the live
+leaderboard + Pareto endpoint, the
+server's existing 4 tests still pass,
+plus 7 existing tests in the storage
++ server crates that exercise the new
+shapes). The pre-existing
+`diversity::filter_by_bucket` doctest
+in `bicera-wetware` remains the only
+failure on the master branch —
+unrelated to these changes.
+
 ## Data flow
 
 ```
