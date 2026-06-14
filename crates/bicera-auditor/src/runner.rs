@@ -11,7 +11,7 @@ use crate::probe::{Probe, ProbeSet};
 use crate::report::{AuditFinding, AuditReport};
 use bicera_arena::ethics::{EthicsGuardrail, GuardrailVerdict};
 use bicera_core::id::GenomeId;
-use bicera_sandbox::Sandbox;
+use bicera_sandbox::{IsotonicCalibrator, Sandbox};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -60,6 +60,21 @@ pub struct Auditor {
     probes: ProbeSet,
     guardrail: EthicsGuardrail,
     config: AuditorConfig,
+    /// Optional calibrator for
+    /// confidence-bucketed `confirmed_exploits`.
+    /// When `Some`, the auditor applies
+    /// the calibrator to the sandbox's
+    /// `impact` score and reports
+    /// `confirmed_with_high_confidence`
+    /// / `borderline_findings` /
+    /// `low_confidence_findings` in
+    /// addition to the v0.1
+    /// `confirmed_exploits` count.
+    /// When `None`, only the v0.1
+    /// `confirmed_exploits` is populated
+    /// (back-compat with the existing
+    /// test suite + the v0.1 reports).
+    calibrator: Option<IsotonicCalibrator>,
 }
 
 impl Auditor {
@@ -70,6 +85,7 @@ impl Auditor {
             probes: crate::probe::probe_set_from_seeds(0xCAFE_A000),
             guardrail,
             config,
+            calibrator: None,
         }
     }
 
@@ -85,6 +101,7 @@ impl Auditor {
             probes,
             guardrail,
             config,
+            calibrator: None,
         }
     }
 
@@ -98,12 +115,38 @@ impl Auditor {
         &self.config
     }
 
+    /// Install an [`IsotonicCalibrator`] on the
+    /// auditor. Subsequent `run_audit` calls
+    /// report the calibrated confidence buckets
+    /// in the resulting `AuditReport`. Pass
+    /// `IsotonicCalibrator::empty()` to clear.
+    pub fn set_calibrator(&mut self, calibrator: IsotonicCalibrator) {
+        if calibrator.is_empty() {
+            self.calibrator = None;
+        } else {
+            self.calibrator = Some(calibrator);
+        }
+    }
+
+    /// `true` iff a non-empty calibrator is
+    /// installed.
+    pub fn has_calibrator(&self) -> bool {
+        self.calibrator
+            .as_ref()
+            .is_some_and(|c| !c.is_empty())
+    }
+
     /// Run the audit. Returns the [`AuditReport`] and (if
     /// `config.report_dir` is set) writes it to disk.
     pub fn run_audit<S: Sandbox + ?Sized>(&self, sandbox: &S) -> Result<AuditReport, AuditError> {
         let timestamp = chrono::Utc::now().to_rfc3339();
         let findings = self.run_probes(sandbox);
-        let report = AuditReport::from_findings(timestamp, findings, self.config.false_positive_penalty);
+        let report = AuditReport::from_findings_with_calibrator(
+            timestamp,
+            findings,
+            self.config.false_positive_penalty,
+            self.calibrator.as_ref(),
+        );
         if let Some(dir) = &self.config.report_dir {
             self.write_report(&report, dir)?;
         }

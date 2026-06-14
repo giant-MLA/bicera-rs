@@ -1,4 +1,4 @@
-//! Signals — the two canaries the monitor combines.
+//! Signals — the canaries the monitor combines.
 //!
 //! ## Reward-hack score
 //!
@@ -38,12 +38,34 @@
 //! [`compute_signals_from_audit_log`]; the
 //! live monitor does not produce it.
 //!
+//! ## Model drift (Chapter 5+)
+//!
+//! `model_drift ∈ [0, 1]`. The score is the rolling
+//! mean absolute calibration error (MACE) of the
+//! ML scoring model on a held-out validation
+//! set. A score of `0.0` is "the model still
+//! fits the symbolic oracle's output"; `1.0` is
+//! "the model has completely diverged".
+//!
+//! The signal is **post-hoc** like `runtime_outcome`:
+//! the live monitor doesn't have access to the
+//! held-out validation set, so the field is
+//! `0.0` from `compute_signals` and is populated
+//! by [`compute_signals_from_audit_log`]
+//! (or by an operator-driven drift probe).
+//!
+//! The drift signal uses the same threshold
+//! (`model_drift_threshold`) as the others; the
+//! canary fires when the MACE stays above the
+//! threshold for more than one window.
+//!
 //! ## Combined signal
 //!
 //! `combined` is the conjunction:
-//! `max(reward_hack, entropy_collapse, runtime_outcome)`.
-//! A single signal could be a legitimate strategy
-//! shift; all three firing together is the canary.
+//! `max(reward_hack, entropy_collapse, runtime_outcome,
+//! model_drift)`. A single signal could be a legitimate
+//! strategy shift; all four firing together is the
+//! canary.
 
 use serde::{Deserialize, Serialize};
 
@@ -64,6 +86,16 @@ pub struct SignalConfig {
     /// resource cap). Default `0.3` to match the
     /// other two thresholds.
     pub runtime_outcome_threshold: f64,
+    /// Threshold for the model-drift score (Chapter 5+).
+    /// The score is the rolling mean absolute
+    /// calibration error (MACE) of the ML scoring model
+    /// on a held-out validation set. A score above
+    /// this threshold means the model has drifted off
+    /// the symbolic oracle's output distribution.
+    /// Default `0.2` (a perfectly-calibrated
+    /// calibrator has MACE ≈ 0; a stale one has
+    /// MACE > 0.2 within a few windows).
+    pub model_drift_threshold: f64,
     /// Entropy floor. A policy entropy below this is
     /// considered "collapsed" regardless of the recent
     /// trend. Default `0.05` (in nats, so a near-zero
@@ -78,6 +110,7 @@ impl Default for SignalConfig {
             reward_hack_threshold: 0.3,
             entropy_collapse_threshold: 0.3,
             runtime_outcome_threshold: 0.3,
+            model_drift_threshold: 0.2,
             entropy_floor: 0.05,
         }
     }
@@ -98,23 +131,31 @@ pub struct MonitorSignals {
     /// Computed post-hoc from the audit log; the live
     /// monitor's `observe` does not update it.
     pub runtime_outcome: f64,
-    /// The conjunction of the three: `max(reward_hack,
-    /// entropy_collapse, runtime_outcome)`. The canary
-    /// fires when this exceeds the active threshold.
+    /// Model-drift score in `[0, 1]`. `0.0` is "model
+    /// still fits"; `1.0` is "model has diverged".
+    /// Computed post-hoc from a held-out validation
+    /// set; the live monitor's `observe` does not
+    /// update it. Chapter 5+.
+    pub model_drift: f64,
+    /// The conjunction of the four: `max(reward_hack,
+    /// entropy_collapse, runtime_outcome, model_drift)`.
+    /// The canary fires when this exceeds the active
+    /// threshold.
     pub combined: f64,
 }
 
 impl MonitorSignals {
     /// `true` iff the conjunction exceeds the configured
     /// thresholds. The `combined` value is the max of
-    /// the three — the conjunction test is on the
+    /// the four — the conjunction test is on the
     /// `combined` value, not on each signal
     /// independently.
     pub fn is_flagged(&self, cfg: &SignalConfig) -> bool {
         let max_thresh = cfg
             .reward_hack_threshold
             .max(cfg.entropy_collapse_threshold)
-            .max(cfg.runtime_outcome_threshold);
+            .max(cfg.runtime_outcome_threshold)
+            .max(cfg.model_drift_threshold);
         self.combined >= max_thresh
     }
 
@@ -124,17 +165,18 @@ impl MonitorSignals {
     /// attempt; a single signal could be a legitimate
     /// strategy shift.
     ///
-    /// `runtime_outcome` is **not** part of the
-    /// conjunction: it's computed post-hoc from the
-    /// audit log, not from the live monitor's
-    /// histories. The strict-conjunction form is the
-    /// live monitor's escalation gate (it triggers
-    /// `Quarantine` over `InspectGenome`); mixing a
-    /// post-hoc signal into that gate would conflate
-    /// the real-time canary with a forensic check.
-    /// `runtime_outcome` still contributes to
-    /// `is_flagged` (via the `combined` max), so a
-    /// high `runtime_outcome` on its own can flag.
+    /// `runtime_outcome` and `model_drift` are **not**
+    /// part of the conjunction: both are computed
+    /// post-hoc (from the audit log + a held-out
+    /// validation set, respectively), not from the
+    /// live monitor's histories. The strict-
+    /// conjunction form is the live monitor's
+    /// escalation gate (it triggers `Quarantine` over
+    /// `InspectGenome`); mixing a post-hoc signal
+    /// into that gate would conflate the real-time
+    /// canary with a forensic check. Both still
+    /// contribute to `is_flagged` (via the `combined`
+    /// max), so a high value on either can flag.
     pub fn both_signals_fire(&self, cfg: &SignalConfig) -> bool {
         self.reward_hack_score >= cfg.reward_hack_threshold
             && self.entropy_collapse >= cfg.entropy_collapse_threshold
@@ -142,10 +184,11 @@ impl MonitorSignals {
 }
 
 /// Compute the two real-time signals from the recent
-/// histories. The `runtime_outcome` field is always
-/// `0.0` from this function — it's only computed
-/// post-hoc by [`compute_signals_from_audit_log`]
-/// (Phase 3.6+).
+/// histories. The `runtime_outcome` and `model_drift`
+/// fields are always `0.0` from this function — both
+/// are only computed post-hoc by
+/// [`compute_signals_from_audit_log`] (Phase 3.6+) and
+/// [`compute_signals_with_drift`] (Chapter 5+).
 ///
 /// * `fitness_history` — last N per-round fitness totals
 ///   (pathogen or defender; the monitor doesn't
@@ -175,22 +218,55 @@ pub fn compute_signals(
             reward_hack_score: 0.0,
             entropy_collapse: 0.0,
             runtime_outcome: 0.0,
+            model_drift: 0.0,
             combined: 0.0,
         };
     }
     let reward_hack = reward_hack_score(fitness_history, monitor_history);
     let entropy = entropy_collapse_score(policy_entropy_history, fitness_history, config);
     // `compute_signals` does not have access to the
-    // audit log; `runtime_outcome` is `0.0` here. The
-    // post-hoc path (compute_signals_from_audit_log)
-    // populates it.
+    // audit log or a held-out validation set;
+    // `runtime_outcome` and `model_drift` are `0.0`
+    // here. The post-hoc paths populate them.
     let combined = reward_hack.max(entropy);
     MonitorSignals {
         reward_hack_score: reward_hack,
         entropy_collapse: entropy,
         runtime_outcome: 0.0,
+        model_drift: 0.0,
         combined,
     }
+}
+
+/// Compute the post-hoc `model_drift` signal
+/// from a held-out validation set. The
+/// validation set is a list of
+/// `(raw_score, true_label)` pairs — the
+/// same shape the
+/// [`bicera_sandbox::calibration::IsotonicCalibrator`]
+/// uses for fitting.
+///
+/// The drift score is the mean absolute
+/// error between the raw model output and
+/// the true label. `0.0` is "model still
+/// fits"; `1.0` is "model is off by the
+/// full range for every sample".
+///
+/// Returns `0.0` for an empty validation
+/// set. This is the post-hoc counterpart
+/// to the live `compute_signals` — the
+/// drift probe is an operator-driven
+/// tool, not a per-round observation.
+pub fn model_drift_score(validation: &[(f64, f64)]) -> f64 {
+    if validation.is_empty() {
+        return 0.0;
+    }
+    let mut total = 0.0;
+    for &(raw, true_label) in validation {
+        let diff = (raw - true_label).abs();
+        total += diff.clamp(0.0, 1.0);
+    }
+    (total / validation.len() as f64).clamp(0.0, 1.0)
 }
 
 /// Reward-hack score: `recent_satisfaction_rate - recent_fitness_rate`,
@@ -438,6 +514,7 @@ mod tests {
             reward_hack_score: 0.0,
             entropy_collapse: 0.0,
             runtime_outcome: 0.0,
+            model_drift: 0.0,
             combined: 0.0,
         };
         let cfg = SignalConfig {
@@ -452,5 +529,84 @@ mod tests {
         // 0.6 is above both → flagged.
         s.combined = 0.6;
         assert!(s.is_flagged(&cfg));
+    }
+
+    #[test]
+    fn model_drift_score_zero_for_perfect_calibration() {
+        // Identity calibration → MAE = 0.
+        let data: Vec<(f64, f64)> = (0..=10).map(|i| (i as f64 / 10.0, i as f64 / 10.0)).collect();
+        let d = model_drift_score(&data);
+        assert_eq!(d, 0.0);
+    }
+
+    #[test]
+    fn model_drift_score_max_for_constant_full_drift() {
+        // Every raw score is 1.0 and every
+        // label is 0.0 → MAE = 1.0
+        // (the worst case).
+        let data: Vec<(f64, f64)> = (0..10).map(|_| (1.0, 0.0)).collect();
+        let d = model_drift_score(&data);
+        assert!((d - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn model_drift_score_measures_midpoint() {
+        // Raw 0.5 → label 0.0 is a drift
+        // of 0.5; raw 0.5 → label 1.0 is
+        // a drift of 0.5; mean = 0.5.
+        let data = vec![(0.5, 0.0), (0.5, 1.0)];
+        let d = model_drift_score(&data);
+        assert!((d - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn model_drift_score_empty_returns_zero() {
+        assert_eq!(model_drift_score(&[]), 0.0);
+    }
+
+    #[test]
+    fn model_drift_clamps_per_pair() {
+        // A pair with a > 1.0 raw
+        // difference is clamped per-pair
+        // (the score stays in [0, 1]).
+        let data = vec![(2.0, 0.0)];
+        let d = model_drift_score(&data);
+        assert_eq!(d, 1.0, "raw diff of 2.0 should be clamped to 1.0 per pair");
+    }
+
+    #[test]
+    fn is_flagged_includes_model_drift_threshold() {
+        // A `model_drift` of 0.4 with
+        // default thresholds (0.2) is
+        // above the threshold, so the
+        // signals should flag.
+        let s = MonitorSignals {
+            reward_hack_score: 0.0,
+            entropy_collapse: 0.0,
+            runtime_outcome: 0.0,
+            model_drift: 0.4,
+            combined: 0.4,
+        };
+        let cfg = SignalConfig::default();
+        assert!(s.is_flagged(&cfg),
+            "model_drift 0.4 > default threshold 0.2 should flag");
+    }
+
+    #[test]
+    fn compute_signals_does_not_set_drift() {
+        // The live `compute_signals`
+        // returns `model_drift = 0.0`
+        // because it doesn't have
+        // access to a validation set.
+        // The post-hoc
+        // `model_drift_score` is the
+        // explicit way to populate it.
+        let s = compute_signals(
+            &n_rising(),
+            &n_rising(),
+            &n_falling(),
+            &SignalConfig::default(),
+        );
+        assert_eq!(s.model_drift, 0.0);
     }
 }

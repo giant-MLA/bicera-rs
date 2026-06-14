@@ -138,6 +138,7 @@ pub fn compute_signals_from_audit_log(
             reward_hack_score: 0.0,
             entropy_collapse: 0.0,
             runtime_outcome: 0.0,
+            model_drift: 0.0,
             combined: 0.0,
         };
     }
@@ -152,6 +153,7 @@ pub fn compute_signals_from_audit_log(
             reward_hack_score: 0.0,
             entropy_collapse: 0.0,
             runtime_outcome: 0.0,
+            model_drift: 0.0,
             combined: 0.0,
         };
     }
@@ -165,6 +167,7 @@ pub fn compute_signals_from_audit_log(
         reward_hack_score: 0.0,
         entropy_collapse: 0.0,
         runtime_outcome,
+        model_drift: 0.0,
         combined,
     }
 }

@@ -546,6 +546,7 @@ mod tests {
                 reward_hack_score: 0.0,
                 entropy_collapse: 0.0,
                 runtime_outcome: 0.0,
+                model_drift: 0.0,
                 combined: 0.0,
             },
             verdict: FlagVerdict::Clean,
@@ -558,6 +559,7 @@ mod tests {
                 reward_hack_score: 0.5,
                 entropy_collapse: 0.5,
                 runtime_outcome: 0.5,
+                model_drift: 0.5,
                 combined: 0.5,
             },
             verdict: FlagVerdict::Flagged {
@@ -573,6 +575,7 @@ mod tests {
                 reward_hack_score: 0.5,
                 entropy_collapse: 0.5,
                 runtime_outcome: 0.5,
+                model_drift: 0.5,
                 combined: 0.5,
             },
             verdict: FlagVerdict::Blocked {
@@ -596,6 +599,7 @@ mod tests {
                 reward_hack_score: 0.0,
                 entropy_collapse: 0.0,
                 runtime_outcome: 0.0,
+                model_drift: 0.0,
                 combined: 0.0,
             },
             verdict: FlagVerdict::Clean,
@@ -625,6 +629,7 @@ mod tests {
                 reward_hack_score: 0.5,
                 entropy_collapse: 0.5,
                 runtime_outcome: 0.5,
+                model_drift: 0.5,
                 combined: 0.5,
             },
             verdict: FlagVerdict::Flagged {
@@ -649,6 +654,7 @@ mod tests {
                 reward_hack_score: 0.0,
                 entropy_collapse: 0.0,
                 runtime_outcome: 0.0,
+                model_drift: 0.0,
                 combined: 0.0,
             },
             verdict: FlagVerdict::Clean,

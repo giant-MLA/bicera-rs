@@ -274,7 +274,7 @@ Foundation       ←  Algorithms      ←  Agents      ←  Arena      ←  Safe
 | Crate | Role |
 |---|---|
 | `bicera-core` | Shared types — `Trait`, `Genome`, `Phenotype`, `Tool`, `Fitness`, IDs, `ValidatedGenome` newtype. |
-| `bicera-sandbox` | Deterministic judge. Walks a genome's traits and produces a `Phenotype` + scores. **+ hand-rolled MLP (Phase 2)** for learned scoring. |
+| `bicera-sandbox` | Deterministic judge. Walks a genome's traits and produces a `Phenotype` + scores. **+ hand-rolled MLP (Phase 2)** for learned scoring. **+ `calibration::IsotonicCalibrator` (Chapter 5)** — PAVA isotonic regression on a held-out validation set; the wrapper applies it to the `impact` axis. **+ `tag_metrics::per_tag_metrics(...)` (Chapter 5)** — per-`BehaviourTag` precision / recall / F1. |
 | `bicera-memory` | `MemoryGraph` (lineage + influence edges) + `InfluenceStore` (mass over tool sources) + `TieredMemory` (5 tiers) + `HeuristicGate`. |
 | `bicera-datasets` | MITRE ATT&CK + D3FEND corpora mapped to BICERA traits; learned 4-dim trait embeddings. |
 | `bicera-wetware` | `ga` (Tournament, StripHarmful, SubstituteHarmful, Validator hook), `cmaes` (default tuner), `pso` (kept for ablation), `aco`, `cfg`, `diversity`, `novelty / NSGA-II`. |

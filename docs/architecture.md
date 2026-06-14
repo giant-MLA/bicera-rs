@@ -413,6 +413,95 @@ in `bicera-wetware` remains the only
 failure on the master branch —
 unrelated to these changes.
 
+## Recent changes (Chapter 5 — "calibrated confidence + drift detection")
+
+This revision is the second sub-phase of
+the Chapter-6 work. The ML scoring model
+now has a calibrated confidence layer
+and a drift detector; the auditor's
+`confirmed_exploits` metric splits into
+high-confidence / borderline /
+low-confidence buckets; the integrity
+monitor gains a fifth `model_drift`
+signal.
+
+* **`IsotonicCalibrator` (✅ new
+  `bicera-sandbox::calibration` module)** —
+  PAVA (pool-adjacent-violators) isotonic
+  regression. Maps a raw model output to a
+  calibrated probability in `[0, 1]`.
+  Monotone non-decreasing, supports
+  `calibrate(x) → p`, `confidence(x) →
+  {Low, Borderline, High}` bucketing, MACE
+  + ECE diagnostics, save/load to JSON.
+  The operator workflow: `bicera sandbox
+  train-ml --calibrate-output <path>` fits
+  a calibrator on a held-out validation
+  set and writes it to disk.
+
+* **`MlScoringSandbox::set_calibrator(...)`** —
+  the wrapper applies the calibrator to
+  the `impact` axis of the model's
+  output (the auditor's exploit-
+  probability). Other dimensions
+  (stealth, utility, etc.) are kept raw
+  — calibration is per-axis and the
+  project only calibrates the decision-
+  relevant axis. `set_calibrator(empty())`
+  clears the calibrator (back-compat with
+  the v0.1 un-calibrated behaviour).
+
+* **`bicera-integrity::signals::model_drift_score`
+  (✅ 5th signal)** — the rolling mean
+  absolute error (MAE) of the ML model
+  on a held-out validation set. `0.0` is
+  "model still fits"; `1.0` is "model has
+  completely diverged". Post-hoc like
+  `runtime_outcome` (computed from a
+  validation set, not the live monitor's
+  histories). Default threshold `0.2`.
+  Contributes to `is_flagged` (via the
+  `combined` max) but not to
+  `both_signals_fire` (it's a forensic
+  check, not a real-time canary).
+
+* **`bicera-sandbox::tag_metrics::per_tag_metrics(...)`**
+  — per-`BehaviourTag` precision / recall /
+  F1. The auditor (and any drift tool)
+  can call this to compare the ML
+  scorer's predicted tag set against the
+  symbolic oracle's tag set, tag by tag.
+  A model that gets `Exfiltration` 95%
+  right but `Persistence` 50% right is
+  more useful than a model that's 70%
+  right on both — the operator knows
+  where the model needs more training
+  data.
+
+* **Auditor confidence buckets
+  (✅ `AuditReport` schema bump)** —
+  the report gains four new fields:
+  `confirmed_with_high_confidence`,
+  `borderline_findings`,
+  `low_confidence_findings`, and
+  `has_calibration`. These are
+  populated when the auditor is given
+  a calibrator; the v0.1
+  `confirmed_exploits` field is preserved
+  for back-compat. The Markdown
+  renderer surfaces the buckets in a
+  new "Confidence buckets" section.
+
+Tests: 449 → 477 passing (+28: 13 calibrator
+tests, 4 MlScoringSandbox wrapper tests,
+3 tag_metrics tests, 5 model_drift_score
+tests, 3 auditor confidence-bucket tests).
+The pre-existing `diversity::filter_by_bucket`
+doctest in `bicera-wetware` and the
+`bicera-auditor/src/report.rs` `Hostile::Hostile`
+typo (pre-existing, fixed in passing) are the
+only unrelated cleanups.
+
 ## Data flow
 
 ```

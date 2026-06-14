@@ -61,6 +61,7 @@
 //! in by setting `cfg.ml_scoring.enabled =
 //! true` and `cfg.ml_scoring.path = <model.json>`.
 
+use crate::calibration::IsotonicCalibrator;
 use crate::judge::SandboxConfig;
 use crate::policy::Policy;
 use bicera_core::ir::Trait;
@@ -722,6 +723,13 @@ pub struct MlScoringSandbox {
     base: crate::judge::SymbolicSandbox,
     model: Option<ScoringModel>,
     config: MlScoringConfig,
+    /// Optional calibrator for the
+    /// model's `impact` output. When
+    /// `Some`, `ml_scores` returns the
+    /// calibrated impact; when `None`,
+    /// the raw model output is used
+    /// (the v0.1 behaviour).
+    calibrator: Option<IsotonicCalibrator>,
 }
 
 impl MlScoringSandbox {
@@ -763,6 +771,7 @@ impl MlScoringSandbox {
             base: crate::judge::SymbolicSandbox::new(cfg),
             model,
             config: ml_cfg,
+            calibrator: None,
         }
     }
 
@@ -770,6 +779,15 @@ impl MlScoringSandbox {
     /// score a genome. Returns `None` if the
     /// model isn't loaded (the caller falls
     /// back to the symbolic sandbox).
+    ///
+    /// When a calibrator is set, the model's
+    /// `impact` output (the auditor's "exploit
+    /// probability") is replaced by the
+    /// calibrated probability. The other
+    /// dimensions (stealth, utility, etc.) are
+    /// left raw — calibration is per-axis
+    /// and the project only calibrates the
+    /// decision-relevant dimension.
     pub fn ml_scores(
         &self,
         genome: &bicera_core::Genome,
@@ -778,6 +796,18 @@ impl MlScoringSandbox {
         let features = bag_of_traits(genome, self.base.config().max_genome_length);
         let mut output = [0.0_f64; OUTPUT_DIM];
         model.forward(&features, &mut output);
+        if let Some(cal) = &self.calibrator {
+            // The calibrator maps the
+            // raw impact score to a
+            // calibrated probability. The
+            // other dimensions are kept
+            // raw — calibration is a
+            // per-axis operation and the
+            // project's auditor only
+            // needs the impact axis
+            // calibrated.
+            output[0] = cal.calibrate(output[0]);
+        }
         Some(model_output_to_scores(&output))
     }
 
@@ -796,6 +826,38 @@ impl MlScoringSandbox {
     /// Borrow the ML config.
     pub fn config(&self) -> &MlScoringConfig {
         &self.config
+    }
+
+    /// Install an [`IsotonicCalibrator`] on
+    /// the wrapper. Subsequent calls to
+    /// [`ml_scores`](Self::ml_scores) return the
+    /// calibrated `impact` score; the other
+    /// dimensions are unchanged.
+    ///
+    /// `calibrator` may be `None` (the
+    /// `IsotonicCalibrator::empty()`
+    /// passthrough) to *clear* an existing
+    /// calibrator without removing the model.
+    pub fn set_calibrator(&mut self, calibrator: IsotonicCalibrator) {
+        if calibrator.is_empty() {
+            self.calibrator = None;
+        } else {
+            self.calibrator = Some(calibrator);
+        }
+    }
+
+    /// Borrow the calibrator (if any).
+    /// `None` when no calibrator is set.
+    pub fn calibrator(&self) -> Option<&IsotonicCalibrator> {
+        self.calibrator.as_ref()
+    }
+
+    /// `true` iff a non-empty calibrator is
+    /// installed. Convenience accessor.
+    pub fn has_calibrator(&self) -> bool {
+        self.calibrator
+            .as_ref()
+            .is_some_and(|c| !c.is_empty())
     }
 }
 
@@ -1059,6 +1121,228 @@ mod tests {
         cfg.ml_scoring.path = Some("/no/such/file.json".into());
         let wrapper = MlScoringSandbox::new(cfg);
         assert!(!wrapper.has_model());
+    }
+
+    #[test]
+    fn ml_scoring_sandbox_no_calibrator_by_default() {
+        // Freshly-constructed wrapper has
+        // no calibrator (the v0.1
+        // behaviour).
+        let cfg = SandboxConfig::default();
+        let wrapper = MlScoringSandbox::new(cfg);
+        assert!(!wrapper.has_calibrator());
+        assert!(wrapper.calibrator().is_none());
+    }
+
+    #[test]
+    fn ml_scoring_sandbox_calibrator_passthrough_when_no_model() {
+        // The calibrator only applies to
+        // the ML path. With no model
+        // loaded, ml_scores returns None
+        // regardless of the calibrator.
+        let cfg = SandboxConfig::default();
+        let mut wrapper = MlScoringSandbox::new(cfg);
+        wrapper.set_calibrator(IsotonicCalibrator::from_breakpoints(
+            vec![(0.0, 0.0), (1.0, 1.0)],
+        ));
+        // No model → no scores.
+        let genome = g(vec![Trait::Noop]);
+        assert!(wrapper.ml_scores(&genome).is_none());
+        // The calibrator is still
+        // installed (the operator may
+        // install the model later).
+        assert!(wrapper.has_calibrator());
+    }
+
+    #[test]
+    fn ml_scoring_sandbox_calibrator_applies_to_impact() {
+        // Build a model with a known
+        // impact output, install a
+        // calibrator that maps raw 0.5
+        // to 0.0, and verify the wrapper
+        // returns Scores with impact=0.0.
+        let mut cfg = SandboxConfig::default();
+        cfg.ml_scoring.enabled = true;
+        let path = std::env::temp_dir().join(format!(
+            "bicera-ml-cal-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        // Save a known model.
+        let model = ScoringModel::random(0xBEEF);
+        model.save(&path).expect("save");
+        cfg.ml_scoring.path = Some(path.clone());
+        let mut wrapper = MlScoringSandbox::new(cfg);
+        // Install a calibrator that maps
+        // any raw score to 0.0 (the
+        // identity-on-a-constant
+        // calibrator).
+        wrapper.set_calibrator(IsotonicCalibrator::from_breakpoints(
+            vec![(0.0, 0.0), (1.0, 0.0)],
+        ));
+        assert!(wrapper.has_calibrator());
+        // The genome's ml_scores now has
+        // impact = 0.0 regardless of the
+        // model's raw output.
+        let genome = g(vec![
+            Trait::Exfiltrate { destination: "remote".into(), compress: false },
+            Trait::Encrypt { key_deriv: "k".into() },
+        ]);
+        let scores = wrapper.ml_scores(&genome).expect("has model");
+        assert_eq!(scores.impact, 0.0, "calibrator should map impact to 0.0");
+        // The other dimensions are
+        // untouched (the calibrator is
+        // per-axis, not global).
+        // The other dimensions come
+        // straight from the model; we
+        // only assert they're within
+        // [0, 1] (clamp_unit behaviour).
+        assert!((0.0..=1.0).contains(&scores.stealth));
+        assert!((0.0..=1.0).contains(&scores.utility));
+        assert!((0.0..=1.0).contains(&scores.benignity));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ml_scoring_sandbox_set_calibrator_with_empty_clears() {
+        // Passing an empty calibrator
+        // clears the existing one.
+        let mut cfg = SandboxConfig::default();
+        cfg.ml_scoring.enabled = true;
+        let path = std::env::temp_dir().join(format!(
+            "bicera-ml-cal-clear-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let model = ScoringModel::random(0xCAFE);
+        model.save(&path).expect("save");
+        cfg.ml_scoring.path = Some(path.clone());
+        let mut wrapper = MlScoringSandbox::new(cfg);
+        wrapper.set_calibrator(IsotonicCalibrator::from_breakpoints(
+            vec![(0.0, 0.0), (1.0, 1.0)],
+        ));
+        assert!(wrapper.has_calibrator());
+        // Clearing with an empty
+        // calibrator removes it.
+        wrapper.set_calibrator(IsotonicCalibrator::empty());
+        assert!(!wrapper.has_calibrator());
+        // The model is still loaded.
+        assert!(wrapper.has_model());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn calibrator_save_load_round_trip() {
+        let data = vec![(0.0, 0.1), (0.3, 0.2), (0.7, 0.8), (1.0, 0.9)];
+        let c = IsotonicCalibrator::fit(&data);
+        let path = std::env::temp_dir().join(format!(
+            "bicera-cal-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        c.save(&path).expect("save");
+        let loaded = IsotonicCalibrator::load(&path).expect("load");
+        assert_eq!(c, loaded);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn per_tag_metrics_distinguish_categories() {
+        // Build a synthetic ground-truth
+        // and prediction set; the helper
+        // should produce per-tag metrics
+        // that match hand calculations.
+        use crate::tag_metrics::per_tag_metrics;
+        // Ground truth: 3 Exfiltration
+        // (all true), 2 Persistence
+        // (1 true, 1 false), 1 Impact
+        // (false).
+        let ground_truth = vec![
+            vec!["Exfiltration".to_string()],
+            vec!["Exfiltration".to_string()],
+            vec!["Exfiltration".to_string()],
+            vec!["Persistence".to_string()],
+            vec!["Persistence".to_string()],
+            vec!["Impact".to_string()],
+        ];
+        // Predictions: the model
+        // correctly identifies
+        // Exfiltration, misses one
+        // Persistence, finds the Impact.
+        let predictions = vec![
+            vec!["Exfiltration".to_string()],
+            vec!["Exfiltration".to_string()],
+            vec!["Exfiltration".to_string()],
+            vec!["Persistence".to_string()],
+            vec!["Exfiltration".to_string()],
+            vec!["Impact".to_string()],
+        ];
+        let m = per_tag_metrics(&ground_truth, &predictions);
+        // Exfiltration: tp=3, fp=1, fn=0.
+        // precision=3/4=0.75, recall=3/3=1.0.
+        let exf = m.get("Exfiltration").expect("exfiltration metric");
+        assert_eq!(exf.tp, 3);
+        assert_eq!(exf.fp, 1);
+        assert_eq!(exf.fn_, 0);
+        assert!((exf.precision() - 0.75).abs() < 1e-9);
+        assert!((exf.recall() - 1.0).abs() < 1e-9);
+        // Persistence: tp=1, fp=0, fn=1.
+        // precision=1.0, recall=0.5.
+        let per = m.get("Persistence").expect("persistence metric");
+        assert_eq!(per.tp, 1);
+        assert_eq!(per.fp, 0);
+        assert_eq!(per.fn_, 1);
+        assert!((per.precision() - 1.0).abs() < 1e-9);
+        assert!((per.recall() - 0.5).abs() < 1e-9);
+        // Impact: tp=1, fp=0, fn=0.
+        // precision=1.0, recall=1.0.
+        let imp = m.get("Impact").expect("impact metric");
+        assert_eq!(imp.tp, 1);
+        assert_eq!(imp.fp, 0);
+        assert_eq!(imp.fn_, 0);
+    }
+
+    #[test]
+    fn per_tag_metrics_f1_is_harmonic_mean() {
+        use crate::tag_metrics::{per_tag_metrics, TagMetric};
+        // A case where precision = 1.0
+        // and recall = 0.5 → F1 ≈ 0.667
+        // (the harmonic mean of 1.0 and
+        // 0.5).
+        let ground_truth = vec![
+            vec!["A".to_string()],
+            vec!["A".to_string()],
+        ];
+        let predictions = vec![
+            vec!["A".to_string()],
+            vec!["B".to_string()],
+        ];
+        let m = per_tag_metrics(&ground_truth, &predictions);
+        let a = m.get("A").unwrap();
+        assert_eq!(a.tp, 1);
+        assert_eq!(a.fp, 0);
+        assert_eq!(a.fn_, 1);
+        assert!((a.precision() - 1.0).abs() < 1e-9);
+        assert!((a.recall() - 0.5).abs() < 1e-9);
+        // F1 = 2 * 1.0 * 0.5 / (1.0 + 0.5) = 1/1.5
+        assert!((a.f1() - 2.0 / 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn per_tag_metrics_handles_empty() {
+        use crate::tag_metrics::per_tag_metrics;
+        let empty: Vec<Vec<String>> = Vec::new();
+        let m = per_tag_metrics(&empty, &empty);
+        assert!(m.is_empty());
     }
 
     #[test]

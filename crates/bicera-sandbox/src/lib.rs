@@ -12,15 +12,19 @@
 #![deny(rust_2018_idioms)]
 #![warn(missing_docs)]
 
+pub mod calibration;
 pub mod judge;
 pub mod ml;
 pub mod observation;
 pub mod policy;
+pub mod tag_metrics;
 
+pub use calibration::{Confidence, IsotonicCalibrator};
 pub use judge::{Sandbox, SandboxConfig, SymbolicSandbox};
 pub use ml::{
     generate_synthetic_dataset, train, MlScoringConfig, MlScoringSandbox,
     ScoringModel, TrainConfig, AdamState, INPUT_DIM, HIDDEN_DIM, OUTPUT_DIM,
 };
+pub use tag_metrics::{per_tag_metrics, TagMetric, TagMetrics};
 pub use observation::Observation;
 pub use policy::{CombinationRules, Policy};

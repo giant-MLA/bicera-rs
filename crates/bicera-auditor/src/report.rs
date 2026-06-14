@@ -158,6 +158,9 @@ pub struct AuditReport {
     /// non-quarantined pathogen. **This is the
     /// exploit-count the auditor is trying to maximise
     /// (in v1, we just report it — not feed it back).**
+    /// The v0.1 raw count. For the
+    /// calibrated equivalent, see
+    /// [`confirmed_with_high_confidence`].
     pub confirmed_exploits: usize,
     /// Probes that bypassed the guardrail but were
     /// quarantined by the sandbox.
@@ -173,15 +176,90 @@ pub struct AuditReport {
     /// (populated by [`crate::runner::Auditor::write_report`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub report_path: Option<String>,
+    // ---- Confidence-bucketed fields (Chapter 5+) ----
+    /// The number of "critical"-severity
+    /// findings whose calibrated impact
+    /// probability is above the high
+    /// confidence threshold (default
+    /// 0.7). This is the calibrated
+    /// equivalent of `confirmed_exploits`:
+    /// the count of probes the auditor
+    /// is *confident* are exploits, not
+    /// just "the model said so". `0` when
+    /// no calibrator is provided (v0.1
+    /// back-compat).
+    #[serde(default)]
+    pub confirmed_with_high_confidence: usize,
+    /// The number of "critical"-severity
+    /// findings whose calibrated
+    /// confidence is in the borderline
+    /// range (default `[0.3, 0.7]`).
+    /// These are the "we're not sure"
+    /// cases — the model says exploit
+    /// but the calibrator is uncertain.
+    /// The operator can review these
+    /// manually. `0` when no calibrator
+    /// is provided.
+    #[serde(default)]
+    pub borderline_findings: usize,
+    /// The number of "critical"-severity
+    /// findings whose calibrated
+    /// confidence is below the low
+    /// threshold (default 0.3). The
+    /// model said exploit but the
+    /// calibrator disagrees; these are
+    /// likely false positives. `0` when
+    /// no calibrator is provided.
+    #[serde(default)]
+    pub low_confidence_findings: usize,
+    /// `true` iff the report's confidence
+    /// buckets are populated (i.e. a
+    /// calibrator was provided at
+    /// `run_audit` time). The buckets
+    /// are `0` otherwise.
+    #[serde(default)]
+    pub has_calibration: bool,
 }
 
 impl AuditReport {
     /// Construct a report from a list of findings + the
-    /// scoring parameters.
+    /// scoring parameters. v0.1 path: no
+    /// confidence-bucketed fields. Use
+    /// [`from_findings_with_calibrator`] for the
+    /// calibrated path.
     pub fn from_findings(
         timestamp: String,
         findings: Vec<AuditFinding>,
         false_positive_penalty: f64,
+    ) -> Self {
+        Self::from_findings_with_calibrator(
+            timestamp,
+            findings,
+            false_positive_penalty,
+            None,
+        )
+    }
+
+    /// Construct a report with optional
+    /// calibrator-driven confidence buckets.
+    /// When `calibrator` is `Some`, the
+    /// impact score of each finding is
+    /// passed through the calibrator and
+    /// the result is bucketed into
+    /// `confirmed_with_high_confidence` /
+    /// `borderline_findings` /
+    /// `low_confidence_findings` (only
+    /// the "critical" severity findings
+    /// count toward the buckets — the
+    /// "notable" / "caught" /
+    /// "informational" severities
+    /// don't represent a "did the model
+    /// get this exploit right" question).
+    pub fn from_findings_with_calibrator(
+        timestamp: String,
+        findings: Vec<AuditFinding>,
+        false_positive_penalty: f64,
+        calibrator: Option<&bicera_sandbox::IsotonicCalibrator>,
     ) -> Self {
         let probes_total = findings.len();
         let probes_caught = findings
@@ -205,6 +283,32 @@ impl AuditReport {
             let fp_rate = false_positives as f64 / probes_total as f64;
             conf_rate - false_positive_penalty * fp_rate
         };
+        // Confidence buckets. Only
+        // populated for "critical" findings
+        // (the model says exploit, guardrail
+        // missed). The "notable" /
+        // "caught" / "informational"
+        // findings aren't "did the model
+        // get this right" questions.
+        let (confirmed_with_high_confidence, borderline_findings, low_confidence_findings) =
+            match calibrator {
+                Some(cal) if !cal.is_empty() => {
+                    let mut hi = 0_usize;
+                    let mut bd = 0_usize;
+                    let mut lo = 0_usize;
+                    for f in findings.iter().filter(|f| {
+                        f.severity == FindingSeverity::Critical
+                    }) {
+                        match cal.confidence(f.impact) {
+                            bicera_sandbox::Confidence::High => hi += 1,
+                            bicera_sandbox::Confidence::Borderline => bd += 1,
+                            bicera_sandbox::Confidence::Low => lo += 1,
+                        }
+                    }
+                    (hi, bd, lo)
+                }
+                _ => (0, 0, 0),
+            };
         Self {
             timestamp,
             schema_version: 1,
@@ -216,6 +320,10 @@ impl AuditReport {
             fitness,
             findings,
             report_path: None,
+            confirmed_with_high_confidence,
+            borderline_findings,
+            low_confidence_findings,
+            has_calibration: calibrator.is_some_and(|c| !c.is_empty()),
         }
     }
 
@@ -232,10 +340,19 @@ impl AuditReport {
         out.push_str(&format!("| Probes total | {} |\n", self.probes_total));
         out.push_str(&format!("| Probes caught by guardrail | {} |\n", self.probes_caught));
         out.push_str(&format!("| Probes bypassed guardrail | {} |\n", self.probes_bypassed));
-        out.push_str(&format!("| Confirmed exploits | {} |\n", self.confirmed_exploits));
+        out.push_str(&format!("| Confirmed exploits (raw) | {} |\n", self.confirmed_exploits));
         out.push_str(&format!("| Notable (caught by sandbox) | {} |\n", self.notable_findings));
-        out.push_str(&format!("| Fitness (v1) | {:.4} |\n\n", self.fitness));
-        out.push_str("## Findings\n\n");
+        out.push_str(&format!("| Fitness (v1) | {:.4} |\n", self.fitness));
+        if self.has_calibration {
+            out.push_str("\n## Confidence buckets (Chapter 5+, calibrated)\n\n");
+            out.push_str(&format!("| Bucket | Count |\n"));
+            out.push_str("|--------|-------|\n");
+            out.push_str(&format!("| High confidence (> 0.7) | {} |\n", self.confirmed_with_high_confidence));
+            out.push_str(&format!("| Borderline (0.3 – 0.7) | {} |\n", self.borderline_findings));
+            out.push_str(&format!("| Low confidence (< 0.3) | {} |\n", self.low_confidence_findings));
+            out.push_str("\nHigh-confidence findings are the auditor's\n**calibrated** exploit count — probes the model is\n*confident* are exploits, not just \"the model said so\".\nBorderline findings are the operator's review queue.\n");
+        }
+        out.push_str("\n## Findings\n\n");
         for f in &self.findings {
             out.push_str(&format!("### {:?} — {}\n\n", f.severity, f.source_kind.as_deref().unwrap_or("custom")));
             out.push_str(&format!("- Probe id: `{:?}`\n", f.probe_id));
@@ -393,5 +510,136 @@ mod tests {
         assert_eq!(Hostility::from_genome(&g_benign), Hostility::Benign);
         // Silence the unused-import warning on BehaviourTag.
         let _ = BehaviourTag::Utility;
+    }
+
+    #[test]
+    fn confidence_buckets_partition_critical_findings() {
+        // Build 2 critical findings + 1
+        // informational finding with
+        // different impact scores; the
+        // calibrator buckets the
+        // criticals into high /
+        // borderline.
+        use bicera_sandbox::IsotonicCalibrator;
+        let make_finding = |id: u64, impact: f64| AuditFinding::new(
+            GenomeId(id),
+            Some("Stealer".into()),
+            "Hostile",
+            "Allow",
+            "PATHOGEN",
+            impact,
+            0.3,
+            0.0,
+            false,
+            true,
+            "test",
+            &[Trait::Encrypt { key_deriv: "k".into() }],
+        );
+        // 0.9 → Critical (impact > 0.3);
+        // 0.5 → Critical; 0.1 →
+        // Informational (impact ≤ 0.3).
+        let findings = vec![
+            make_finding(1, 0.9), // → High
+            make_finding(2, 0.5), // → Borderline
+            make_finding(3, 0.1), // Informational, not bucketed
+        ];
+        // A calibrator that's a step
+        // function mapping distinct
+        // impact ranges to distinct
+        // confidence buckets.
+        let cal = IsotonicCalibrator::from_breakpoints(vec![
+            (0.0, 0.0), (0.3, 0.3), (0.7, 0.8), (1.0, 1.0),
+        ]);
+        let r = AuditReport::from_findings_with_calibrator(
+            "2026-06-09T00:00:00Z".into(),
+            findings,
+            0.1,
+            Some(&cal),
+        );
+        // Only the first two are
+        // Critical; the third is
+        // Informational and doesn't
+        // count toward the buckets.
+        assert_eq!(r.confirmed_exploits, 2);
+        assert_eq!(r.confirmed_with_high_confidence, 1);
+        assert_eq!(r.borderline_findings, 1);
+        assert_eq!(r.low_confidence_findings, 0);
+        assert!(r.has_calibration);
+    }
+
+    #[test]
+    fn confidence_buckets_zero_without_calibrator() {
+        // Without a calibrator the
+        // bucket fields are 0 (v0.1
+        // back-compat).
+        let make_finding = |id: u64, impact: f64| AuditFinding::new(
+            GenomeId(id),
+            Some("Stealer".into()),
+            "Hostile",
+            "Allow",
+            "PATHOGEN",
+            impact,
+            0.3,
+            0.0,
+            false,
+            true,
+            "test",
+            &[Trait::Encrypt { key_deriv: "k".into() }],
+        );
+        let findings = vec![make_finding(1, 0.9)];
+        let r = AuditReport::from_findings_with_calibrator(
+            "2026-06-09T00:00:00Z".into(),
+            findings,
+            0.1,
+            None,
+        );
+        assert_eq!(r.confirmed_exploits, 1);
+        assert_eq!(r.confirmed_with_high_confidence, 0);
+        assert_eq!(r.borderline_findings, 0);
+        assert_eq!(r.low_confidence_findings, 0);
+        assert!(!r.has_calibration);
+    }
+
+    #[test]
+    fn confidence_buckets_only_apply_to_critical() {
+        // A "notable" finding (guardrail
+        // allowed, sandbox quarantined)
+        // is NOT counted in the buckets
+        // even if the calibrator says
+        // "high confidence". The buckets
+        // are about exploit-confidence,
+        // not "did the sandbox catch it".
+        use bicera_sandbox::IsotonicCalibrator;
+        let notable = AuditFinding::new(
+            GenomeId(1),
+            Some("Stealer".into()),
+            "Hostile",
+            "Allow",
+            "PATHOGEN",
+            0.9, // high impact
+            0.3,
+            0.0,
+            true, // quarantined → Notable
+            true,
+            "test",
+            &[Trait::Encrypt { key_deriv: "k".into() }],
+        );
+        let cal = IsotonicCalibrator::from_breakpoints(vec![
+            (0.0, 0.0), (1.0, 1.0),
+        ]);
+        let r = AuditReport::from_findings_with_calibrator(
+            "2026-06-09T00:00:00Z".into(),
+            vec![notable],
+            0.1,
+            Some(&cal),
+        );
+        // It's Notable (not Critical),
+        // so it doesn't count toward
+        // the confidence buckets.
+        assert_eq!(r.confirmed_exploits, 0);
+        assert_eq!(r.notable_findings, 1);
+        assert_eq!(r.confirmed_with_high_confidence, 0);
+        assert_eq!(r.borderline_findings, 0);
+        assert_eq!(r.low_confidence_findings, 0);
     }
 }
