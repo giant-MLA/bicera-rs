@@ -365,6 +365,70 @@ enum CveFeedsCmd {
         #[arg(long, default_value = "datasets/cve-feeds/kev.json")]
         output: PathBuf,
     },
+    /// Refresh the MITRE ATT&CK corpus from
+    /// the upstream STIX 2.x bundle. The
+    /// HTTP fetch is done by
+    /// `tools/cve-feeds/refresh-mitre.sh` —
+    /// the CLI is the parser + diff +
+    /// translator. Output is a single JSON
+    /// file with the unified
+    /// `Vec<MitreEntry>` shape. Use
+    /// `--input` to feed a pre-staged bundle
+    /// (offline / air-gapped); use `--url` to
+    /// override the upstream URL.
+    Mitre {
+        /// Sub-subcommand.
+        #[command(subcommand)]
+        cmd: MitreCmd,
+    },
+}
+
+/// Subcommands for `bicera cve-feeds mitre`.
+#[derive(Subcommand, Debug)]
+enum MitreCmd {
+    /// Parse an upstream STIX 2.x bundle
+    /// into the unified `Vec<MitreEntry>`
+    /// shape. Writes the unified JSON to
+    /// `--output`.
+    Refresh {
+        /// Optional path to a pre-staged
+        /// STIX bundle. When omitted, the
+        /// CLI downloads the upstream
+        /// bundle from `--url` (or
+        /// `DEFAULT_MITRE_URL`).
+        #[arg(long)]
+        input: Option<PathBuf>,
+        /// Optional URL to download the
+        /// STIX bundle from when `--input`
+        /// is absent. Default:
+        /// `https://raw.githubusercontent.com/
+        ///  mitre/cti/master/enterprise-attack/
+        ///  enterprise-attack.json`.
+        #[arg(long)]
+        url: Option<String>,
+        /// Path to write the unified
+        /// `Vec<MitreEntry>` JSON. The
+        /// parent directory is created if
+        /// it doesn't exist. Default:
+        /// `datasets/cve-feeds/mitre.json`.
+        #[arg(long, default_value = "datasets/cve-feeds/mitre.json")]
+        output: PathBuf,
+    },
+    /// Compare two MITRE corpus JSONs
+    /// (typically the old + new refresh
+    /// output) and report the symmetric
+    /// difference in techniques. Sync
+    /// (no DB required).
+    Diff {
+        /// Path to the previous MITRE
+        /// corpus (the "local" / baseline).
+        #[arg(long)]
+        left: PathBuf,
+        /// Path to the new MITRE corpus
+        /// (the "right" / candidate).
+        #[arg(long)]
+        right: PathBuf,
+    },
 }
 
 /// Subcommands for `bicera storage` (Meta: persistence).
@@ -716,6 +780,7 @@ fn main() -> Result<()> {
             CveFeedsCmd::List { min_cvss } => cve_feeds_list(min_cvss)?,
             CveFeedsCmd::Stats => cve_feeds_stats()?,
             CveFeedsCmd::Refresh { input, output } => cve_feeds_refresh(input, output)?,
+            CveFeedsCmd::Mitre { cmd } => cve_feeds_mitre(cmd)?,
         },
         Cmd::Storage { cmd } => {
             // sqlx is async-only; wrap the
@@ -1098,6 +1163,185 @@ fn cve_feeds_refresh(input: PathBuf, output: PathBuf) -> Result<()> {
     println!("  output     : {}", report.output_path);
     println!("  entries    : {}", report.entries);
     println!("  timestamp  : {}", report.timestamp);
+    Ok(())
+}
+
+/// Chapter 6: dispatch the `cve-feeds
+/// mitre` subcommand. The `refresh`
+/// subcommand is sync (the parser is pure
+/// data-shaping; the bundle download is
+/// the script's job). The `diff`
+/// subcommand is also sync.
+fn cve_feeds_mitre(cmd: MitreCmd) -> Result<()> {
+    match cmd {
+        MitreCmd::Refresh { input, url, output } => {
+            cve_feeds_mitre_refresh(input, url, output)
+        }
+        MitreCmd::Diff { left, right } => cve_feeds_mitre_diff(left, right),
+    }
+}
+
+/// Chapter 6: parse an upstream STIX 2.x
+/// bundle into the unified
+/// `Vec<MitreEntry>` JSON. When `--input`
+/// is set, the bundle is read from the
+/// file (offline / air-gapped path);
+/// otherwise the bundle is downloaded
+/// from `--url` (or `DEFAULT_MITRE_URL`).
+/// The download is sync (ureq is sync);
+/// large bundles (~50 MB) are tolerable
+/// in a CLI context.
+fn cve_feeds_mitre_refresh(
+    input: Option<PathBuf>,
+    url: Option<String>,
+    output: PathBuf,
+) -> Result<()> {
+    // Resolve the bundle source: an
+    // explicit --input (offline), or a
+    // --url / DEFAULT_MITRE_URL download.
+    let text = if let Some(input_path) = input {
+        std::fs::read_to_string(&input_path)
+            .with_context(|| format!("read STIX bundle from {}", input_path.display()))?
+    } else {
+        // Download to a temp file
+        // first (so a parse error
+        // doesn't leave us with a
+        // partial download), then
+        // re-read.
+        let url = url
+            .as_deref()
+            .unwrap_or(bicera_cve_feeds::stix::DEFAULT_MITRE_URL);
+        let tmp = std::env::temp_dir().join(format!(
+            "bicera-mitre-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let n = bicera_cve_feeds::stix::download_stix_bundle(url, &tmp)
+            .with_context(|| format!("download STIX bundle from {url}"))?;
+        eprintln!("mitre: downloaded {n} bytes to {}", tmp.display());
+        let text = std::fs::read_to_string(&tmp)
+            .with_context(|| format!("read temp bundle {}", tmp.display()))?;
+        let _ = std::fs::remove_file(&tmp);
+        text
+    };
+    // Parse into the unified shape.
+    // The keyword mapper is the
+    // crate-level one (re-uses the CVE
+    // keyword set).
+    let entries = bicera_cve_feeds::stix::parse_stix_bundle(
+        &text,
+        &bicera_cve_feeds::keyword_mapping,
+    )
+    .context("parse STIX bundle")?;
+    // Write the unified JSON. We
+    // wrap the entries in a struct so
+    // the file has a stable top-level
+    // shape (matches the KEV refresh's
+    // Vec<CveEntry> at the top level;
+    // the MITRE refresh has the same
+    // convention for consistency).
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let json = serde_json::to_string_pretty(&entries)
+        .context("serialise MitreEntry list")?;
+    std::fs::write(&output, json)
+        .with_context(|| format!("write {}", output.display()))?;
+    let n_actionable = entries.iter().filter(|e| e.is_actionable()).count();
+    println!("cve-feeds mitre refresh (Chapter 6):");
+    println!("  output         : {}", output.display());
+    println!("  entries        : {}", entries.len());
+    println!("  actionable     : {n_actionable}");
+    println!("  tactics        : {}", count_tactics(&entries));
+    Ok(())
+}
+
+/// Count the unique tactics present in
+/// a `Vec<MitreEntry>`. The count is
+/// printed in the refresh summary so the
+/// operator can see the corpus's
+/// distribution at a glance.
+fn count_tactics(entries: &[bicera_cve_feeds::MitreEntry]) -> String {
+    use std::collections::BTreeMap;
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for e in entries {
+        for t in &e.tactics {
+            *counts.entry(t.clone()).or_insert(0) += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Chapter 6: compare two MITRE corpus
+/// JSONs and report the symmetric
+/// difference. Sync (pure data-shaping).
+fn cve_feeds_mitre_diff(left: PathBuf, right: PathBuf) -> Result<()> {
+    let left_text = std::fs::read_to_string(&left)
+        .with_context(|| format!("read {}", left.display()))?;
+    let right_text = std::fs::read_to_string(&right)
+        .with_context(|| format!("read {}", right.display()))?;
+    let left_entries: Vec<bicera_cve_feeds::MitreEntry> =
+        serde_json::from_str(&left_text)
+            .with_context(|| format!("parse {} as Vec<MitreEntry>", left.display()))?;
+    let right_entries: Vec<bicera_cve_feeds::MitreEntry> =
+        serde_json::from_str(&right_text)
+            .with_context(|| format!("parse {} as Vec<MitreEntry>", right.display()))?;
+    let d = bicera_cve_feeds::stix::diff_mitre(&left_entries, &right_entries);
+    println!("cve-feeds mitre diff (Chapter 6):");
+    println!("  left         : {}", left.display());
+    println!("  right        : {}", right.display());
+    println!(
+        "  techniques   : left={} right={} unchanged={} added={} removed={} changed={}",
+        left_entries.len(),
+        right_entries.len(),
+        d.unchanged,
+        d.added.len(),
+        d.removed.len(),
+        d.changed.len()
+    );
+    // Show the first few of each
+    // category so the operator can
+    // spot-check the diff. The full
+    // list is in the unified JSONs.
+    for (label, list) in [
+        ("added", &d.added),
+        ("removed", &d.removed),
+    ] {
+        if list.is_empty() {
+            continue;
+        }
+        println!("  {} ({}):", label, list.len());
+        for e in list.iter().take(5) {
+            println!("    {} {}", e.technique_id, e.summary());
+        }
+        if list.len() > 5 {
+            println!("    ... ({} more)", list.len() - 5);
+        }
+    }
+    if !d.changed.is_empty() {
+        println!("  changed ({}):", d.changed.len());
+        for (l, r) in d.changed.iter().take(5) {
+            println!(
+                "    {} {} (description: {} chars -> {} chars)",
+                l.technique_id,
+                l.summary(),
+                l.description.len(),
+                r.description.len()
+            );
+        }
+        if d.changed.len() > 5 {
+            println!("    ... ({} more)", d.changed.len() - 5);
+        }
+    }
     Ok(())
 }
 

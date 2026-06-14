@@ -45,6 +45,16 @@ Chapter-5 additions are marked **✦ Chapter 5 ✦**:
   representative CVEs, keyword-mapping fallback.
   The defender's seed population and the
   auditor's probe set consume it.
+  **Chapter 6 adds**: STIX 2.x bundle
+  parser (download via `ureq` + parse
+  + diff), `MitreEntry` type for the
+  unified ATT&CK technique shape, and
+  MITRE → defender seed + auditor probe
+  integration via `seed_from_mitre` /
+  `Probe::from_mitre`. The static
+  `bicera-datasets` ATT&CK corpus is
+  now augmented (not replaced) by the
+  refreshable STIX feed.
 * `bicera-storage` (Meta: persistence) — Postgres
   backend (sqlx) for the memory graph, leaderboard,
   and audit log. v0.1 is opt-in write-through;

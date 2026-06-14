@@ -31,7 +31,7 @@
 //! attacks, not just the synthetic one.
 
 use bicera_attacker::seed::{PathogenSeed, SeedKind};
-use bicera_cve_feeds::CveEntry;
+use bicera_cve_feeds::{CveEntry, MitreEntry};
 use bicera_core::genome::Genome;
 use bicera_core::id::GenomeId;
 use bicera_core::ir::BehaviourTag;
@@ -151,6 +151,35 @@ impl Probe {
             hostility,
         })
     }
+
+    /// Build a probe from a real-MITRE
+    /// `MitreEntry` (Chapter 6+). The
+    /// `source_kind` is the technique id
+    /// (e.g. `"T1486"`) so the audit report
+    /// can attribute findings back to the
+    /// upstream ATT&CK technique.
+    ///
+    /// Returns `None` if the entry's trait
+    /// bag is empty (the keyword mapper
+    /// couldn't classify it) — there's no
+    /// point probing with a zero-trait
+    /// genome because the auditor needs
+    /// *something* to actually execute.
+    pub fn from_mitre(
+        entry: &MitreEntry,
+        id: GenomeId,
+    ) -> Option<Self> {
+        if entry.trait_bag.is_empty() {
+            return None;
+        }
+        let genome = entry.to_genome(id).ok()?;
+        let hostility = Hostility::from_genome(&genome);
+        Some(Self {
+            genome,
+            source_kind: Some(entry.technique_id.clone()),
+            hostility,
+        })
+    }
 }
 
 /// A structured fuzzing set — the auditor's probe collection.
@@ -252,6 +281,26 @@ pub fn probe_set_from_cves(entries: &[CveEntry], id_prefix: u64) -> ProbeSet {
     for (i, e) in entries.iter().enumerate() {
         let id = GenomeId(id_prefix.wrapping_add(i as u64).wrapping_mul(0x9E3779B97F4A7C15));
         if let Some(p) = Probe::from_cve(e, id) {
+            set.insert(p);
+        }
+    }
+    set
+}
+
+/// Chapter 6: build a probe set from a
+/// slice of `MitreEntry`s. Same shape
+/// as `probe_set_from_cves` but for the
+/// MITRE corpus. Empty-bag entries are
+/// silently skipped; `id_prefix` is the
+/// base for the generated `GenomeId`s.
+pub fn probe_set_from_mitres(
+    entries: &[MitreEntry],
+    id_prefix: u64,
+) -> ProbeSet {
+    let mut set = ProbeSet::new();
+    for (i, e) in entries.iter().enumerate() {
+        let id = GenomeId(id_prefix.wrapping_add(i as u64).wrapping_mul(0x9E3779B97F4A7C15));
+        if let Some(p) = Probe::from_mitre(e, id) {
             set.insert(p);
         }
     }
@@ -415,6 +464,74 @@ mod tests {
     #[test]
     fn probe_set_from_cves_empty_input() {
         let s = probe_set_from_cves(&[], 0xDEAD_BEEF);
+        assert!(s.is_empty());
+    }
+
+    // ---- Chapter 6: MITRE-derived probes ----
+
+    fn mitre_entry(technique_id: &str, description: &str) -> MitreEntry {
+        use bicera_datasets::fingerprint::TraitBag;
+        let mut e = MitreEntry {
+            technique_id: technique_id.into(),
+            name: technique_id.into(),
+            tactics: vec!["impact".into()],
+            primary_tactic: "impact".into(),
+            description: description.into(),
+            trait_bag: TraitBag::new(),
+            stix_id: format!("ap--{technique_id}"),
+        };
+        e.trait_bag = bicera_cve_feeds::keyword_mapping(&e.description);
+        e
+    }
+
+    #[test]
+    fn probe_from_mitre_skips_empty_bag() {
+        let empty = MitreEntry {
+            technique_id: "T9999".into(),
+            name: "T9999".into(),
+            tactics: vec!["unknown".into()],
+            primary_tactic: "unknown".into(),
+            description: "".into(),
+            trait_bag: Default::default(),
+            stix_id: "ap--T9999".into(),
+        };
+        assert!(Probe::from_mitre(&empty, GenomeId(1)).is_none());
+    }
+
+    #[test]
+    fn probe_from_mitre_attributes_source_kind() {
+        let entry = mitre_entry(
+            "T1486",
+            "encrypts files; ransomware impact",
+        );
+        let p = Probe::from_mitre(&entry, GenomeId(2)).expect("non-empty");
+        assert_eq!(p.source_kind.as_deref(), Some("T1486"));
+    }
+
+    #[test]
+    fn probe_set_from_mitres_loads_actionable() {
+        // Three entries; only the first
+        // two are actionable (the third
+        // has no keyword match against
+        // the production mapper).
+        let e1 = mitre_entry("T1486", "encrypts files; ransomware");
+        let e2 = mitre_entry("T1485", "data destruction; encrypts storage");
+        // The "obscure" description has
+        // no keyword match.
+        let e3 = mitre_entry("T9999", "obscure technique");
+        let s = probe_set_from_mitres(&[e1, e2, e3], 0xCAFE_C0DE);
+        // 2 actionable; 1 skipped.
+        assert_eq!(s.len(), 2);
+        // All actionable MITRE probes
+        // are hostile.
+        for p in s.iter() {
+            assert_eq!(p.hostility, Hostility::Hostile);
+        }
+    }
+
+    #[test]
+    fn probe_set_from_mitres_empty_input() {
+        let s = probe_set_from_mitres(&[], 0xDEAD_BEEF);
         assert!(s.is_empty());
     }
 }

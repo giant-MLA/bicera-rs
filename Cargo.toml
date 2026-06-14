@@ -72,6 +72,7 @@ tower-http  = { version = "0.5", features = ["cors", "fs", "trace"] }
 # WebSockets via axum's built-in support
 uuid        = { version = "1", features = ["v4", "serde"] }
 chrono      = "0.4"
+ureq        = { version = "2.10", default-features = false, features = ["tls"] }
 # RL: pure-Rust PPO implementation (see `docs/training.md` for why we
 # did not pull in Burn). A `PolicyNet` trait abstracts the network so
 # a Burn backend can be swapped in later.

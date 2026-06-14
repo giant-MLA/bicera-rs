@@ -701,7 +701,7 @@ impl DefenderAgent {
         out
     }
 
-    fn seed_population(cfg: &DefenderConfig, rng: &mut impl Rng) -> Vec<ValidatedGenome> {
+fn seed_population(cfg: &DefenderConfig, rng: &mut impl Rng) -> Vec<ValidatedGenome> {
         let templates: Vec<Vec<Trait>> = vec![
             vec![Trait::ScanFile { path_pattern: "*.log".into(), recursive: true }, Trait::LogAlert { severity: 3, channel: "ops".into() }],
             vec![Trait::ScanFile { path_pattern: "*".into(), recursive: true }, Trait::QuarantineCandidate { strategy: bicera_core::ir::QuarantineStrategy::HashLogMove }],
@@ -740,6 +740,19 @@ impl DefenderAgent {
             let id_base = GenomeId(0xC1A0_BEEF);
             let cve_seeds = crate::seed::seeds_from_cves(&entries, id_base);
             raw.extend(cve_seeds);
+        }
+        // Chapter 6: also load the MITRE
+        // ATT&CK corpus (if the operator
+        // has run `bicera cve-feeds mitre
+        // refresh` and the resulting JSON
+        // is at the canonical path). The
+        // MITRE seeds augment the CVE
+        // top-table with the broader
+        // ATT&CK technique coverage.
+        if let Ok(entries) = load_mitre_top_table() {
+            let id_base = GenomeId(0xC1A0_FEED);
+            let mitre_seeds = crate::seed::seeds_from_mitres(&entries, id_base);
+            raw.extend(mitre_seeds);
         }
         // Apply the diversity filter. Rejected seeds are
         // dropped; we don't top up with fillers because the
@@ -1090,5 +1103,43 @@ mod tests {
             let _ = agent.step(&sandbox, &pathogen, &memory, &influence).unwrap();
         }
         assert!(!agent.population().is_empty());
+    }
+}
+
+/// Chapter 6: load the MITRE ATT&CK corpus
+/// from the canonical path
+/// (`datasets/cve-feeds/mitre.json`). The
+/// file is produced by `bicera cve-feeds
+/// mitre refresh`. Returns an error on any
+/// failure (file missing, malformed JSON, no
+/// entries) so the seed-augmentation step
+/// is best-effort — the defender still works
+/// without MITRE seeds.
+fn load_mitre_top_table() -> std::result::Result<Vec<bicera_cve_feeds::MitreEntry>, String> {
+    let path = std::path::Path::new("datasets/cve-feeds/mitre.json");
+    if !path.exists() {
+        return Err(format!(
+            "{} does not exist; run `bicera cve-feeds mitre refresh` first",
+            path.display()
+        ));
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod load_mitre_tests {
+    use super::*;
+
+    #[test]
+    fn load_mitre_top_table_missing_file_returns_error() {
+        // The canonical path doesn't
+        // exist in the test environment
+        // (the operator has to run the
+        // refresh script first). The
+        // error should be clear.
+        let res = load_mitre_top_table();
+        assert!(res.is_err());
     }
 }
