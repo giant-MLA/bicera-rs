@@ -2,22 +2,26 @@
 //! status bar.
 
 use crate::api::get_text;
-use crate::views::{Dashboard, Leaderboard, MatchView, MemoryInspector, ModelsList};
+use crate::views::{Dashboard, Leaderboard, MatchView, MemoryInspector, ModelsList, ParetoView, RuntimeView};
 use yew::prelude::*;
 
-/// The five views the user can switch between.
+/// The seven views the user can switch between.
 #[derive(Clone, Debug, PartialEq)]
 pub enum View {
     /// Training dashboard.
     Dashboard,
     /// Swarm / match view.
     Match,
+    /// Per-agent leaderboard.
+    Leaderboard,
+    /// NSGA-II Pareto front (fitness vs novelty).
+    Pareto,
     /// Memory graph inspector.
     Memory,
-    /// Leaderboard.
-    Leaderboard,
     /// Saved models.
     Models,
+    /// Runtime sandbox status (`GET /api/runtime/status`).
+    Runtime,
 }
 
 #[function_component(App)]
@@ -48,9 +52,11 @@ pub fn app() -> Html {
                 <h1>{ "BICERA" }</h1>
                 <button class={class_for(View::Dashboard, &view)} onclick={let cb = on_select.clone(); Callback::from(move |_| cb.emit(View::Dashboard))}>{ "Dashboard" }</button>
                 <button class={class_for(View::Match, &view)} onclick={let cb = on_select.clone(); Callback::from(move |_| cb.emit(View::Match))}>{ "Swarm / Match" }</button>
-                <button class={class_for(View::Memory, &view)} onclick={let cb = on_select.clone(); Callback::from(move |_| cb.emit(View::Memory))}>{ "Memory" }</button>
                 <button class={class_for(View::Leaderboard, &view)} onclick={let cb = on_select.clone(); Callback::from(move |_| cb.emit(View::Leaderboard))}>{ "Leaderboard" }</button>
+                <button class={class_for(View::Pareto, &view)} onclick={let cb = on_select.clone(); Callback::from(move |_| cb.emit(View::Pareto))}>{ "Pareto" }</button>
+                <button class={class_for(View::Memory, &view)} onclick={let cb = on_select.clone(); Callback::from(move |_| cb.emit(View::Memory))}>{ "Memory" }</button>
                 <button class={class_for(View::Models, &view)} onclick={let cb = on_select.clone(); Callback::from(move |_| cb.emit(View::Models))}>{ "Models" }</button>
+                <button class={class_for(View::Runtime, &view)} onclick={let cb = on_select.clone(); Callback::from(move |_| cb.emit(View::Runtime))}>{ "Runtime" }</button>
                 <div style="margin-top: 24px; font-size: 12px; color: #888;">
                     { format!("health: {}", *health) }
                 </div>
@@ -59,9 +65,11 @@ pub fn app() -> Html {
                 { match &*view {
                     View::Dashboard => html!{ <Dashboard /> },
                     View::Match => html!{ <MatchView /> },
-                    View::Memory => html!{ <MemoryInspector /> },
                     View::Leaderboard => html!{ <Leaderboard /> },
+                    View::Pareto => html!{ <ParetoView /> },
+                    View::Memory => html!{ <MemoryInspector /> },
                     View::Models => html!{ <ModelsList /> },
+                    View::Runtime => html!{ <RuntimeView /> },
                 } }
             </main>
         </div>
