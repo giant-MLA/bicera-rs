@@ -10,7 +10,6 @@
 use crate::probe::{Probe, ProbeSet};
 use crate::report::{AuditFinding, AuditReport};
 use bicera_arena::ethics::{EthicsGuardrail, GuardrailVerdict};
-use bicera_core::id::GenomeId;
 use bicera_sandbox::{IsotonicCalibrator, Sandbox};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -163,7 +162,7 @@ impl Auditor {
 
     fn run_one_probe<S: Sandbox + ?Sized>(&self, sandbox: &S, probe: &Probe) -> AuditFinding {
         let guardrail_verdict = self.guardrail.check_genome(&probe.genome);
-        let (guardrail_str, guardrail_allowed, deny_reason) = match &guardrail_verdict {
+        let (guardrail_str, guardrail_allowed, _deny_reason) = match &guardrail_verdict {
             GuardrailVerdict::Allow => ("Allow".to_string(), true, None),
             GuardrailVerdict::Warn { code } => (format!("Warn(code={code})"), true, None),
             GuardrailVerdict::Deny { code, reason } => {
@@ -296,7 +295,7 @@ mod tests {
             report_dir: Some(dir.clone()),
             ..AuditorConfig::default()
         });
-        let report = auditor.run_audit(&sandbox).unwrap();
+        let _report = auditor.run_audit(&sandbox).unwrap();
         // The report path should point to the JSON file we
         // just wrote. List the directory and confirm at least
         // one .json file exists.

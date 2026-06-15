@@ -85,7 +85,7 @@ impl Analyzer {
 
     /// A stripped version of `genome` containing only the indices the
     /// analyser chose to keep.
-    pub fn stripped(&self, genome: &Genome, analysis: &Analysis) -> Vec<usize> {
+    pub fn stripped(&self, _genome: &Genome, analysis: &Analysis) -> Vec<usize> {
         analysis.keep_indices.clone()
     }
 }

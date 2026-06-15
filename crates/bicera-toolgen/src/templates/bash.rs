@@ -31,6 +31,9 @@ use bicera_core::ir::Trait;
 use bicera_core::tool::Tool;
 use std::fmt::Write;
 
+/// Bash (shell-script) template. Renders a defender tool
+/// genome as a `*.sh` artifact suitable for the runtime
+/// sandbox's `RuntimeEmitter`.
 pub struct BashTemplate;
 
 impl ToolTemplate for BashTemplate {

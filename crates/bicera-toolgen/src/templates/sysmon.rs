@@ -33,6 +33,8 @@ use bicera_core::ir::Trait;
 use bicera_core::tool::Tool;
 use std::fmt::Write;
 
+/// Sysmon-config template. Renders a defender tool genome
+/// as a Sysmon configuration snippet.
 pub struct SysmonTemplate;
 
 impl ToolTemplate for SysmonTemplate {
@@ -194,7 +196,6 @@ fn push_sysmon_rule(
 mod tests {
     use super::*;
     use bicera_core::fitness::DefenderFitness;
-    use bicera_core::genome::Lineage;
     use bicera_core::id::{Generation, GenomeId, ToolId};
     use bicera_core::phenotype::{BehaviorFlags, Scores};
     use bicera_core::tool::IntendedUse;

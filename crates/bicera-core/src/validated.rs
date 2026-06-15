@@ -314,7 +314,7 @@ mod tests {
     #[test]
     fn validate_batch_preserves_order() {
         let v = AllowAll;
-        let gs: Vec<Genome> = (0..5).map(|i| g(vec![Trait::Noop])).collect();
+        let gs: Vec<Genome> = (0..5).map(|_i| g(vec![Trait::Noop])).collect();
         let (ok, _) = validate_batch(gs.clone(), Some(&v));
         for (i, vg) in ok.iter().enumerate() {
             assert_eq!(vg.inner().id, gs[i].id);

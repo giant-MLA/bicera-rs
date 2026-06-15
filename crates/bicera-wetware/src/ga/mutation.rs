@@ -2,7 +2,6 @@
 
 use bicera_core::genome::{Genome, Lineage, Operator};
 use bicera_core::id::GenomeId;
-use bicera_core::ir::Trait;
 use bicera_core::Result;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -70,6 +69,7 @@ mod tests {
     use super::*;
     use bicera_core::genome::Lineage;
     use bicera_core::id::{Generation, GenomeId};
+    use bicera_core::ir::Trait;
     use rand::SeedableRng;
 
     fn g(ts: Vec<Trait>) -> Genome {

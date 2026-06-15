@@ -49,6 +49,8 @@ const TEMPLATE_FOOTER: &str = r#"    condition:
 }
 "#;
 
+/// YARA-rule template. Renders a defender tool genome as a
+/// YARA detection rule.
 pub struct YaraTemplate;
 
 impl ToolTemplate for YaraTemplate {

@@ -37,6 +37,8 @@ use bicera_core::ir::Trait;
 use bicera_core::tool::Tool;
 use std::fmt::Write;
 
+/// Sigma-rule template. Renders a defender tool genome as
+/// a Sigma detection rule.
 pub struct SigmaTemplate;
 
 impl ToolTemplate for SigmaTemplate {

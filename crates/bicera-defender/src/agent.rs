@@ -2,29 +2,25 @@
 
 use crate::analyzer::Analyzer;
 use crate::policy::DefenderPolicy;
-use ahash::AHasher;
 use bicera_core::agent::{Agent, AgentId, AgentRole};
 use bicera_core::fitness::{DefenderFitness, Fitness};
 use bicera_core::genome::{Genome, Lineage, Operator};
 use bicera_core::id::{Generation, GenomeId, ToolId};
 use bicera_core::ir::Trait;
-use bicera_core::phenotype::Phenotype;
 use bicera_core::tool::{IntendedUse, Tool};
 use bicera_core::validate_batch;
 use bicera_core::validated::{GenomeValidator, ValidatedGenome};
 use bicera_core::Result;
 use bicera_memory::{InfluenceStore, MemoryGraph};
 use bicera_sandbox::Sandbox;
-use bicera_wetware::aco::AntColony;
 use bicera_wetware::cmaes::{CmaEs, CmaEsParams};
 use bicera_wetware::diversity::{filter_by_bucket, DiversityConfig};
 use bicera_wetware::ga::{
-    crossover::SinglePoint, mutation::PointMutation, repair::StripHarmful, selection::Tournament, Crossover, GaParams, Mutation, Repair, Selection,
+    crossover::SinglePoint, mutation::PointMutation, repair::StripHarmful, selection::Tournament, GaParams, Repair,
 };
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 /// Mode for selecting a Seed C influence source from the
@@ -326,7 +322,7 @@ impl DefenderAgent {
         let (validated_seeds, _) = validate_batch(seeds, validator_ref);
         let mut all_pop: Vec<ValidatedGenome> = self.population.clone();
         all_pop.extend(validated_seeds);
-        let mut all_fit = self.score_population(sandbox, &all_pop)?;
+        let all_fit = self.score_population(sandbox, &all_pop)?;
 
         // 4. Pick the top-K defender candidates based on fitness.
         let mut order: Vec<usize> = (0..all_pop.len()).collect();
