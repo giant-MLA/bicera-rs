@@ -297,6 +297,124 @@ pub mod swarm {
         pub n_defenders: u32,
         /// Rounds to run.
         pub max_rounds: u32,
+        /// v0.2: optional runtime overrides. When
+        /// `None` (the default), the swarm uses
+        /// [`RuntimeConfig::default`] (sequential,
+        /// `max_concurrent = 1`). When `Some`, the
+        /// supplied override is applied on top of
+        /// the default; fields you omit use the
+        /// default. The resulting config is plumbed
+        /// into the `SwarmConfig::runtime` field
+        /// so the coordinator's pool can use it.
+        ///
+        /// Example: `{"runtime": {"max_concurrent": 4}}`
+        /// raises the per-round concurrent-execution
+        /// cap to 4. The pool never exceeds the
+        /// per-plan safety-floor caps
+        /// (`cpu_millicores`, `memory_mb`, etc.),
+        /// and `max_concurrent = 0` is rejected as
+        /// a safety-floor violation.
+        #[serde(default)]
+        pub runtime: Option<RuntimeOverride>,
+    }
+
+    /// v0.2: a *partial* runtime-config override
+    /// applied on top of [`RuntimeConfig::default`].
+    /// Every field is `#[serde(default)]` so the
+    /// caller can supply any subset:
+    /// `{"max_concurrent": 4}` raises only the
+    /// pool size; `{"max_concurrent": 4, "network":
+    /// "loopback"}` would also relax the network
+    /// policy (the safety floor rejects that — see
+    /// [`RuntimeConfig::meets_safety_floor`]).
+    #[derive(Deserialize, Serialize, Clone, Debug, Default)]
+    pub struct RuntimeOverride {
+        /// Pool concurrency cap. Default 1.
+        pub max_concurrent: Option<usize>,
+        /// Network policy. Default `disabled`.
+        pub network: Option<bicera_runtime::NetworkPolicy>,
+        /// Storage policy. Default `ephemeral`.
+        pub storage: Option<bicera_runtime::StoragePolicy>,
+        /// Optional bind-mount source.
+        pub bind_mount: Option<std::path::PathBuf>,
+        /// Per-plan resource caps. Inner fields are
+        /// also `Option<_>` so the caller can
+        /// override a single value (e.g. just the
+        /// memory cap).
+        pub limits: Option<LimitsOverride>,
+        /// Whether the audit log is required.
+        pub audit_log: Option<bool>,
+        /// Audit log directory.
+        pub audit_log_dir: Option<std::path::PathBuf>,
+        /// Asset directory override.
+        pub assets_dir: Option<std::path::PathBuf>,
+    }
+
+    /// v0.2: per-plan resource-cap overrides. Each
+    /// field is `Option<_>` so a caller can supply
+    /// just the cap(s) they care about; the rest
+    /// fall through to the defaults.
+    #[derive(Deserialize, Serialize, Clone, Debug, Default)]
+    pub struct LimitsOverride {
+        /// CPU cap in millicores. Default 1000.
+        pub cpu_millicores: Option<u32>,
+        /// Memory cap in MB. Default 512.
+        pub memory_mb: Option<u32>,
+        /// Wall-clock cap in seconds. Default 30.
+        pub wall_clock_seconds: Option<u32>,
+        /// PIDs cap. Default 64.
+        pub pids_max: Option<u32>,
+        /// File-descriptor cap. Default 256.
+        pub fd_max: Option<u32>,
+    }
+
+    impl RuntimeOverride {
+        /// Apply this override on top of
+        /// [`RuntimeConfig::default`] and return the
+        /// resulting `RuntimeConfig`. `None` fields
+        /// leave the default in place.
+        pub fn apply(self) -> bicera_runtime::RuntimeConfig {
+            let mut cfg = bicera_runtime::RuntimeConfig::default();
+            if let Some(n) = self.max_concurrent {
+                cfg.max_concurrent = n;
+            }
+            if let Some(n) = self.network {
+                cfg.network = n;
+            }
+            if let Some(s) = self.storage {
+                cfg.storage = s;
+            }
+            if self.bind_mount.is_some() {
+                cfg.bind_mount = self.bind_mount;
+            }
+            if let Some(l) = self.limits {
+                if let Some(v) = l.cpu_millicores {
+                    cfg.limits.cpu_millicores = v;
+                }
+                if let Some(v) = l.memory_mb {
+                    cfg.limits.memory_mb = v;
+                }
+                if let Some(v) = l.wall_clock_seconds {
+                    cfg.limits.wall_clock_seconds = v;
+                }
+                if let Some(v) = l.pids_max {
+                    cfg.limits.pids_max = v;
+                }
+                if let Some(v) = l.fd_max {
+                    cfg.limits.fd_max = v;
+                }
+            }
+            if let Some(b) = self.audit_log {
+                cfg.audit_log = b;
+            }
+            if let Some(p) = self.audit_log_dir {
+                cfg.audit_log_dir = p;
+            }
+            if self.assets_dir.is_some() {
+                cfg.assets_dir = self.assets_dir;
+            }
+            cfg
+        }
     }
 
     /// Response body for `POST /api/swarm`.
@@ -312,6 +430,18 @@ pub mod swarm {
         Json(req): Json<StartRequest>,
     ) -> Result<Json<StartResponse>, ApiError> {
         let id = state.new_job_id();
+        // v0.2: the per-job runtime config. When the
+        // request didn't supply an override, fall back
+        // to the default (sequential,
+        // `max_concurrent = 1`). The safety-floor check
+        // happens inside `SwarmCoordinator::new` so a
+        // `max_concurrent = 0` request is rejected
+        // there.
+        let runtime_cfg = req
+            .runtime
+            .clone()
+            .map(|o| o.apply())
+            .unwrap_or_else(bicera_runtime::RuntimeConfig::default);
         let job_id = state.insert_job(Job::Swarm(SwarmJob {
             id: id.clone(),
             n_attackers: req.n_attackers,
@@ -322,6 +452,19 @@ pub mod swarm {
             status: JobStatus::Running,
             graph: None,
             leaderboard: None,
+            // v0.2: the runtime config is recorded at
+            // start so the operator can introspect the
+            // pool size + budget via the
+            // `/api/swarm/:id/runtime-plan` endpoint
+            // without re-reading the swarm's
+            // `SwarmConfig`. `None` is unreachable in
+            // the live code path (the `SwarmConfig::new`
+            // always populates the default), but the
+            // field is `Option` for forward-compat with
+            // jobs restored from a checkpoint.
+            runtime_config: Some(runtime_cfg.clone()),
+            last_pool_stats: None,
+            cumulative_pool_stats: bicera_runtime::PoolStats::default(),
         }));
         state.hub.broadcast(ServerEvent::SwarmStarted {
             job_id: job_id.clone(),
@@ -337,6 +480,7 @@ pub mod swarm {
         tokio::task::spawn_blocking(move || {
             let cfg = bicera_swarm::SwarmConfig {
                 max_rounds: req_clone.max_rounds,
+                runtime: runtime_cfg.clone(),
                 ..Default::default()
             };
             let attackers: Vec<bicera_core::AgentId> = (1..=req_clone.n_attackers)
@@ -357,13 +501,13 @@ pub mod swarm {
             let storage_for_cb = state.storage.clone();
             let job_id_uuid = Uuid::parse_str(&id_for_task)
                 .unwrap_or_else(|_| Uuid::nil());
-            swarm.set_on_round(Some(Box::new(move |round, lb| {
+            swarm.set_on_round(Some(Box::new(move |summary| {
                 // 1. Broadcast the leaderboard update
                 //    for the WebSocket subscribers.
-                let entries = leaderboard_entries(lb);
+                let entries = leaderboard_entries(&summary.leaderboard);
                 hub_for_cb.broadcast(ServerEvent::LeaderboardUpdate {
                     job_id: id_for_cb.clone(),
-                    round,
+                    round: summary.round,
                     entries,
                 });
                 // 2. Refresh the leaderboard snapshot
@@ -372,7 +516,7 @@ pub mod swarm {
                 //    return the live data.
                 if let Some(j) = jobs_for_cb.lock().get_mut(&id_for_cb) {
                     if let Job::Swarm(s) = j {
-                        s.leaderboard = Some(Arc::new(lb.clone()));
+                        s.leaderboard = Some(summary.leaderboard.clone());
                     }
                 }
                 // 3. Write per-agent rows to Postgres
@@ -386,7 +530,7 @@ pub mod swarm {
                 //    runtime).
                 if let Some(storage) = storage_for_cb.as_ref() {
                     let entries = super::agent_leaderboard_entries(
-                        &job_id_uuid, round, lb,
+                        &job_id_uuid, summary.round, &summary.leaderboard,
                     );
                     let storage = storage.clone();
                     let write_result = tokio::runtime::Builder::new_current_thread()
@@ -404,13 +548,61 @@ pub mod swarm {
                     match write_result {
                         Ok(n) => {
                             tracing::debug!(
-                                "leaderboard: wrote {n} per-agent rows to Postgres (round {round})"
+                                "leaderboard: wrote {n} per-agent rows to Postgres (round {})",
+                                summary.round
                             );
                         }
                         Err(e) => {
                             tracing::warn!(
-                                "leaderboard: Postgres write failed at round {round}: {e}"
+                                "leaderboard: Postgres write failed at round {}: {e}",
+                                summary.round
                             );
+                        }
+                    }
+                }
+                // 4. v0.2.1: bulk-insert any per-`Command`
+                //    audit records the WslBridge
+                //    buffered during this round.
+                //    Each record is converted to a
+                //    `bicera_storage::AuditEntry` and
+                //    inserted via
+                //    `Storage::audit().insert()`. The
+                //    v0.1 contract is best-effort
+                //    (errors are logged but don't
+                //    fail the round).
+                if let Some(storage) = storage_for_cb.as_ref() {
+                    if !summary.audit_records.is_empty() {
+                        let storage = storage.clone();
+                        let records = summary.audit_records.clone();
+                        let round = summary.round;
+                        let write_result = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .map_err(|e| bicera_storage::StorageError::Schema(e.to_string()))
+                            .and_then(|rt| {
+                                rt.block_on(async {
+                                    let audit = storage.audit();
+                                    for rec in &records {
+                                        let entry = wsl_audit_to_audit_entry(rec);
+                                        audit.insert(&entry).await?;
+                                    }
+                                    Ok::<(), bicera_storage::StorageError>(())
+                                })
+                            });
+                        match write_result {
+                            Ok(()) => {
+                                tracing::debug!(
+                                    "audit: wrote {} wsl_bridge rows to Postgres (round {})",
+                                    records.len(),
+                                    round
+                                );
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    "audit: Postgres write failed at round {}: {e}",
+                                    round
+                                );
+                            }
                         }
                     }
                 }
@@ -424,6 +616,12 @@ pub mod swarm {
                         // Refresh the graph snapshot for
                         // GET /api/swarm/:id/graph.
                         s.graph = Some(swarm.graph_snapshot());
+                        // v0.2: refresh the per-round
+                        // + cumulative pool stats for
+                        // GET /api/swarm/:id/runtime-plan.
+                        s.last_pool_stats = swarm.last_pool_stats();
+                        s.cumulative_pool_stats =
+                            swarm.cumulative_pool_stats();
                     }
                 }
                 hub.broadcast(ServerEvent::SwarmProgress {
@@ -444,6 +642,10 @@ pub mod swarm {
                     s.matches = swarm.matches_so_far() as u32;
                     s.status = JobStatus::Completed;
                     s.graph = Some(swarm.graph_snapshot());
+                    // v0.2: final pool stats.
+                    s.last_pool_stats = swarm.last_pool_stats();
+                    s.cumulative_pool_stats =
+                        swarm.cumulative_pool_stats();
                 }
             }
             hub.broadcast(ServerEvent::MemoryFingerprint {
@@ -683,6 +885,33 @@ pub fn agent_leaderboard_entries(
         .collect()
 }
 
+/// v0.2.1: convert a `WslAuditRecord` to a
+/// `bicera_storage::AuditEntry` for
+/// `PostgresAuditLog::insert`. The two shapes
+/// are intentionally close (the WslBridge's
+/// JSONL is a subset/superset of the v0.1
+/// `RunAuditEntry` that the storage layer's
+/// `AuditEntry` mirrors). The three fields
+/// the WslBridge doesn't have (kernel /
+/// rootfs SHA-256, `firecracker_pid`) map to
+/// `None` — the WslBridge is a shell-level
+/// transport, not a VM.
+fn wsl_audit_to_audit_entry(rec: &bicera_runtime::WslAuditRecord) -> bicera_storage::AuditEntry {
+    bicera_storage::AuditEntry {
+        ts: rec.timestamp,
+        genome_id: rec.genome_id,
+        program: rec.program.clone(),
+        args: rec.args.clone(),
+        exit_code: rec.exit_code.unwrap_or(-1),
+        duration_ms: rec.duration_ms.map(|n| n as i64).unwrap_or(0),
+        sha256_kernel: None,
+        sha256_rootfs: None,
+        stdout: rec.stdout.clone(),
+        stderr: rec.stderr.clone(),
+        firecracker_pid: None,
+    }
+}
+
 pub mod leaderboard {
     //! `GET /api/swarm/:job_id/leaderboard` — current
     //! leaderboard snapshot for a swarm job. Returns the latest
@@ -872,6 +1101,158 @@ pub mod pareto {
     }
 }
 
+// -- Runtime plan (v0.2) --------------------------------------------------
+
+/// `GET /api/swarm/:job_id/runtime-plan` — v0.2
+/// runtime-pool introspection for a single swarm
+/// job. Returns the per-job runtime config, the
+/// derived [`ResourceBudget`], the most recent
+/// [`PoolStats`], and the cumulative pool stats
+/// since the swarm was started. 404 if the job is
+/// unknown or not a swarm job.
+pub mod runtime_plan {
+    use super::*;
+    use bicera_runtime::{PoolStats, ResourceBudget, RuntimeConfig};
+    use serde::Serialize;
+
+    /// Response body.
+    #[derive(Clone, Debug, Serialize)]
+    pub struct Response {
+        /// Job id.
+        pub job_id: String,
+        /// Current round.
+        pub current_round: u32,
+        /// v0.2: the runtime config this swarm was
+        /// started with. May be `None` for jobs
+        /// restored from a checkpoint that pre-dates
+        /// the v0.2 state field.
+        pub runtime_config: Option<RuntimeConfig>,
+        /// v0.2: the resource budget derived from
+        /// `runtime_config`. `None` when the swarm
+        /// was started without runtime-config
+        /// state.
+        pub budget: Option<ResourceBudget>,
+        /// v0.2: pool stats from the most recently
+        /// completed round. `None` until the first
+        /// round completes.
+        pub last_pool_stats: Option<PoolStats>,
+        /// v0.2: cumulative pool stats since the
+        /// swarm was started.
+        pub cumulative_pool_stats: PoolStats,
+        /// v0.2: whether the runtime is currently
+        /// *enabled* (safety floor met + a backend
+        /// was auto-detected). When `false`, the
+        /// pool is dormant and the per-round
+        /// dispatch is a no-op.
+        pub runtime_enabled: bool,
+    }
+
+    /// The handler.
+    pub async fn get(
+        State(state): State<AppState>,
+        Path(job_id): Path<String>,
+    ) -> Result<Json<Response>, ApiError> {
+        let job = state.get_job(&job_id).ok_or(ApiError::NotFound)?;
+        let Job::Swarm(s) = job else {
+            return Err(ApiError::NotFound);
+        };
+        let (budget, runtime_enabled) = match s.runtime_config.as_ref() {
+            Some(cfg) => {
+                let b = ResourceBudget::from_config(cfg);
+                let enabled = cfg.meets_safety_floor()
+                    && state.runtime_config.meets_safety_floor();
+                (Some(b), enabled)
+            }
+            None => (None, false),
+        };
+        Ok(Json(Response {
+            job_id: s.id,
+            current_round: s.current_round,
+            runtime_config: s.runtime_config.clone(),
+            budget,
+            last_pool_stats: s.last_pool_stats,
+            cumulative_pool_stats: s.cumulative_pool_stats,
+            runtime_enabled,
+        }))
+    }
+}
+
+// -- Host (v0.2.1) --------------------------------------------------------
+
+/// `GET /api/host/status` — v0.2.1 host detection
+/// payload. Tells the operator where the runtime
+/// is, what the auto-detected backend is, whether
+/// `/dev/kvm` is available, and the runtime path
+/// the swarm would take. Used by the Yew UI's
+/// Runtime view + the CLI's `bicera runtime check`.
+pub mod host {
+    use super::*;
+    use bicera_runtime::{detect_backend_with_kind, HostInfo, HostKind};
+    use serde::Serialize;
+
+    /// Response body.
+    #[derive(Clone, Debug, Serialize)]
+    pub struct Response {
+        /// Full [`HostInfo`] from `host::detect()`.
+        pub host: HostInfo,
+        /// Backend `kind` the runtime's
+        /// `detect_backend()` actually selected.
+        /// `gvisor` / `firecracker` /
+        /// `containerd` / `containerd` (the
+        /// `NoopBackend`'s kind, when nothing
+        /// real is installed).
+        pub detected_backend_kind: String,
+        /// `BackendKind::name()` for the
+        /// selected backend.
+        pub detected_backend_name: String,
+        /// `true` iff the runtime's pool has a
+        /// concurrent-dispatch override (the
+        /// v0.2.1 `WslBridge::run_plan` path).
+        /// `false` on Linux + WSL2 (where the
+        /// standard v0.2 pool applies).
+        pub concurrent_wsl_bridge: bool,
+        /// v0.2.1: the per-WslBridge inner
+        /// concurrency cap the operator set
+        /// (via `--wsl-max-concurrent` /
+        /// `BICERA_WSL_MAX_CONCURRENT`). `None`
+        /// when no override was supplied; the
+        /// UI can fall back to the bridge's
+        /// default (`4`). Surfaced here so the
+        /// operator can confirm the flag took
+        /// effect without reading the server
+        /// log.
+        pub wsl_max_concurrent: Option<usize>,
+    }
+
+    /// The handler.
+    pub async fn get(State(state): State<AppState>) -> Json<Response> {
+        let host = state.host_info.clone();
+        let (backend, kind) = detect_backend_with_kind();
+        let name = backend.kind().name().to_string();
+        let kind_str = match kind {
+            bicera_runtime::BackendKind::Gvisor => "gvisor".to_string(),
+            bicera_runtime::BackendKind::Firecracker => "firecracker".to_string(),
+            bicera_runtime::BackendKind::Containerd => "containerd".to_string(),
+        };
+        // The v0.2.1 layer is the WslBridge's
+        // concurrent `run_plan` override. We
+        // surface this flag so the UI can show
+        // "concurrent dispatch via the bridge"
+        // when applicable (and not the Linux
+        // v0.2 pool's thread scope).
+        let concurrent_wsl_bridge = cfg!(target_os = "windows")
+            && host.kind == HostKind::NoVirtWindows
+            && host.wsl_available;
+        Json(Response {
+            host,
+            detected_backend_kind: kind_str,
+            detected_backend_name: name,
+            concurrent_wsl_bridge,
+            wsl_max_concurrent: state.wsl_max_concurrent,
+        })
+    }
+}
+
 // -- Runtime --------------------------------------------------------------
 
 /// `GET /api/runtime/status` — surface the active runtime
@@ -1022,7 +1403,7 @@ mod tests {
         lb.add_defender_round(bicera_core::AgentId(101), 0.7, 2, false);
         state.insert_job(crate::state::Job::Swarm(crate::state::SwarmJob {
             id: job_id.clone(),
-            n_attackers: 1,
+            n_attackers: 2,
             n_defenders: 1,
             max_rounds: 1,
             current_round: 1,
@@ -1030,6 +1411,9 @@ mod tests {
             status: crate::state::JobStatus::Running,
             graph: None,
             leaderboard: Some(std::sync::Arc::new(lb)),
+            runtime_config: Some(bicera_runtime::RuntimeConfig::default()),
+            last_pool_stats: None,
+            cumulative_pool_stats: bicera_runtime::PoolStats::default(),
         }));
         let app = crate::router(state);
         let resp = app
@@ -1078,6 +1462,9 @@ mod tests {
             status: crate::state::JobStatus::Running,
             graph: None,
             leaderboard: Some(std::sync::Arc::new(lb)),
+            runtime_config: Some(bicera_runtime::RuntimeConfig::default()),
+            last_pool_stats: None,
+            cumulative_pool_stats: bicera_runtime::PoolStats::default(),
         }));
         let app = crate::router(state);
         let resp = app
@@ -1115,7 +1502,7 @@ mod tests {
             None,
         );
         state.insert_job(crate::state::Job::Swarm(crate::state::SwarmJob {
-            id: "no-snapshot".to_string(),
+            id: "no-snapshot".into(),
             n_attackers: 1,
             n_defenders: 1,
             max_rounds: 1,
@@ -1124,6 +1511,9 @@ mod tests {
             status: crate::state::JobStatus::Running,
             graph: None,
             leaderboard: None,
+            runtime_config: Some(bicera_runtime::RuntimeConfig::default()),
+            last_pool_stats: None,
+            cumulative_pool_stats: bicera_runtime::PoolStats::default(),
         }));
         let app = crate::router(state);
         let resp = app
@@ -1195,6 +1585,308 @@ mod tests {
             matches!(kind, "gvisor" | "firecracker" | "containerd"),
             "unexpected backend kind: {kind}"
         );
+    }
+
+    #[tokio::test]
+    async fn runtime_plan_endpoint_returns_pool_state() {
+        // v0.2: a swarm job has a per-job
+        // `runtime_config` + pool stats surfaced on
+        // `GET /api/swarm/:id/runtime-plan`. The
+        // default config has `max_concurrent = 1`
+        // and the budget aggregates from there.
+        use crate::state::{Job, JobStatus, SwarmJob};
+        let state = crate::state::AppState::new(
+            std::path::PathBuf::from("/tmp/bicera-test-models"),
+            None,
+        );
+        let mut cfg = bicera_runtime::RuntimeConfig::default();
+        cfg.max_concurrent = 4;
+        state.insert_job(Job::Swarm(SwarmJob {
+            id: "plan-job".into(),
+            n_attackers: 1,
+            n_defenders: 1,
+            max_rounds: 1,
+            current_round: 2,
+            matches: 4,
+            status: JobStatus::Completed,
+            graph: None,
+            leaderboard: None,
+            runtime_config: Some(cfg.clone()),
+            last_pool_stats: Some(bicera_runtime::PoolStats {
+                plans_total: 4,
+                plans_ok: 3,
+                plans_err: 1,
+                peak_concurrency: 4,
+            }),
+            cumulative_pool_stats: bicera_runtime::PoolStats {
+                plans_total: 8,
+                plans_ok: 7,
+                plans_err: 1,
+                peak_concurrency: 4,
+            },
+        }));
+        let app = crate::router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/swarm/plan-job/runtime-plan")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 8192)
+            .await
+            .expect("body");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&body_bytes).expect("json");
+        assert_eq!(parsed["job_id"], serde_json::json!("plan-job"));
+        assert_eq!(parsed["current_round"], serde_json::json!(2));
+        assert_eq!(
+            parsed["runtime_config"]["max_concurrent"],
+            serde_json::json!(4)
+        );
+        assert_eq!(
+            parsed["budget"]["max_concurrent"],
+            serde_json::json!(4)
+        );
+        // 4 plans × 1000 millicores = 4000
+        assert_eq!(
+            parsed["budget"]["cpu_millicores_total"],
+            serde_json::json!(4000)
+        );
+        // 4 plans × 512 MB = 2048
+        assert_eq!(
+            parsed["budget"]["memory_mb_total"],
+            serde_json::json!(2048)
+        );
+        assert_eq!(
+            parsed["last_pool_stats"]["plans_total"],
+            serde_json::json!(4)
+        );
+        assert_eq!(
+            parsed["last_pool_stats"]["peak_concurrency"],
+            serde_json::json!(4)
+        );
+        assert_eq!(
+            parsed["cumulative_pool_stats"]["plans_total"],
+            serde_json::json!(8)
+        );
+        // Default config meets the safety floor,
+        // so `runtime_enabled` is true.
+        assert_eq!(parsed["runtime_enabled"], serde_json::json!(true));
+    }
+
+    #[tokio::test]
+    async fn runtime_plan_endpoint_returns_404_for_unknown_job() {
+        let state = crate::state::AppState::new(
+            std::path::PathBuf::from("/tmp/bicera-test-models"),
+            None,
+        );
+        let app = crate::router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/swarm/does-not-exist/runtime-plan")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn host_status_endpoint_returns_host_info() {
+        // v0.2.1: the host detection payload. The
+        // shape is stable; the *values* depend on
+        // the build target (Windows → kind =
+        // NoVirtWindows, Linux → kind = NativeLinux
+        // or Wsl2).
+        let state = crate::state::AppState::new(
+            std::path::PathBuf::from("/tmp/bicera-test-models"),
+            None,
+        );
+        let app = crate::router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/host/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 8192)
+            .await
+            .expect("body");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&body_bytes).expect("json");
+        // The host kind is one of the three known
+        // values, regardless of build target.
+        let kind = parsed["host"]["kind"].as_str().expect("kind");
+        assert!(
+            matches!(kind, "native_linux" | "wsl2" | "no_virt_windows"),
+            "unexpected host.kind: {kind}"
+        );
+        // `detected_backend_kind` is one of the
+        // three known backend kinds.
+        let bk = parsed["detected_backend_kind"]
+            .as_str()
+            .expect("detected_backend_kind");
+        assert!(
+            matches!(bk, "gvisor" | "firecracker" | "containerd"),
+            "unexpected detected_backend_kind: {bk}"
+        );
+        // `ncpu` and `mem_mib` are populated.
+        assert!(parsed["host"]["ncpu"].as_u64().unwrap() >= 1);
+    }
+
+    #[tokio::test]
+    async fn host_status_endpoint_surfaces_wsl_max_concurrent() {
+        // v0.2.1: when the server was started
+        // with a `wsl_max_concurrent` (via
+        // `--wsl-max-concurrent` or the env
+        // var), the `/api/host/status` payload
+        // carries that value so the operator
+        // can confirm the flag took effect
+        // without reading the server log.
+        let state = crate::state::AppState::with_runtime_and_storage(
+            std::path::PathBuf::from("/tmp/bicera-test-models"),
+            None,
+            bicera_runtime::RuntimeConfig::default(),
+            None,
+            Some(8),
+            None,
+        );
+        let app = crate::router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/host/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 8192)
+            .await
+            .expect("body");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&body_bytes).expect("json");
+        // The `wsl_max_concurrent` field is
+        // present and matches what was passed
+        // to the constructor.
+        let n = parsed["wsl_max_concurrent"]
+            .as_u64()
+            .expect("wsl_max_concurrent must be a number when Some");
+        assert_eq!(n, 8);
+    }
+
+    #[tokio::test]
+    async fn host_status_endpoint_wsl_max_concurrent_is_null_when_unset() {
+        // When the server was started without
+        // a `wsl_max_concurrent` override, the
+        // field is `null` (not `0` — the
+        // WslBridge's default of 4 lives on
+        // the runtime side, not in the
+        // server's `AppState`). The UI uses
+        // this to fall back to the bridge's
+        // own default.
+        let state = crate::state::AppState::new(
+            std::path::PathBuf::from("/tmp/bicera-test-models"),
+            None,
+        );
+        let app = crate::router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/host/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 8192)
+            .await
+            .expect("body");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&body_bytes).expect("json");
+        assert!(
+            parsed["wsl_max_concurrent"].is_null(),
+            "wsl_max_concurrent must be null when no override was set, got {}",
+            parsed["wsl_max_concurrent"]
+        );
+    }
+
+    // -- v0.2.1: audit log → Postgres conversion ---
+
+    #[test]
+    fn wsl_audit_to_audit_entry_maps_fields() {
+        // The conversion is mechanical; this
+        // test guards the four "shape" rules:
+        //   - exit_code: Option<i32> → i32 (defaulting to -1 on failure)
+        //   - duration_ms: Option<u64> → i64 (defaulting to 0)
+        //   - sha256_kernel/rootfs/firecracker_pid → None (WslBridge doesn't have them)
+        //   - stdout/stderr: Option<String> → Option<String> (no transformation)
+        let rec = bicera_runtime::WslAuditRecord {
+            timestamp: chrono::Utc::now(),
+            genome_id: 42,
+            command_index: 3,
+            program: "echo".into(),
+            args: vec!["hi".into()],
+            ok: true,
+            error: None,
+            exit_code: Some(0),
+            duration_ms: Some(7),
+            stdout: Some("hi\n".into()),
+            stderr: Some(String::new()),
+        };
+        let entry = wsl_audit_to_audit_entry(&rec);
+        assert_eq!(entry.genome_id, 42);
+        assert_eq!(entry.program, "echo");
+        assert_eq!(entry.args, vec!["hi".to_string()]);
+        assert_eq!(entry.exit_code, 0);
+        assert_eq!(entry.duration_ms, 7);
+        assert_eq!(entry.stdout.as_deref(), Some("hi\n"));
+        assert!(entry.sha256_kernel.is_none());
+        assert!(entry.sha256_rootfs.is_none());
+        assert!(entry.firecracker_pid.is_none());
+    }
+
+    #[test]
+    fn wsl_audit_to_audit_entry_handles_missing_outcome() {
+        // When the bridge returns an
+        // `Err(BackendError)`, the
+        // `WslAuditRecord` has
+        // `exit_code: None` and
+        // `duration_ms: None`. The
+        // conversion must default these
+        // to `-1` and `0` respectively
+        // (the `audit_log` Postgres columns
+        // are NOT NULL).
+        let rec = bicera_runtime::WslAuditRecord {
+            timestamp: chrono::Utc::now(),
+            genome_id: 1,
+            command_index: 0,
+            program: "wsl.exe".into(),
+            args: vec!["--bogus".into()],
+            ok: false,
+            error: Some("spawn failed".into()),
+            exit_code: None,
+            duration_ms: None,
+            stdout: None,
+            stderr: None,
+        };
+        let entry = wsl_audit_to_audit_entry(&rec);
+        assert_eq!(entry.exit_code, -1);
+        assert_eq!(entry.duration_ms, 0);
+        assert!(entry.stdout.is_none());
+        assert!(entry.stderr.is_none());
     }
 }
 

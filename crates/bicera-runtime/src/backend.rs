@@ -22,7 +22,6 @@
 
 use crate::config::RuntimeConfig;
 use crate::emitter::RuntimePlan;
-use crate::probe::probe_on_path;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use thiserror::Error;
@@ -104,6 +103,82 @@ pub trait RuntimeBackend: Send + Sync {
         }
         Ok(outcomes)
     }
+    /// v0.2.1: drain any per-`Command` audit records
+    /// the backend has buffered since the last call.
+    /// The default is a no-op (the Linux backends
+    /// write one JSON file per `Command` and don't
+    /// keep a parallel in-memory copy). [`WslBridge`]
+    /// overrides this to drain its
+    /// `audit_buffer: Mutex<Vec<WslAuditRecord>>`
+    /// so the server's per-round callback can
+    /// bulk-insert into the `audit_log` Postgres
+    /// table.
+    ///
+    /// The return type is `Vec<crate::WslAuditRecord>`
+    /// even on Linux (where the type is unused) so
+    /// the trait stays object-safe and the `swarm`
+    /// crate can call this through `Box<dyn
+    /// RuntimeBackend>` without a downcast. The cost
+    /// of carrying the type in the v-table is one
+    /// per-backend function pointer.
+    fn take_audit_records(&self) -> Vec<crate::WslAuditRecord> {
+        Vec::new()
+    }
+}
+
+/// v0.3: a backend that can hold a long-lived
+/// VM (or container, or persistent wsl.exe
+/// process) across many `run_plan` calls. The
+/// default [`RuntimeBackend`] is "oneshot"
+/// — every call to `run_plan` boots a fresh
+/// VM. v0.3 introduces this subtrait so the
+/// [`WorkerPool`](crate::pool::WorkerPool) can
+/// dispatch plans to a *reusable* backend
+/// (Firecracker / gVisor / containerd /
+/// WslBridge) without rebooting the VM each
+/// time. The non-reusable backends (the v0.1
+/// ones, plus the `NoopBackend`) just don't
+/// implement this trait.
+///
+/// `prepare` and `shutdown` are the lifecycle
+/// hooks. `is_alive` lets the pool replace a
+/// worker whose VM crashed mid-round without
+/// tearing down the whole pool. All three
+/// have default no-op / `true` impls so
+/// implementing only the parts you need is
+/// straightforward.
+pub trait ReusableBackend: RuntimeBackend {
+    /// Boot the VM / start the container /
+    /// warm any caches. Called once per
+    /// worker, before the worker accepts its
+    /// first plan. The default no-op is for
+    /// backends that don't have a meaningful
+    /// `prepare` step (WslBridge: WSL2
+    /// already has the distro running).
+    fn prepare(&mut self) -> Result<(), BackendError> {
+        Ok(())
+    }
+    /// Release any resources held by the
+    /// backend (shut down the VM, stop the
+    /// container, drop the kernel/rootfs
+    /// caches). Called once per worker, when
+    /// the worker is dropped or the pool is
+    /// shut down. The default no-op mirrors
+    /// `prepare`.
+    fn shutdown(&mut self) -> Result<(), BackendError> {
+        Ok(())
+    }
+    /// Lightweight liveness check. The pool
+    /// replaces workers that return `false`.
+    /// The default `true` is for backends
+    /// that can't fail liveness mid-pool
+    /// (WslBridge: the WSL2 distro either is
+    /// running or it isn't, and
+    /// `check_available` already verified
+    /// that at startup).
+    fn is_alive(&self) -> bool {
+        true
+    }
 }
 
 /// The outcome of a `run` call (Phase 3.2+).
@@ -123,7 +198,7 @@ pub struct RunOutcome {
 }
 
 /// Errors a backend can produce.
-#[derive(Debug, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum BackendError {
     /// The backend is not installed on the host (`runsc`
     /// not on `$PATH`, etc.).
@@ -136,9 +211,14 @@ pub enum BackendError {
     /// The runtime isn't implemented for v0.
     #[error("runtime not implemented (Phase 3 scaffold)")]
     NotImplemented,
-    /// I/O error talking to the backend.
+    /// I/O error talking to the backend. Wrapped in a
+    /// `String` (not `std::io::Error` directly) so
+    /// the error type is `Clone` — required by
+    /// the v0.3 `WorkerPool` which clones the
+    /// error when marking a worker as `Dead` and
+    /// surfacing the outcome to the caller.
     #[error("io: {0}")]
-    Io(#[from] std::io::Error),
+    Io(String),
     /// The runtime was killed by the watchdog.
     #[error("watchdog killed run after {0} ms (wall-clock cap)")]
     WatchdogTimeout(u32),
@@ -185,6 +265,7 @@ impl RuntimeBackend for NoopBackend {
 /// gVisor (`runsc`) backend. Real Phase 3.2 work lives in
 /// `run()`; v0 only verifies the binary is on `$PATH`.
 pub struct GvisorBackend {
+    #[allow(dead_code)]
     explicit_path: Option<PathBuf>,
 }
 
@@ -238,6 +319,7 @@ pub(crate) fn gvisor_explicit_path(
 
 /// Firecracker microVM backend. Real Phase 3.3+ work.
 pub struct FirecrackerBackend {
+    #[allow(dead_code)]
     explicit_path: Option<PathBuf>,
 }
 
@@ -274,6 +356,7 @@ impl Default for FirecrackerBackend {
 /// containerd + seccomp + apparmor fallback. Real Phase
 /// 3.4+ work.
 pub struct ContainerdBackend {
+    #[allow(dead_code)]
     explicit_path: Option<PathBuf>,
 }
 
@@ -375,6 +458,8 @@ pub fn detect_backend() -> Box<dyn RuntimeBackend> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[test]
     fn backend_kinds_have_names() {
@@ -409,6 +494,162 @@ mod tests {
         let b = NoopBackend;
         let res = b.run(&RuntimeConfig::default(), "echo", &["hello"]);
         assert!(matches!(res, Err(BackendError::NotImplemented)));
+    }
+
+    #[test]
+    fn noop_backend_take_audit_records_is_empty() {
+        // v0.2.1: the default
+        // `take_audit_records` impl is a no-op.
+        // The `NoopBackend` inherits it (and the
+        // real Linux backends inherit it too —
+        // they write one JSON file per command
+        // and don't keep a parallel in-memory
+        // copy). Only the WslBridge overrides.
+        let b = NoopBackend;
+        let drained = b.take_audit_records();
+        assert!(drained.is_empty());
+    }
+
+    #[test]
+    fn runtime_backend_default_take_audit_records_is_empty() {
+        // The trait default impl returns
+        // `vec![]`. Verify by calling it
+        // through a `dyn RuntimeBackend`
+        // reference.
+        let b: Box<dyn RuntimeBackend> = Box::new(NoopBackend);
+        assert!(b.take_audit_records().is_empty());
+    }
+
+    // -- v0.3: ReusableBackend subtrait ------
+
+    /// A test-only backend that counts
+    /// `prepare` / `shutdown` / `is_alive`
+    /// calls. The WorkerPool uses these to
+    /// verify the lifecycle hooks fire at
+    /// the right time.
+    struct LifecycleBackend {
+        prepares: Arc<AtomicUsize>,
+        shutdowns: Arc<AtomicUsize>,
+        alive: Arc<AtomicBool>,
+    }
+    impl RuntimeBackend for LifecycleBackend {
+        fn kind(&self) -> BackendKind {
+            BackendKind::Firecracker
+        }
+        fn check_available(
+            &self,
+            _cfg: &RuntimeConfig,
+        ) -> Result<(), BackendError> {
+            Ok(())
+        }
+        fn run(
+            &self,
+            _cfg: &RuntimeConfig,
+            _program: &str,
+            _args: &[&str],
+        ) -> Result<RunOutcome, BackendError> {
+            Err(BackendError::NotImplemented)
+        }
+    }
+    impl ReusableBackend for LifecycleBackend {
+        fn prepare(&mut self) -> Result<(), BackendError> {
+            self.prepares.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn shutdown(&mut self) -> Result<(), BackendError> {
+            self.shutdowns.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn is_alive(&self) -> bool {
+            self.alive.load(Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    fn reusable_backend_default_lifecycle_is_noop() {
+        // The trait defaults: prepare → Ok,
+        // shutdown → Ok, is_alive → true. A
+        // backend that doesn't override
+        // anything still satisfies the
+        // contract. The
+        // `LifecycleBackend` overrides all
+        // three; here we exercise the
+        // default-only path via a no-op
+        // type.
+        struct NoLifecycle;
+        impl RuntimeBackend for NoLifecycle {
+            fn kind(&self) -> BackendKind {
+                BackendKind::Containerd
+            }
+            fn check_available(
+                &self,
+                _cfg: &RuntimeConfig,
+            ) -> Result<(), BackendError> {
+                Ok(())
+            }
+            fn run(
+                &self,
+                _cfg: &RuntimeConfig,
+                _program: &str,
+                _args: &[&str],
+            ) -> Result<RunOutcome, BackendError> {
+                Err(BackendError::NotImplemented)
+            }
+        }
+        impl ReusableBackend for NoLifecycle {}
+        let mut b = NoLifecycle;
+        assert!(b.prepare().is_ok());
+        assert!(b.shutdown().is_ok());
+        assert!(b.is_alive());
+    }
+
+    #[test]
+    fn reusable_backend_lifecycle_methods_count_calls() {
+        // The WorkerPool relies on
+        // `prepare` / `shutdown` being
+        // called once per worker (not per
+        // plan). This test guards the
+        // contract by counting calls.
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let prepares = Arc::new(AtomicUsize::new(0));
+        let shutdowns = Arc::new(AtomicUsize::new(0));
+        let alive = Arc::new(AtomicBool::new(true));
+        let mut b = LifecycleBackend {
+            prepares: prepares.clone(),
+            shutdowns: shutdowns.clone(),
+            alive: alive.clone(),
+        };
+        b.prepare().unwrap();
+        b.prepare().unwrap();
+        assert_eq!(prepares.load(Ordering::SeqCst), 2);
+        assert!(b.is_alive());
+        alive.store(false, Ordering::SeqCst);
+        assert!(!b.is_alive());
+        b.shutdown().unwrap();
+        assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn reusable_backend_via_dyn_runtime_backend() {
+        // `ReusableBackend` is a *subtrait*
+        // of `RuntimeBackend`, so the
+        // upcast `&dyn ReusableBackend →
+        // &dyn RuntimeBackend` is
+        // implicit. The pool holds
+        // `Vec<Box<dyn ReusableBackend>>`
+        // and dispatches through
+        // `&dyn RuntimeBackend` for the
+        // actual `run_plan` call.
+        let b: Box<dyn ReusableBackend> = Box::new(LifecycleBackend {
+            prepares: Arc::new(AtomicUsize::new(0)),
+            shutdowns: Arc::new(AtomicUsize::new(0)),
+            alive: Arc::new(AtomicBool::new(true)),
+        });
+        // Call through the subtrait.
+        let mut b = b;
+        b.prepare().unwrap();
+        assert!(b.is_alive());
+        b.shutdown().unwrap();
     }
 
     // The `GvisorBackend` tests (kind / check_available
@@ -471,7 +712,6 @@ mod tests {
 
     use crate::emitter::RuntimeEmitter;
     use bicera_core::{Generation, Genome, Lineage, Trait};
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Test backend that counts how many times `run` is
     /// called. Used to verify the default `run_plan` impl

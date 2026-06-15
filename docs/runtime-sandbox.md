@@ -430,3 +430,242 @@ This document is reviewed:
 
 The last review date is in the git log of
 `docs/runtime-sandbox.md`.
+
+## v0.2 — Concurrent runtime pool (Chapter 7)
+
+Phase 3.6 ships a single-threaded `RuntimeBackend::run_plan`
+per defender-tool plan; the swarm's match loop calls it
+once per pair. v0.2 lifts that to a bounded thread-pool
+so the swarm's match loop can dispatch many plans per
+round in parallel — the structural foundation for the
+"100 simultaneous Firecracker VMs" ask.
+
+### The pool
+
+`bicera-runtime::pool::RuntimePool` is a `Clone`-able
+handle that wraps an `Arc<dyn RuntimeBackend>` plus a
+`RuntimeConfig`. The single entry point is
+
+```rust
+pub fn run_plans_concurrent(
+    &self,
+    plans: &[RuntimePlan],
+) -> Result<(Vec<PoolOutcome>, PoolStats), PoolError>
+```
+
+The pool:
+
+* **Capped**: never spawns more than
+  `cfg.max_concurrent` workers (default 1 — the v0.1
+  sequential contract).
+* **Order-preserving**: the output `Vec<PoolOutcome>`
+  matches the input `&[RuntimePlan]` index-for-index
+  so the swarm can pair outcomes back to defender tools.
+* **Partial-failure tolerant**: a failing plan lands as
+  `PoolOutcome::Err(e)` and the surviving plans still
+  run; the round never aborts.
+* **Sync, not async**: uses `std::thread::scope` (Rust
+  2024) so workers see the same `&[RuntimePlan]` slice
+  without `Send + 'static` plumbing.
+* **Sequential fast path**: when
+  `max_concurrent == 1`, the pool skips the thread
+  machinery entirely; this is the v0.1 contract and
+  the default for operators who haven't opted in.
+
+### The budget
+
+`ResourceBudget::from_config(&cfg)` derives
+`max_concurrent × (cpu_millicores, memory_mb)` from the
+runtime config. The server surfaces this on
+`/api/swarm/:id/runtime-plan` so the operator can see
+the implied footprint before launching a swarm.
+`is_well_formed()` rejects `max_concurrent == 0` (a
+safety-floor violation that would deadlock the pool).
+
+### The wiring
+
+`SwarmCoordinator::step` collects every
+`RuntimePlan` produced by the round's `run_pair` calls
+(via the per-pair `runtime_plan_for` helper) into a
+`Vec<RuntimePlan>`, then fires the pool once at the
+end of the round. The per-pair call site still routes
+through `self.backend.run_plan` for the v0.1
+per-pair-outcome contract; the v0.2 layer is the
+*additional* round-level concurrent dispatch. The
+server refreshes the per-job `last_pool_stats` and
+cumulative counters in the round-update loop.
+
+### The endpoint
+
+```text
+GET /api/swarm/:id/runtime-plan
+```
+
+Returns the per-job `RuntimeConfig`, the derived
+`ResourceBudget`, the most recent `PoolStats`, and
+the cumulative pool stats. 404 for unknown jobs. The
+Yew UI's **Runtime** view auto-fetches this on every
+`SwarmProgress` event so the counters tick in
+realtime.
+
+### What v0.2 is *not*
+
+Real concurrent Firecracker (one VM per worker,
+KVM-accelerated, all 100 boots in flight
+simultaneously) is the v0.3 work. The v0.1
+`run_plan` boots a single VM per plan call, and a
+100-worker pool with 100 single-VM boots is still
+100 sequential Firecracker boots. The pool's
+*structure* (bounded concurrency, order preservation,
+partial-failure tolerance) is what v0.2 ships; the
+*real concurrent VM boots* land when Firecracker
+supports a per-worker VM (the v0.3 `JoinSet`-style
+fast path).
+
+## v0.2.1 — Host detection + concurrent WslBridge (Chapter 8)
+
+v0.2 lifted the Linux-side pool to bounded
+concurrency. v0.2.1 lifts the **Windows** side
+two ways: (1) the runtime probes the host on
+startup and exposes a typed `HostInfo` so the
+operator can see what would run, and (2) the
+`WslBridge` (the Windows-side shim that drives
+WSL2) gets its own concurrent-dispatch path with
+bounded `wsl.exe` fan-out, a per-call peak
+counter, and a JSONL audit log on the Windows
+side that the server drains into the existing
+`audit_log` Postgres table.
+
+### The probe
+
+`bicera-runtime::host::detect_host()` runs once at
+server startup and returns a `HostInfo` with the
+cross-platform snapshot:
+
+| Field | Meaning |
+| --- | --- |
+| `kind` | `NativeLinux` / `Wsl2` / `NoVirtWindows` |
+| `kvm` | `Available` / `Missing` / `NotOpenable` (Linux only) |
+| `ncpu`, `mem_mib` | online CPUs and total RAM |
+| `suggested_backend` | `Gvisor` / `Firecracker` / `Containerd` / `WslBridge` |
+| `suggested_reason` | one-line human explanation |
+| `wsl_available`, `wsl_default_distro` | Windows-side WSL2 detection (registry probe) |
+| `proc_version`, `in_container` | Linux-side probes (DrvFs `/proc/version`, `/.dockerenv`) |
+
+The suggestion logic (`suggest_backend`) picks:
+
+* **`Firecracker`** — native Linux + KVM available
+* **`Gvisor`** — native Linux without KVM (the safe fallback when nested virt isn't there)
+* **`Gvisor`** — WSL2 even with KVM, because the Hyper-V VSP has Firecracker caveats that aren't worth the operational risk in dev
+* **`WslBridge`** — Windows without any Linux runtime, when WSL2 is installed
+
+### The bridge
+
+The `WslBridge`'s v0.2.1 layer adds:
+
+* **`with_max_concurrent(n)`** — the per-`run_plan` fan-out cap. Mirrors the v0.2 pool's `max_concurrent` knob so the per-plan and per-round concurrency budgets are consistent.
+* **`peak_concurrency()`** — `AtomicUsize` + CAS loop; surfaces the bridge's observed in-flight `wsl.exe` count for the `/api/host/status` panel.
+* **`project_path()` resolution** — the four-step cascade the bridge uses to find the WSL2-side `cd` target:
+  1. Explicit pin (`with_project_wsl_path`)
+  2. `BICERA_WSL_PROJECT_PATH` env var
+  3. `wsl.exe wslpath -a <cwd>` (the canonical way to bridge a Windows path to its WSL2 VFS path)
+  4. cwd verbatim (last resort — only works if the project is already on the WSL2 VFS)
+* **`run_plan` override** — sequential fast path (max == 1 || n == 1), `std::thread::scope` concurrent path (max > 1), first-error-wins, per-`Command` audit log entry. Each worker atomically pulls a command index, runs it, writes its audit entry, and returns the outcome to a `Vec<Mutex<Option<RunOutcome>>>` slot that the dispatcher assembles in input order.
+
+### The audit log
+
+The bridge writes a JSONL line per `Command` to
+`cfg.audit_log_dir/wsl-bridge-audit.jsonl` (Windows
+side, append-only). The shape is:
+
+```json
+{"schema_version": 1, "kind": "wsl_bridge_run",
+ "timestamp": "2026-06-15T12:34:56Z",
+ "genome_id": 42, "command_index": 0,
+ "program": "echo", "args": ["hi"],
+ "ok": true, "error": null, "exit_code": 0,
+ "duration_ms": 5, "stdout": "hi\n", "stderr": ""}
+```
+
+In v0.2.1 the bridge also buffers each `WslAuditRecord`
+in a `Mutex<Vec<WslAuditRecord>>` (cap 10_000, drops
+oldest on overflow). The server's per-round callback
+drains the buffer via `RuntimeBackend::take_audit_records()`
+on the `Box<dyn RuntimeBackend>` trait object (no downcast
+needed — the trait's default impl is a no-op, only the
+WslBridge overrides), converts each record to a
+`bicera_storage::AuditEntry`, and bulk-inserts into the
+`audit_log` Postgres table. The conversion is mechanical:
+the WslBridge's shape is a subset of the v0.1 `RunAuditEntry`
+the storage layer's `AuditEntry` mirrors. The three fields
+the WslBridge doesn't have (kernel/rootfs SHA-256,
+`firecracker_pid`) map to `None`.
+
+The drain is best-effort: a Postgres insert failure
+logs a warning and doesn't fail the round (matches
+the v0.1 contract on `PostgresAuditLog::insert`).
+
+### The endpoint
+
+```text
+GET /api/host/status
+```
+
+Returns the full `HostInfo`, the runtime's
+auto-detected backend (one of `gvisor` /
+`firecracker` / `containerd`), a
+`concurrent_wsl_bridge: bool` flag (true iff
+Windows + WSL installed — the v0.2.1 layer is
+the active dispatch), and the operator-configured
+`wsl_max_concurrent: Option<usize>` (so the UI can
+show the configured value or fall back to the
+bridge's own default of 4).
+
+### The CLI flag
+
+The server's binary and the `bicera serve`
+subcommand both accept:
+
+* `--wsl-project-path <WSL2 path>` (env `BICERA_WSL_PROJECT_PATH`)
+* `--wsl-max-concurrent <N>` (env `BICERA_WSL_MAX_CONCURRENT`)
+
+The server reads both, sets the matching env vars
+on its own process before `detect_backend()`
+constructs the bridge, and stores the values on
+`AppState` so `/api/host/status` can surface them.
+The full operator workflow is:
+
+```bash
+BICERA_WSL_PROJECT_PATH=/home/makubi/projects/bicera-rs \
+    bicera serve --bind :18080 --wsl-max-concurrent 8
+```
+
+or, equivalently:
+
+```bash
+bicera serve --bind :18080 \
+    --wsl-project-path /home/makubi/projects/bicera-rs \
+    --wsl-max-concurrent 8
+```
+
+### What v0.2.1 is *not*
+
+The per-Command audit log → Postgres wiring is
+write-through only. Read-through (e.g. an
+"audit log viewer" UI on top of `audit_log`) is
+out of scope. Batched bulk-insert (sending
+records in groups of N to amortise the per-call
+overhead) is also future work; v0.2.1 inserts
+one record at a time per round, which is fine
+for the typical 1-attacker × 1-defender match
+loop but doesn't scale to a 100 × 100 × 30
+swarm's worth of audit rows without bulk-insert.
+The bridge's `audit_buffer_cap` (10_000) is the
+back-pressure valve: when the swarm outpaces the
+drain, the oldest entries are dropped (with a
+`tracing::warn!`).
+
+Real VM reuse (per-worker VM pool) is the v0.3
+work; v0.2.1 only solves the dispatch concurrency,
+not the VM boot concurrency.
+

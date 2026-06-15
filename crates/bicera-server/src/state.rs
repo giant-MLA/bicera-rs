@@ -83,6 +83,24 @@ pub struct SwarmJob {
     /// and `GET /api/swarm/:id/pareto`. `None`
     /// until the first round completes.
     pub leaderboard: Option<Arc<Leaderboard>>,
+    /// v0.2: the runtime config this swarm was started
+    /// with. The server surfaces this on
+    /// `GET /api/swarm/:id/runtime-plan` so the
+    /// operator can see the pool size, the resource
+    /// budget, and the per-round stats without
+    /// inspecting the audit log. `None` for
+    /// swarms that were started before the v0.2
+    /// server-side state was added (or for jobs
+    /// restored from a checkpoint).
+    pub runtime_config: Option<bicera_runtime::RuntimeConfig>,
+    /// v0.2: the latest `PoolStats` from the most
+    /// recently completed round. `None` until the
+    /// first round's pool dispatch lands.
+    pub last_pool_stats: Option<bicera_runtime::PoolStats>,
+    /// v0.2: cumulative pool stats since the swarm
+    /// was started. The server reads this for the
+    /// `/api/swarm/:id/runtime-plan` payload.
+    pub cumulative_pool_stats: bicera_runtime::PoolStats,
 }
 
 /// Job status.
@@ -141,6 +159,15 @@ pub struct AppState {
     /// Surfaced via `GET /api/runtime/status`. Shared
     /// immutably (the config is set once at startup).
     pub runtime_config: Arc<bicera_runtime::RuntimeConfig>,
+    /// v0.2.1: host detection result. Computed once
+    /// at startup, served via
+    /// `GET /api/host/status`. The v0.2 pool +
+    /// the v0.2.1 `WslBridge` both consult this
+    /// (the bridge when it's the active backend;
+    /// the pool when it's not). The state holds
+    /// a copy so the API handlers don't have to
+    /// re-probe on every request.
+    pub host_info: bicera_runtime::HostInfo,
     /// Optional Postgres storage handle. When
     /// `Some`, the server writes per-agent leaderboard
     /// rows after every round and serves
@@ -149,6 +176,26 @@ pub struct AppState {
     /// read-through — v0.1 of the storage layer is
     /// write-through only).
     pub storage: Option<Arc<bicera_storage::Storage>>,
+    /// v0.2.1: the per-WslBridge inner concurrency cap
+    /// supplied by the operator (via `--wsl-max-concurrent`
+    /// or `BICERA_WSL_MAX_CONCURRENT`). The server
+    /// surfaces this on `/api/host/status` (so the
+    /// UI can show the configured value) and the
+    /// swarm coordinator's WslBridge reads the
+    /// matching env var at construction time. `None`
+    /// means "no operator override; use the WslBridge
+    /// default of 4".
+    pub wsl_max_concurrent: Option<usize>,
+    /// v0.3: the long-lived `WorkerPool` size
+    /// the operator set on the CLI / env
+    /// var. `None` means "use the v0.2
+    /// oneshot path" — every
+    /// `run_plans_concurrent` call boots a
+    /// fresh VM per plan. `Some(n)`
+    /// activates the v0.3 worker pool with
+    /// `n` workers prepared once and
+    /// reused across many calls.
+    pub worker_pool_size: Option<usize>,
 }
 
 impl AppState {
@@ -159,6 +206,8 @@ impl AppState {
             model_dir,
             ui_dir,
             bicera_runtime::RuntimeConfig::default(),
+            None,
+            None,
             None,
         )
     }
@@ -171,7 +220,7 @@ impl AppState {
         ui_dir: Option<PathBuf>,
         runtime_config: bicera_runtime::RuntimeConfig,
     ) -> Self {
-        Self::with_runtime_and_storage(model_dir, ui_dir, runtime_config, None)
+        Self::with_runtime_and_storage(model_dir, ui_dir, runtime_config, None, None, None)
     }
 
     /// Build a new state with an explicit runtime config
@@ -179,19 +228,44 @@ impl AppState {
     /// storage handle is `Arc`-shaped so the per-round
     /// callback can hold a clone without re-constructing
     /// the pool.
+    ///
+    /// v0.2.1: `wsl_max_concurrent` is the per-WslBridge
+    /// inner concurrency cap the operator set on the
+    /// CLI / env var. Stored on `AppState` so the
+    /// `/api/host/status` handler can report it; the
+    /// actual env-var injection for the WslBridge
+    /// happens in [`crate::run`] before this
+    /// constructor is called.
+    ///
+    /// v0.3: `worker_pool_size` is the long-lived
+    /// `WorkerPool` size the operator set on the CLI
+    /// / env var. The actual env-var injection for
+    /// the swarm coordinator happens in [`crate::run`]
+    /// before this constructor is called.
     pub fn with_runtime_and_storage(
         model_dir: PathBuf,
         ui_dir: Option<PathBuf>,
         runtime_config: bicera_runtime::RuntimeConfig,
         storage: Option<Arc<bicera_storage::Storage>>,
+        wsl_max_concurrent: Option<usize>,
+        worker_pool_size: Option<usize>,
     ) -> Self {
+        // Probe the host once at startup. The
+        // probe is cheap (a few stat calls +
+        // on Windows, a single `reg.exe` read)
+        // and side-effect-free; calling it
+        // per-request would be wasted work.
+        let host_info = bicera_runtime::detect_host();
         Self {
             jobs: Arc::new(Mutex::new(HashMap::new())),
             hub: EventHub::new(1024),
             model_dir,
             ui_dir,
             runtime_config: Arc::new(runtime_config),
+            host_info,
             storage,
+            wsl_max_concurrent,
+            worker_pool_size,
         }
     }
 

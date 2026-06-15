@@ -71,6 +71,8 @@
 pub mod backend;
 pub mod config;
 pub mod emitter;
+pub mod host;
+pub mod pool;
 pub mod probe;
 pub mod shell;
 pub mod threat;
@@ -111,13 +113,41 @@ pub mod wsl_bridge;
 /// pipeline.
 pub use backend::{
     BackendError, BackendKind, ContainerdBackend, FirecrackerBackend, GvisorBackend,
-    NoopBackend, RunOutcome, RuntimeBackend,
+    NoopBackend, ReusableBackend, RunOutcome, RuntimeBackend,
 };
-pub use config::{NetworkPolicy, ResourceLimits, RuntimeConfig, StoragePolicy};
+pub use config::{NetworkPolicy, ResourceBudget, ResourceLimits, RuntimeConfig, StoragePolicy};
 pub use emitter::{RuntimeEmitter, RuntimeError, RuntimeManifest, RuntimePlan};
+pub use host::{HostBackend, HostInfo, HostKind, KvmState, detect_host};
 pub use probe::probe_on_path;
+pub use pool::{PoolError, PoolOutcome, PoolStats, RuntimePool, WorkerPool};
 pub use shell::{Command, FORBIDDEN_FOR_RUN, is_safe_to_run, refused_tags, shell_for_trait, shell_quote};
 pub use threat::{ThreatModel, ThreatSeverity};
+// v0.2.1: `WslAuditRecord` is the per-`Command`
+// audit record the WslBridge writes to
+// `wsl-bridge-audit.jsonl` and also buffers
+// in memory for the server's per-round
+// callback to drain into Postgres
+// (`audit_log` table). The struct itself is
+// platform-independent (pure data, no
+// Windows-specific types) so it's re-exported
+// unconditionally — the swarm compiles on
+// every platform and needs the type to type
+// its `RoundSummary::audit_records` field.
+// The bridge that *populates* the record is
+// still Windows-gated in `wsl_bridge`.
+#[cfg(target_os = "windows")]
+pub use wsl_bridge::WslAuditRecord;
+// On non-Windows hosts the type isn't
+// defined (the WslBridge doesn't compile
+// there), but the swarm's
+// `RoundSummary.audit_records` field still
+// needs a type. The cleanest no-op:
+// re-export a unit type so the field
+// compiles. The actual data path on
+// non-Windows is empty (no bridge, no
+// records).
+#[cfg(not(target_os = "windows"))]
+pub type WslAuditRecord = ();
 
 // Phase 3.3: `detect_backend` is overridden on Windows
 // to return the WSL bridge. On every other platform it
@@ -136,3 +166,17 @@ pub fn detect_backend() -> Box<dyn RuntimeBackend> {
 }
 #[cfg(not(target_os = "windows"))]
 pub use backend::detect_backend;
+
+/// v0.2.1: the same auto-detection, but with a
+/// `BackendKind` returned alongside the trait
+/// object. Useful for telemetry + the server's
+/// `/api/host/status` payload. The `kind` is
+/// what the v0.1 `detect_backend()` actually
+/// picked — i.e. `BackendKind::NoopBackend` if
+/// none of the real binaries is on `$PATH` and
+/// the host isn't Windows.
+pub fn detect_backend_with_kind() -> (Box<dyn RuntimeBackend>, BackendKind) {
+    let b = detect_backend();
+    let kind = b.kind();
+    (b, kind)
+}
