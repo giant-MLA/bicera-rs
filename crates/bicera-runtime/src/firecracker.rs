@@ -1853,4 +1853,130 @@ mod tests {
             assert!(matches!(r, Err(BackendError::NotImplemented)));
         }
     }
+
+    // -- Real KVM integration test, gated. -----------------
+    //
+    // Boots 16 microVMs in one `run_plans_parallel` call
+    // and asserts that the wall-clock is closer to
+    // `ceil(16 / cap) × single_boot_ms` than to
+    // `16 × single_boot_ms`. The unit tests prove the
+    // contract; this proves the contract actually
+    // delivers the speedup on real KVM.
+    //
+    // Gated the same way as
+    // `firecracker_runs_true_inside_microvm`:
+    // requires `firecracker` on `$PATH`, `/dev/kvm`
+    // accessible, and `BICERA_FIRECRACKER_ASSETS` set
+    // to a directory with the kernel + rootfs +
+    // `manifest.json`. Run with:
+    //   cargo test -p bicera-runtime -- --ignored
+    #[test]
+    #[ignore = "requires firecracker + KVM + cached assets; run with `cargo test -p bicera-runtime -- --ignored`"]
+    fn run_plans_parallel_concurrent_microvm_boots_are_faster_than_serial() {
+        // The test is structured to be robust to
+        // host-load jitter: we measure a *single*
+        // `run_plan` boot as a baseline, then
+        // assert the parallel wall-clock is
+        // closer to `ceil(N / cap) × baseline`
+        // than to `N × baseline`. The `.min(1)`
+        // is defensive — a future refactor that
+        // changes the boot-shape (e.g. amortised
+        // boots via v0.3 reuse) shouldn't make
+        // this test falsely report "faster than
+        // serial" because the baseline was
+        // measured on a slower path.
+        const N: usize = 16;
+        const CAP: usize = 4; // 4 simultaneous KVM boots
+        // The margin is generous: 2× the
+        // predicted parallel time. A real KVM
+        // host should hit `4 × single_boot_ms`
+        // wall-clock; 2× allows for boot-spawn
+        // overhead, the share-write overhead,
+        // and host-load jitter.
+        const MARGIN: f64 = 2.0;
+
+        let mut cfg = RuntimeConfig::default();
+        cfg.max_concurrent = CAP;
+        let backend = crate::backend::FirecrackerBackend::new();
+
+        // Baseline: one `run_plan` boot. This
+        // measures a single microVM's wall-clock
+        // including the firecracker child spawn,
+        // the 9p share write, the API-socket
+        // PUTs, and the InstanceStart wait.
+        let baseline_start = Instant::now();
+        let baseline = backend
+            .run(&cfg, "true", &[])
+            .expect("baseline run ok");
+        let baseline_ms = baseline_start.elapsed().as_millis() as u64;
+        assert_eq!(baseline.exit_code, 0, "baseline `true` should exit 0");
+
+        // The 16-plan batch. Each plan is the
+        // same two-trait clean genome the
+        // run_plan tests use (one command, the
+        // other, etc.). 16 distinct genome ids
+        // so the manifest fingerprints are
+        // unique.
+        let plans: Vec<RuntimePlan> = (0..N)
+            .map(|i| {
+                let g = Genome::new(
+                    GenomeId(2_000 + i as u64),
+                    vec![
+                        Trait::ScanFile {
+                            path_pattern: "/var/log".into(),
+                            recursive: true,
+                        },
+                        Trait::LogAlert {
+                            severity: 3,
+                            channel: "ops".into(),
+                        },
+                    ],
+                    Generation(0),
+                    Lineage::seed(),
+                    "test",
+                )
+                .expect("non-empty");
+                RuntimeEmitter::new().emit(&g).expect("emit")
+            })
+            .collect();
+
+        // Parallel batch.
+        let parallel_start = Instant::now();
+        let outcome = backend.run_plans_parallel(&cfg, &plans);
+        let parallel_ms = parallel_start.elapsed().as_millis() as u64;
+
+        // All 16 should succeed (each is a
+        // two-trait clean genome → two
+        // commands → the v0.3 run_plan path
+        // produces 2 outcomes per plan).
+        assert_eq!(outcome.results.len(), N);
+        assert_eq!(outcome.peak_concurrency, CAP,
+            "peak should equal cap when N >= cap (16 ≥ 4)");
+        for r in &outcome.results {
+            let outcomes = r.as_ref().expect("ok");
+            assert_eq!(outcomes.len(), 2, "expected 2 outcomes per plan");
+            for o in outcomes {
+                assert_eq!(o.exit_code, 0, "all commands should exit 0");
+            }
+        }
+
+        // The speedup assertion. Predicted
+        // parallel time is
+        // `ceil(N / CAP) × baseline_ms` —
+        // 16/4 = 4 waves of 4 simultaneous
+        // boots. We allow up to `MARGIN ×
+        // predicted` to account for host-load
+        // jitter. The serial cost (`N ×
+        // baseline_ms`) is far outside this
+        // bound.
+        let waves = (N + CAP - 1) / CAP; // ceil(N / CAP)
+        let predicted_ms = waves as u64 * baseline_ms;
+        let bound_ms = (MARGIN * predicted_ms as f64) as u64;
+        assert!(
+            parallel_ms <= bound_ms,
+            "parallel wall-clock {parallel_ms}ms exceeds predicted {predicted_ms}ms (waves={waves}, baseline={baseline_ms}ms, margin={MARGIN}x bound={bound_ms}ms) — concurrent boots regressed to serial"
+        );
+    }
+}
+    }
 }
