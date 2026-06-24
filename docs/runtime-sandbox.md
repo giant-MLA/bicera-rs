@@ -510,17 +510,29 @@ realtime.
 
 ### What v0.2 is *not*
 
-Real concurrent Firecracker (one VM per worker,
-KVM-accelerated, all 100 boots in flight
-simultaneously) is the v0.3 work. The v0.1
-`run_plan` boots a single VM per plan call, and a
-100-worker pool with 100 single-VM boots is still
-100 sequential Firecracker boots. The pool's
-*structure* (bounded concurrency, order preservation,
-partial-failure tolerance) is what v0.2 ships; the
-*real concurrent VM boots* land when Firecracker
-supports a per-worker VM (the v0.3 `JoinSet`-style
-fast path).
+> **Updated for v0.4.** The first half of this
+> paragraph is no longer accurate. As of v0.4 the
+> Firecracker backend boots many microVMs in parallel
+> from a single `run_plans_parallel` call — see
+> `crates/bicera-runtime/src/firecracker.rs` and the
+> new `RuntimeBackend::run_plans_parallel` trait method.
+> The v0.3 *VM-reuse* work (keep N VMs alive across
+> many plans) is still pending; v0.4 boots a fresh
+> microVM per plan, but does so concurrently. The
+> v0.2-era concern that "a 100-worker pool with 100
+> single-VM boots is still 100 sequential Firecracker
+> boots" is replaced by: "100 plans in one
+> `run_plans_parallel` boots up to
+> `cfg.max_concurrent` VMs simultaneously, the
+> remainder queueing on a boot semaphore."
+
+Real **per-VM reuse** (one VM stays alive across many
+plan calls — the v0.3 `WorkerPool` fast path that
+pays the boot cost N times instead of N×M) is still
+the v0.3 work. The v0.1 `run_plan` boots a single VM
+per plan call. v0.4 keeps that shape but fans out
+across plans: N concurrent VM boots per round,
+bounded by `cfg.max_concurrent`.
 
 ## v0.2.1 — Host detection + concurrent WslBridge (Chapter 8)
 

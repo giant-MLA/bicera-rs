@@ -50,6 +50,8 @@ use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 // -- Constants ----------------------------------------------------------
@@ -999,6 +1001,194 @@ impl RuntimeBackend for crate::backend::FirecrackerBackend {
         let _ = fs::remove_dir_all(&workdir);
         Ok(outcomes)
     }
+
+    /// v0.4: run N [`RuntimePlan`]s in parallel, each
+    /// in its own microVM.
+    ///
+    /// The default impl (in `backend.rs`) just calls
+    /// `run_plan` sequentially. We override it here so
+    /// that a round of N plans boots N microVMs
+    /// concurrently — true parallel VM launches, gated
+    /// only by a semaphore that bounds the number of
+    /// **simultaneous** boot attempts to `cfg.max_concurrent`.
+    /// The contract:
+    ///
+    /// * **Order preservation.** The returned `Vec` is
+    ///   the same length as `plans` and indexed
+    ///   position-for-position. `results[i]` is the
+    ///   outcome for `plans[i]`, regardless of which
+    ///   VM finished first.
+    /// * **Partial-failure tolerance.** One plan
+    ///   returning `Err` does not abort the batch.
+    ///   The other VMs continue to their own outcomes
+    ///   (or their own errors).
+    /// * **Bounded resource use.** At any moment, at
+    ///   most `cfg.max_concurrent` VMs are *booting*
+    ///   (i.e. between the start of `run_plan` and the
+    ///   boot of the first guest command). A 1000-plan
+    ///   round with `max_concurrent = 8` will hold a
+    ///   working set of ~8 KVM slots + ~8 ×
+    ///   `cfg.limits.memory_mb` MB of RAM, not 1000.
+    ///   This is what makes the runtime safe to feed
+    ///   "100s of microVMs" at a host that doesn't
+    ///   have 100s of GB to spare.
+    /// * **Same per-VM contract.** Each plan still
+    ///   gets its own workdir, API socket, audit-log
+    ///   entry, and shutdown. The existing `run_plan`
+    ///   logic is reused unchanged — the parallel path
+    ///   is *only* a fan-out wrapper around it.
+    fn run_plans_parallel(
+        &self,
+        cfg: &RuntimeConfig,
+        plans: &[RuntimePlan],
+    ) -> Vec<Result<Vec<RunOutcome>, BackendError>> {
+        let n = plans.len();
+        // Empty batch: short-circuit. No thread, no
+        // boot semaphore, no allocation.
+        if n == 0 {
+            return Vec::new();
+        }
+        // Safety floor + no-network. We delegate to
+        // `run_plan` per thread so each thread repeats
+        // the check; this means a single failing check
+        // returns N errors of the same shape, but the
+        // cost is negligible (two `match`es per plan)
+        // and avoids a duplicate-copy of the floor
+        // logic.
+        if !cfg.meets_safety_floor() {
+            return (0..n)
+                .map(|_| {
+                    Err(BackendError::IncompatibleConfig(
+                        "config does not meet safety floor (see RuntimeConfig::meets_safety_floor)"
+                            .into(),
+                    ))
+                })
+                .collect();
+        }
+        if !matches!(cfg.network, NetworkPolicy::Disabled) {
+            return (0..n)
+                .map(|_| {
+                    Err(BackendError::IncompatibleConfig(format!(
+                        "firecracker microVM has no NIC; cfg.network = {:?} not supported",
+                        cfg.network
+                    )))
+                })
+                .collect();
+        }
+        // Boot semaphore. `cfg.max_concurrent` is the
+        // floor-1 cap on simultaneous boots. The
+        // `AtomicUsize` is the count of *currently
+        // booting* VMs; each thread `fetch_add`s to
+        // claim a slot, `fetch_sub`s when the slot is
+        // released. A thread that finds `>= cap`
+        // busy-waits with a short sleep until a slot
+        // frees up. The cap is also capped at `n` (no
+        // point having a semaphore of 100 when the
+        // batch is 3).
+        let cap = cfg.max_concurrent.max(1).min(n);
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        // Pre-allocate the result vec with one
+        // `None` slot per plan. Each worker fills
+        // exactly one slot. The final pass unwraps
+        // the `Option`s in input order, surfacing
+        // `Err` for any `None` left behind (the only
+        // way to land here is a worker panic
+        // mid-run). We hold the vec behind an `Arc`
+        // so each worker thread can take its own
+        // cheap reference — `Mutex<T>` isn't `Clone`
+        // by default, and wrapping each slot in its
+        // own `Arc` would force the same pattern at a
+        // finer grain. The `Arc<Vec<Mutex<_>>>` keeps
+        // the index → slot mapping intact (every
+        // worker that touches `slots[next_idx]` is
+        // touching the same mutex).
+        let slots: Arc<Vec<std::sync::Mutex<Option<Result<Vec<RunOutcome>, BackendError>>>>> =
+            Arc::new((0..n).map(|_| std::sync::Mutex::new(None)).collect());
+        // Parallel fan-out. `std::thread::scope` is
+        // the v0.2 pool's primitive too (see
+        // `pool.rs`); we reuse it here so a worker
+        // panic still tears down cleanly and we get
+        // the `Send + 'static`-without-borrow
+        // ergonomics. The thread count is
+        // `min(cap, n)`: more threads than boots in
+        // flight would just sleep on the semaphore.
+        let n_workers = cap;
+        std::thread::scope(|s| {
+            for worker_id in 0..n_workers {
+                // Each worker gets its own clone of the
+                // shared boot semaphore + the slots
+                // arc.
+                let in_flight = Arc::clone(&in_flight);
+                let slots = Arc::clone(&slots);
+                s.spawn(move || {
+                    let mut next_idx = worker_id;
+                    while next_idx < n {
+                        // Claim a boot slot. The loop
+                        // back-offs on contention so we
+                        // don't burn a CPU on a 1000-plan
+                        // / cap=8 batch.
+                        loop {
+                            let cur = in_flight.load(Ordering::Acquire);
+                            if cur < cap {
+                                if in_flight
+                                    .compare_exchange(
+                                        cur,
+                                        cur + 1,
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    )
+                                    .is_ok()
+                                {
+                                    break;
+                                }
+                                // Lost the race; retry.
+                                continue;
+                            }
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        // Run the plan. Each worker
+                        // thread sees its own `next_idx`
+                        // and increments by `n_workers`,
+                        // so the boot slots fill in
+                        // round-robin order: 0..cap get
+                        // the first wave, then 0..cap get
+                        // the second, etc. The order is
+                        // deterministic and the index →
+                        // slot mapping is preserved
+                        // because `slots[next_idx]` is
+                        // the worker's target.
+                        let res = self.run_plan(cfg, &plans[next_idx]);
+                        if let Ok(mut slot) = slots[next_idx].lock() {
+                            *slot = Some(res);
+                        }
+                        in_flight.fetch_sub(1, Ordering::Release);
+                        next_idx += n_workers;
+                    }
+                });
+            }
+        });
+        // Assemble. Walking `slots` in input order
+        // preserves the input → output index mapping.
+        // `Arc::as_ref` gives us a `&Vec<...>` so we
+        // can iterate without consuming the Arc
+        // (consuming would mean only the last worker
+        // could release the handle, and would also
+        // conflict with the worker's `Arc::clone`
+        // above if any worker outlived the assemble
+        // step — which `std::thread::scope` prevents,
+        // but the borrow checker doesn't know that).
+        slots
+            .as_ref()
+            .iter()
+            .map(|s| {
+                s.lock().ok().and_then(|mut g| g.take()).unwrap_or_else(|| {
+                    Err(BackendError::Spawn(
+                        "run_plans_parallel: worker panic (no outcome)".into(),
+                    ))
+                })
+            })
+            .collect()
+    }
 }
 
 /// Build a `RunOutcome` for a command that the host
@@ -1473,6 +1663,122 @@ mod tests {
                 assert!(msg.contains("safety floor"), "got: {msg}");
             }
             other => panic!("expected IncompatibleConfig, got {other:?}"),
+        }
+    }
+
+    // -- v0.4: run_plans_parallel contract tests --------
+
+    fn two_plan_batch() -> Vec<RuntimePlan> {
+        // Two distinct plans so the parallel path
+        // has actual work to fan out. Each plan has
+        // 2 commands (the two traits).
+        (0..2)
+            .map(|i| {
+                let g = Genome::new(
+                    GenomeId(200 + i),
+                    vec![
+                        Trait::ScanFile {
+                            path_pattern: "/var/log".into(),
+                            recursive: true,
+                        },
+                        Trait::LogAlert {
+                            severity: 3,
+                            channel: "ops".into(),
+                        },
+                    ],
+                    Generation(0),
+                    Lineage::seed(),
+                    "test",
+                )
+                .expect("non-empty");
+                RuntimeEmitter::new().emit(&g).expect("emit")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn run_plans_parallel_empty_batch_is_noop() {
+        // The contract: `plans.is_empty() → vec![]`.
+        // No thread is spawned, no boot semaphore,
+        // no asset discovery. This test runs on any
+        // host (no firecracker binary needed).
+        let backend: Box<dyn RuntimeBackend> =
+            Box::new(crate::backend::FirecrackerBackend::new());
+        let cfg = RuntimeConfig::default();
+        let res = backend.run_plans_parallel(&cfg, &[]);
+        assert!(res.is_empty());
+    }
+
+    #[test]
+    fn run_plans_parallel_unsafe_config_returns_n_errors() {
+        // A config that violates the safety floor
+        // returns N identical `IncompatibleConfig`
+        // errors, one per plan, with no VM boots
+        // attempted. The batch shape is preserved.
+        let mut cfg = RuntimeConfig::default();
+        cfg.audit_log = false; // violates the floor
+        let backend: Box<dyn RuntimeBackend> =
+            Box::new(crate::backend::FirecrackerBackend::new());
+        let plans = two_plan_batch();
+        let res = backend.run_plans_parallel(&cfg, &plans);
+        assert_eq!(res.len(), 2);
+        for r in &res {
+            match r {
+                Err(BackendError::IncompatibleConfig(msg)) => {
+                    assert!(msg.contains("safety floor"), "got: {msg}");
+                }
+                other => panic!("expected IncompatibleConfig, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn run_plans_parallel_loopback_network_returns_n_errors() {
+        // Same shape as the safety-floor case but
+        // the violation is `network = Loopback`.
+        // The Firecracker backend rejects both
+        // (the safety floor covers the network
+        // check too).
+        let mut cfg = RuntimeConfig::default();
+        cfg.network = NetworkPolicy::Loopback;
+        let backend: Box<dyn RuntimeBackend> =
+            Box::new(crate::backend::FirecrackerBackend::new());
+        let plans = two_plan_batch();
+        let res = backend.run_plans_parallel(&cfg, &plans);
+        assert_eq!(res.len(), 2);
+        for r in &res {
+            assert!(matches!(r, Err(BackendError::IncompatibleConfig(_))));
+        }
+    }
+
+    #[test]
+    fn run_plans_parallel_default_trait_impl_falls_back_sequentially() {
+        // Sanity check on the trait design: a
+        // backend that does *not* override
+        // `run_plans_parallel` gets the sequential
+        // default. We use `NoopBackend` here (it
+        // doesn't override) and verify it iterates
+        // the input plans in order — i.e. the
+        // default is a `for` over `run_plan`, not
+        // a parallel fan-out.
+        //
+        // This guards against a future contributor
+        // accidentally making the default impl
+        // parallel (which would silently break
+        // backends that depend on serial execution,
+        // e.g. ones that share an underlying
+        // resource like the WslBridge's persistent
+        // wsl.exe process).
+        let backend: Box<dyn RuntimeBackend> = Box::new(crate::backend::NoopBackend);
+        let plans = two_plan_batch();
+        let res = backend.run_plans_parallel(&RuntimeConfig::default(), &plans);
+        assert_eq!(res.len(), 2);
+        for r in &res {
+            // `NoopBackend::run` returns
+            // `NotImplemented`, so the default
+            // `run_plans_parallel` surfaces that on
+            // the first command of each plan.
+            assert!(matches!(r, Err(BackendError::NotImplemented)));
         }
     }
 }

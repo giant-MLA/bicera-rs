@@ -124,6 +124,42 @@ pub trait RuntimeBackend: Send + Sync {
     fn take_audit_records(&self) -> Vec<crate::WslAuditRecord> {
         Vec::new()
     }
+    /// v0.4: run a batch of [`RuntimePlan`]s with true
+    /// parallel VM boots. The default implementation
+    /// calls [`Self::run_plan`] sequentially — backends
+    /// that can boot many VMs in parallel from one call
+    /// (Firecracker: N independent `firecracker` child
+    /// processes with their own API sockets) override
+    /// this. The returned `Vec` has one entry per input
+    /// plan, in input order. Per-plan failures land in
+    /// the returned `Vec<Result<Vec<RunOutcome>,
+    /// BackendError>>`; the batch never aborts mid-flight.
+    ///
+    /// The default impl's contract matches the trait's
+    /// earlier `run_plan` contract: a per-plan error
+    /// is reported as that slot's `Err`, the rest of the
+    /// batch still runs. Backends that override this
+    /// honour the same partial-failure semantics.
+    ///
+    /// **Why the trait method, not just a
+    /// `RuntimePool` change:** backends know their own
+    /// resource ceiling (e.g. Firecracker wants to
+    /// cap *simultaneous* boot attempts so a 1000-plan
+    /// round doesn't try to spawn 1000 KVM processes at
+    /// once). Putting the parallel loop on the backend
+    /// keeps that knowledge inside the backend; the pool
+    /// stays a thin dispatcher.
+    fn run_plans_parallel(
+        &self,
+        cfg: &RuntimeConfig,
+        plans: &[RuntimePlan],
+    ) -> Vec<Result<Vec<RunOutcome>, BackendError>> {
+        let mut out = Vec::with_capacity(plans.len());
+        for plan in plans {
+            out.push(self.run_plan(cfg, plan));
+        }
+        out
+    }
 }
 
 /// v0.3: a backend that can hold a long-lived
@@ -299,9 +335,7 @@ impl Default for GvisorBackend {
 /// field itself stays private so the public
 /// surface doesn't grow a redundant getter.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) fn gvisor_explicit_path(
-    b: &GvisorBackend,
-) -> Option<&std::path::Path> {
+pub(crate) fn gvisor_explicit_path(b: &GvisorBackend) -> Option<&std::path::Path> {
     b.explicit_path.as_deref()
 }
 
@@ -391,9 +425,7 @@ impl Default for ContainerdBackend {
 /// `containerd` module (which is itself
 /// `#[cfg(target_os = "linux")]`).
 #[cfg(target_os = "linux")]
-pub(crate) fn containerd_explicit_path(
-    b: &ContainerdBackend,
-) -> Option<&std::path::Path> {
+pub(crate) fn containerd_explicit_path(b: &ContainerdBackend) -> Option<&std::path::Path> {
     b.explicit_path.as_deref()
 }
 
@@ -520,6 +552,105 @@ mod tests {
         assert!(b.take_audit_records().is_empty());
     }
 
+    // -- v0.4: default `run_plans_parallel` ---------
+
+    /// A test-only backend that records the order in
+    /// which `run_plan` was called. Used to verify the
+    /// default `run_plans_parallel` impl iterates
+    /// `run_plan` × N in input order, and to verify
+    /// the per-plan error path is preserved.
+    struct SeqOrderBackend {
+        order: Arc<AtomicUsize>,
+    }
+    impl RuntimeBackend for SeqOrderBackend {
+        fn kind(&self) -> BackendKind {
+            BackendKind::Firecracker
+        }
+        fn check_available(&self, _cfg: &RuntimeConfig) -> Result<(), BackendError> {
+            Ok(())
+        }
+        fn run(&self, _cfg: &RuntimeConfig, _cmd: &str, _args: &[&str]) -> Result<RunOutcome, BackendError> {
+            Ok(RunOutcome {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                duration_ms: 0,
+                hit_resource_cap: false,
+            })
+        }
+        fn run_plan(&self, _cfg: &RuntimeConfig, plan: &RuntimePlan) -> Result<Vec<RunOutcome>, BackendError> {
+            let n = self.order.fetch_add(1, Ordering::SeqCst);
+            // The first plan is the one we'd want to fail
+            // if the test wants a partial-failure batch.
+            // For the default-impl test we just need
+            // one outcome per command.
+            Ok((0..plan.commands.len())
+                .map(|i| RunOutcome {
+                    exit_code: i as i32 + n as i32 * 1000,
+                    stdout: format!("plan {n} cmd {i}"),
+                    stderr: String::new(),
+                    duration_ms: 0,
+                    hit_resource_cap: false,
+                })
+                .collect())
+        }
+    }
+
+    fn emit_plan(id_seed: u64) -> RuntimePlan {
+        let g = Genome::new(
+            bicera_core::GenomeId(id_seed),
+            vec![
+                Trait::ScanFile {
+                    path_pattern: "/var/log".into(),
+                    recursive: true,
+                },
+                Trait::LogAlert {
+                    severity: 3,
+                    channel: "ops".into(),
+                },
+            ],
+            Generation(0),
+            Lineage::seed(),
+            "test",
+        )
+        .expect("non-empty");
+        RuntimeEmitter::new().emit(&g).expect("emit")
+    }
+
+    #[test]
+    fn run_plans_parallel_default_iterates_in_input_order() {
+        // The default impl calls `run_plan` once per
+        // input plan in input order. The returned
+        // `Vec<Result<Vec<RunOutcome>, _>>` has one
+        // entry per input, and each Ok entry contains
+        // the per-command outcomes in plan order.
+        let order = Arc::new(AtomicUsize::new(0));
+        let backend = SeqOrderBackend { order: order.clone() };
+        let plans: Vec<RuntimePlan> = (0..4).map(|i| emit_plan(i as u64 + 1)).collect();
+        let results = backend.run_plans_parallel(&RuntimeConfig::default(), &plans);
+        assert_eq!(results.len(), 4);
+        // Each plan has 2 commands (the two traits).
+        for (i, r) in results.iter().enumerate() {
+            let outcomes = r.as_ref().expect("ok");
+            assert_eq!(outcomes.len(), 2, "plan {i} expected 2 outcomes");
+            // First command's exit_code is `i * 1000`,
+            // second is `i * 1000 + 1`.
+            assert_eq!(outcomes[0].exit_code, i as i32 * 1000);
+            assert_eq!(outcomes[1].exit_code, i as i32 * 1000 + 1);
+        }
+        // The backend saw plans 0..4 in order.
+        assert_eq!(order.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn run_plans_parallel_default_empty_input_is_noop() {
+        let backend = SeqOrderBackend {
+            order: Arc::new(AtomicUsize::new(0)),
+        };
+        let results = backend.run_plans_parallel(&RuntimeConfig::default(), &[]);
+        assert!(results.is_empty());
+    }
+
     // -- v0.3: ReusableBackend subtrait ------
 
     /// A test-only backend that counts
@@ -590,7 +721,7 @@ mod tests {
             fn run(
                 &self,
                 _cfg: &RuntimeConfig,
-                _program: &str,
+                _command: &str,
                 _args: &[&str],
             ) -> Result<RunOutcome, BackendError> {
                 Err(BackendError::NotImplemented)

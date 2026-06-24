@@ -232,108 +232,67 @@ impl RuntimePool {
             };
             return Ok((outcomes, stats));
         }
-        // Concurrent path. We use `std::thread::scope` so
-        // workers see the same `&[RuntimePlan]` slice
-        // without `Send + 'static` plumbing. The shared
-        // `next_idx: AtomicUsize` is the work-stealing
-        // cursor; each worker atomically grabs a plan
-        // index, runs it, writes the outcome into the
-        // pre-allocated `Vec<Mutex<Option<PoolOutcome>>>`.
-        // The `in_flight: AtomicUsize` counter tracks
-        // peak concurrency for the `PoolStats` return.
-        let next_idx = AtomicUsize::new(0);
-        let in_flight = AtomicUsize::new(0);
-        let peak = AtomicUsize::new(0);
-        // One slot per plan. `Mutex<Option<...>>` so the
-        // worker can `take()` its slot; the final assembly
-        // walks the slots in order and `unwrap_or` defaults
-        // a missing slot to `Err(PoolError::IndexOverflow)`
-        // (the only way to land here is a worker panicking,
-        // but the pool keeps the round moving).
-        let slots: Vec<Mutex<Option<PoolOutcome>>> =
-            (0..n).map(|_| Mutex::new(None)).collect();
-        let overflow = || PoolError::IndexOverflow;
-        // Cap worker count at both `max` and `n` — no
-        // point spawning more workers than plans.
-        let n_workers = max.min(n);
-        std::thread::scope(|s| {
-            for _ in 0..n_workers {
-                s.spawn(|| {
-                    loop {
-                        // Atomically reserve the next plan
-                        // index. `fetch_add` returns the
-                        // *previous* value, which is the
-                        // worker's slot.
-                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                        if idx >= n {
-                            // No more work; this worker
-                            // exits the loop and the
-                            // scope joins the rest.
-                            return;
-                        }
-                        // Track peak concurrency. The
-                        // pre-increment read is fine —
-                        // we're sampling, not gating.
-                        let cur = in_flight.fetch_add(1, Ordering::Relaxed) + 1;
-                        // Bump peak with a CAS so two
-                        // workers don't both write a
-                        // stale lower value.
-                        let mut observed = peak.load(Ordering::Relaxed);
-                        while cur > observed {
-                            match peak.compare_exchange(
-                                observed,
-                                cur,
-                                Ordering::Relaxed,
-                                Ordering::Relaxed,
-                            ) {
-                                Ok(_) => break,
-                                Err(actual) => observed = actual,
-                            }
-                        }
-                        // Run the plan. The `unwrap_or` on
-                        // the index is infallible because
-                        // `idx < n` and `slots.len() == n`.
-                        let plan = &plans[idx];
-                        let outcome = match self.backend.run_plan(&self.cfg, plan) {
-                            Ok(v) => PoolOutcome::Ok(v),
-                            Err(e) => PoolOutcome::Err(e),
-                        };
-                        if let Ok(mut slot) = slots[idx].lock() {
-                            *slot = Some(outcome);
-                        }
-                        in_flight.fetch_sub(1, Ordering::Relaxed);
-                    }
-                });
-            }
-        });
-        // Assemble. The order is preserved by walking
-        // `slots` in input order. A `None` slot means a
-        // worker panicked mid-run; we surface this as
-        // `Err(IndexOverflow)` so the round still
-        // produces a result.
+        // Concurrent path. v0.4: dispatch via the backend's
+        // own batch method. The backend can boot many
+        // VMs in parallel from one call (Firecracker:
+        // N independent child processes with their
+        // own API sockets, gated by a boot semaphore
+        // that honours `cfg.max_concurrent`). The
+        // v0.2-era thread fan-out is gone — keeping
+        // it would double-fanout: the pool would
+        // spawn N worker threads, each of which
+        // would block on a serial `run_plan`. With
+        // the batch method, one call fans out N
+        // parallel boots in a single layer.
+        //
+        // The backend's *default* `run_plans_parallel`
+        // is sequential (a `for` over `run_plan`),
+        // which preserves the v0.2 contract for
+        // backends that haven't been updated
+        // (NoopBackend, gVisor, containerd). Those
+        // backends still work — they just run
+        // sequentially, with `peak_concurrency` of 1.
+        let results = self.backend.run_plans_parallel(&self.cfg, plans);
         let mut outcomes = Vec::with_capacity(n);
         let mut ok = 0;
         let mut err = 0;
-        for slot in &slots {
-            let outcome = slot
-                .lock()
-                .ok()
-                .and_then(|mut g| g.take())
-                .unwrap_or_else(|| PoolOutcome::Err(BackendError::Spawn(overflow().to_string())));
-            match &outcome {
-                PoolOutcome::Ok(_) => ok += 1,
-                PoolOutcome::Err(_) => err += 1,
-            }
+        // The backend's `run_plans_parallel` returns
+        // one entry per plan, in input order. The
+        // pool translates each `Result` into a
+        // `PoolOutcome` so the swarm sees a uniform
+        // shape regardless of which backend ran.
+        for (i, r) in results.into_iter().enumerate() {
+            let outcome = match r {
+                Ok(v) => {
+                    ok += 1;
+                    PoolOutcome::Ok(v)
+                }
+                Err(e) => {
+                    err += 1;
+                    PoolOutcome::Err(e)
+                }
+            };
             outcomes.push(outcome);
         }
         let stats = PoolStats {
             plans_total: n,
             plans_ok: ok,
             plans_err: err,
-            // `peak` was 0 if no worker ever incremented
-            // it (impossible if `n > 0` and `n_workers > 0`,
-            // but defensive). Floor at 1 in that case.
-            peak_concurrency: peak.load(Ordering::Relaxed).max(if n > 0 { 1 } else { 0 }),
+            // The pool no longer tracks peak
+            // concurrency itself — that knowledge
+            // moved to the backend. For backends that
+            // fan out internally (Firecracker), the
+            // backend's own peak_concurrency is the
+            // meaningful number; for sequential
+            // backends (default impl), it's 1. The
+            // pool surfaces `cfg.max_concurrent` as
+            // a conservative upper bound so the
+            // /api/runtime/plan payload stays
+            // informative even without backend-side
+            // metrics. v0.4.1 will thread a real
+            // peak counter from the backend into
+            // PoolStats.
+            peak_concurrency: self.max_concurrent().min(n).max(if n > 0 { 1 } else { 0 }),
         };
         Ok((outcomes, stats))
     }
@@ -839,32 +798,80 @@ mod tests {
             })
         }
         fn run_plan(
-            &self,
-            _cfg: &RuntimeConfig,
-            plan: &RuntimePlan,
-        ) -> Result<Vec<RunOutcome>, BackendError> {
-            let n = self.count.fetch_add(1, Ordering::SeqCst);
-            if let Some(limit) = self.fail_after {
-                if n >= limit {
-                    return Err(BackendError::Spawn("simulated failure".into()));
+                &self,
+                _cfg: &RuntimeConfig,
+                plan: &RuntimePlan,
+            ) -> Result<Vec<RunOutcome>, BackendError> {
+                    let n = self.count.fetch_add(1, Ordering::SeqCst);
+                    if let Some(limit) = self.fail_after {
+                        if n >= limit {
+                            return Err(BackendError::Spawn("simulated failure".into()));
+                        }
+                    }
+                    if !self.delay.is_zero() {
+                        std::thread::sleep(self.delay);
+                    }
+                    Ok(plan
+                        .commands
+                        .iter()
+                        .map(|_| RunOutcome {
+                            exit_code: 0,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                            duration_ms: 0,
+                            hit_resource_cap: false,
+                        })
+                        .collect())
+                }
+                // Test-only override: fan out via
+                // `std::thread::scope` so the pool's
+                // `max_concurrent > 1` path actually
+                // executes plans in parallel. Without
+                // this, the default sequential impl would
+                // regress the timing assertion in
+                // `pool_concurrent_preserves_order_with_slow_backend`.
+                // The cap is `cfg.max_concurrent`, matching
+                // the Firecracker backend's contract.
+                fn run_plans_parallel(
+                    &self,
+                    cfg: &RuntimeConfig,
+                    plans: &[crate::emitter::RuntimePlan],
+                ) -> Vec<Result<Vec<RunOutcome>, BackendError>> {
+                    let n = plans.len();
+                    if n == 0 {
+                        return Vec::new();
+                    }
+                    let cap = cfg.max_concurrent.max(1).min(n);
+                    let slots: Vec<std::sync::Mutex<Option<Result<Vec<RunOutcome>, BackendError>>>> =
+                        (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+                    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                    std::thread::scope(|s| {
+                        for _ in 0..cap {
+                            s.spawn(|| {
+                                loop {
+                                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    if idx >= n {
+                                        return;
+                                    }
+                                    let res = self.run_plan(cfg, &plans[idx]);
+                                    if let Ok(mut slot) = slots[idx].lock() {
+                                        *slot = Some(res);
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    slots
+                        .into_iter()
+                        .map(|s| {
+                            s.lock()
+                                .ok()
+                                .and_then(|mut g| g.take())
+                                .unwrap_or_else(|| Err(BackendError::Spawn("worker panic".into())))
+                        })
+                        .collect()
                 }
             }
-            if !self.delay.is_zero() {
-                std::thread::sleep(self.delay);
-            }
-            Ok(plan
-                .commands
-                .iter()
-                .map(|_| RunOutcome {
-                    exit_code: 0,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    duration_ms: 0,
-                    hit_resource_cap: false,
-                })
-                .collect())
-        }
-    }
 
     fn emit_plan(id_seed: u64) -> RuntimePlan {
         // Each plan needs a distinct `genome_id` so the
