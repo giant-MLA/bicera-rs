@@ -1041,12 +1041,16 @@ impl RuntimeBackend for crate::backend::FirecrackerBackend {
         &self,
         cfg: &RuntimeConfig,
         plans: &[RuntimePlan],
-    ) -> Vec<Result<Vec<RunOutcome>, BackendError>> {
+    ) -> RunPlansOutcome {
         let n = plans.len();
         // Empty batch: short-circuit. No thread, no
-        // boot semaphore, no allocation.
+        // boot semaphore, no allocation. Peak is 0 —
+        // no work was attempted.
         if n == 0 {
-            return Vec::new();
+            return RunPlansOutcome {
+                results: Vec::new(),
+                peak_concurrency: 0,
+            };
         }
         // Safety floor + no-network. We delegate to
         // `run_plan` per thread so each thread repeats
@@ -1054,39 +1058,57 @@ impl RuntimeBackend for crate::backend::FirecrackerBackend {
         // returns N errors of the same shape, but the
         // cost is negligible (two `match`es per plan)
         // and avoids a duplicate-copy of the floor
-        // logic.
+        // logic. Peak is 0 in both cases — we refused
+        // to boot any VMs.
         if !cfg.meets_safety_floor() {
-            return (0..n)
-                .map(|_| {
-                    Err(BackendError::IncompatibleConfig(
-                        "config does not meet safety floor (see RuntimeConfig::meets_safety_floor)"
-                            .into(),
-                    ))
-                })
-                .collect();
+            return RunPlansOutcome {
+                results: (0..n)
+                    .map(|_| {
+                        Err(BackendError::IncompatibleConfig(
+                            "config does not meet safety floor (see RuntimeConfig::meets_safety_floor)"
+                                .into(),
+                        ))
+                    })
+                    .collect(),
+                peak_concurrency: 0,
+            };
         }
         if !matches!(cfg.network, NetworkPolicy::Disabled) {
-            return (0..n)
-                .map(|_| {
-                    Err(BackendError::IncompatibleConfig(format!(
-                        "firecracker microVM has no NIC; cfg.network = {:?} not supported",
-                        cfg.network
-                    )))
-                })
-                .collect();
+            return RunPlansOutcome {
+                results: (0..n)
+                    .map(|_| {
+                        Err(BackendError::IncompatibleConfig(format!(
+                            "firecracker microVM has no NIC; cfg.network = {:?} not supported",
+                            cfg.network
+                        )))
+                    })
+                    .collect(),
+                peak_concurrency: 0,
+            };
         }
-        // Boot semaphore. `cfg.max_concurrent` is the
-        // floor-1 cap on simultaneous boots. The
-        // `AtomicUsize` is the count of *currently
-        // booting* VMs; each thread `fetch_add`s to
-        // claim a slot, `fetch_sub`s when the slot is
-        // released. A thread that finds `>= cap`
-        // busy-waits with a short sleep until a slot
-        // frees up. The cap is also capped at `n` (no
-        // point having a semaphore of 100 when the
-        // batch is 3).
+        // Boot semaphore + peak tracker. `cfg.max_concurrent`
+        // is the floor-1 cap on simultaneous boots.
+        // The `in_flight` AtomicUsize is the count of
+        // *currently booting* VMs; each thread
+        // `fetch_add`s to claim a slot, `fetch_sub`s
+        // when the slot is released. A thread that
+        // finds `>= cap` busy-waits with a short sleep
+        // until a slot frees up. The cap is also
+        // capped at `n` (no point having a semaphore
+        // of 100 when the batch is 3).
+        //
+        // The `peak` AtomicUsize is the high-water
+        // mark of `in_flight` over the lifetime of
+        // this batch. Each worker that claims a slot
+        // does a CAS loop to bump it if the new
+        // `in_flight` value is greater than the
+        // current observed peak. The v0.2 pool used
+        // the same pattern; v0.4 lifts it from the
+        // pool to the backend because the pool no
+        // longer owns the dispatch.
         let cap = cfg.max_concurrent.max(1).min(n);
         let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
         // Pre-allocate the result vec with one
         // `None` slot per plan. Each worker fills
         // exactly one slot. The final pass unwraps
@@ -1116,9 +1138,10 @@ impl RuntimeBackend for crate::backend::FirecrackerBackend {
         std::thread::scope(|s| {
             for worker_id in 0..n_workers {
                 // Each worker gets its own clone of the
-                // shared boot semaphore + the slots
-                // arc.
+                // shared boot semaphore + the peak
+                // tracker + the slots arc.
                 let in_flight = Arc::clone(&in_flight);
+                let peak = Arc::clone(&peak);
                 let slots = Arc::clone(&slots);
                 s.spawn(move || {
                     let mut next_idx = worker_id;
@@ -1127,24 +1150,50 @@ impl RuntimeBackend for crate::backend::FirecrackerBackend {
                         // back-offs on contention so we
                         // don't burn a CPU on a 1000-plan
                         // / cap=8 batch.
+                        let cur;
                         loop {
-                            let cur = in_flight.load(Ordering::Acquire);
-                            if cur < cap {
+                            let observed = in_flight.load(Ordering::Acquire);
+                            if observed < cap {
                                 if in_flight
                                     .compare_exchange(
-                                        cur,
-                                        cur + 1,
+                                        observed,
+                                        observed + 1,
                                         Ordering::AcqRel,
                                         Ordering::Acquire,
                                     )
                                     .is_ok()
                                 {
+                                    cur = observed + 1;
                                     break;
                                 }
                                 // Lost the race; retry.
                                 continue;
                             }
                             std::thread::sleep(Duration::from_millis(2));
+                        }
+                        // Bump peak with a CAS loop so
+                        // two workers don't both write a
+                        // stale lower value. The new
+                        // peak candidate is `cur` (the
+                        // post-increment value of
+                        // `in_flight`); the observed
+                        // peak is the current value of
+                        // `peak`. If `cur > observed`,
+                        // try to install it. Retry on
+                        // a CAS miss (a peer installed
+                        // a higher value in the
+                        // meantime).
+                        let mut observed = peak.load(Ordering::Acquire);
+                        while cur > observed {
+                            match peak.compare_exchange(
+                                observed,
+                                cur,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            ) {
+                                Ok(_) => break,
+                                Err(actual) => observed = actual,
+                            }
                         }
                         // Run the plan. Each worker
                         // thread sees its own `next_idx`
@@ -1177,7 +1226,7 @@ impl RuntimeBackend for crate::backend::FirecrackerBackend {
         // above if any worker outlived the assemble
         // step — which `std::thread::scope` prevents,
         // but the borrow checker doesn't know that).
-        slots
+        let results: Vec<Result<Vec<RunOutcome>, BackendError>> = slots
             .as_ref()
             .iter()
             .map(|s| {
@@ -1187,7 +1236,19 @@ impl RuntimeBackend for crate::backend::FirecrackerBackend {
                     ))
                 })
             })
-            .collect()
+            .collect();
+        // The observed peak is the high-water mark of
+        // simultaneous boot attempts. The `max(1)`
+        // floor is defensive: every worker that ran a
+        // plan went through `in_flight.fetch_add(1)`,
+        // so `peak >= 1` whenever `n > 0`. The floor
+        // makes the contract explicit if a future
+        // refactor breaks the invariant.
+        let peak_concurrency = peak.load(Ordering::Acquire).max(1);
+        RunPlansOutcome {
+            results,
+            peak_concurrency,
+        }
     }
 }
 
@@ -1698,15 +1759,18 @@ mod tests {
 
     #[test]
     fn run_plans_parallel_empty_batch_is_noop() {
-        // The contract: `plans.is_empty() → vec![]`.
-        // No thread is spawned, no boot semaphore,
-        // no asset discovery. This test runs on any
-        // host (no firecracker binary needed).
+        // The contract: `plans.is_empty() →
+        // RunPlansOutcome { results: vec![],
+        // peak_concurrency: 0 }`. No thread is
+        // spawned, no boot semaphore, no asset
+        // discovery. This test runs on any host (no
+        // firecracker binary needed).
         let backend: Box<dyn RuntimeBackend> =
             Box::new(crate::backend::FirecrackerBackend::new());
         let cfg = RuntimeConfig::default();
         let res = backend.run_plans_parallel(&cfg, &[]);
-        assert!(res.is_empty());
+        assert!(res.results.is_empty());
+        assert_eq!(res.peak_concurrency, 0);
     }
 
     #[test]
@@ -1715,14 +1779,17 @@ mod tests {
         // returns N identical `IncompatibleConfig`
         // errors, one per plan, with no VM boots
         // attempted. The batch shape is preserved.
+        // `peak_concurrency` is 0 — we refused to
+        // boot any VMs, so no peak was observed.
         let mut cfg = RuntimeConfig::default();
         cfg.audit_log = false; // violates the floor
         let backend: Box<dyn RuntimeBackend> =
             Box::new(crate::backend::FirecrackerBackend::new());
         let plans = two_plan_batch();
         let res = backend.run_plans_parallel(&cfg, &plans);
-        assert_eq!(res.len(), 2);
-        for r in &res {
+        assert_eq!(res.results.len(), 2);
+        assert_eq!(res.peak_concurrency, 0);
+        for r in &res.results {
             match r {
                 Err(BackendError::IncompatibleConfig(msg)) => {
                     assert!(msg.contains("safety floor"), "got: {msg}");
@@ -1738,15 +1805,17 @@ mod tests {
         // the violation is `network = Loopback`.
         // The Firecracker backend rejects both
         // (the safety floor covers the network
-        // check too).
+        // check too). `peak_concurrency` is 0 —
+        // we refused to boot any VMs.
         let mut cfg = RuntimeConfig::default();
         cfg.network = NetworkPolicy::Loopback;
         let backend: Box<dyn RuntimeBackend> =
             Box::new(crate::backend::FirecrackerBackend::new());
         let plans = two_plan_batch();
         let res = backend.run_plans_parallel(&cfg, &plans);
-        assert_eq!(res.len(), 2);
-        for r in &res {
+        assert_eq!(res.results.len(), 2);
+        assert_eq!(res.peak_concurrency, 0);
+        for r in &res.results {
             assert!(matches!(r, Err(BackendError::IncompatibleConfig(_))));
         }
     }
@@ -1760,7 +1829,9 @@ mod tests {
         // doesn't override) and verify it iterates
         // the input plans in order — i.e. the
         // default is a `for` over `run_plan`, not
-        // a parallel fan-out.
+        // a parallel fan-out. The default reports
+        // `peak_concurrency = 1` because each plan
+        // runs sequentially in the calling thread.
         //
         // This guards against a future contributor
         // accidentally making the default impl
@@ -1772,8 +1843,9 @@ mod tests {
         let backend: Box<dyn RuntimeBackend> = Box::new(crate::backend::NoopBackend);
         let plans = two_plan_batch();
         let res = backend.run_plans_parallel(&RuntimeConfig::default(), &plans);
-        assert_eq!(res.len(), 2);
-        for r in &res {
+        assert_eq!(res.results.len(), 2);
+        assert_eq!(res.peak_concurrency, 1);
+        for r in &res.results {
             // `NoopBackend::run` returns
             // `NotImplemented`, so the default
             // `run_plans_parallel` surfaces that on

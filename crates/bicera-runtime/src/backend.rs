@@ -130,10 +130,20 @@ pub trait RuntimeBackend: Send + Sync {
     /// that can boot many VMs in parallel from one call
     /// (Firecracker: N independent `firecracker` child
     /// processes with their own API sockets) override
-    /// this. The returned `Vec` has one entry per input
-    /// plan, in input order. Per-plan failures land in
-    /// the returned `Vec<Result<Vec<RunOutcome>,
-    /// BackendError>>`; the batch never aborts mid-flight.
+    /// this.
+    ///
+    /// The returned [`RunPlansOutcome`] carries:
+    /// * `results` — one entry per input plan, in input
+    ///   order. Per-plan failures land as `Err`; the
+    ///   batch never aborts mid-flight.
+    /// * `peak_concurrency` — the high-water mark of
+    ///   simultaneous boot attempts. The default impl
+    ///   reports `1` for non-empty batches and `0` for
+    ///   empty ones (sequential execution). Backends
+    ///   that override this with real parallel boots
+    ///   report the high-water mark of their boot
+    ///   semaphore — see Firecracker v0.4 for the
+    ///   reference implementation.
     ///
     /// The default impl's contract matches the trait's
     /// earlier `run_plan` contract: a per-plan error
@@ -153,12 +163,19 @@ pub trait RuntimeBackend: Send + Sync {
         &self,
         cfg: &RuntimeConfig,
         plans: &[RuntimePlan],
-    ) -> Vec<Result<Vec<RunOutcome>, BackendError>> {
-        let mut out = Vec::with_capacity(plans.len());
+    ) -> RunPlansOutcome {
+        let mut results = Vec::with_capacity(plans.len());
         for plan in plans {
-            out.push(self.run_plan(cfg, plan));
+            results.push(self.run_plan(cfg, plan));
         }
-        out
+        // Sequential default: peak is 1 if we did any
+        // work, 0 otherwise. Backends that override
+        // return a measured value.
+        let peak_concurrency = if plans.is_empty() { 0 } else { 1 };
+        RunPlansOutcome {
+            results,
+            peak_concurrency,
+        }
     }
 }
 
@@ -231,6 +248,43 @@ pub struct RunOutcome {
     /// Whether the run hit a resource cap (memory,
     /// wall-clock, pids, fds).
     pub hit_resource_cap: bool,
+}
+
+/// v0.4.1: the result of a [`RuntimeBackend::run_plans_parallel`]
+/// batch. The struct carries both the per-plan outcomes
+/// (one entry per input plan, in input order) and a
+/// measured peak-concurrency number so the pool can
+/// surface a real metric on [`crate::pool::PoolStats`]
+/// instead of an upper bound.
+///
+/// **Why a struct, not a tuple.** The default impl's
+/// peak is `1` for a non-empty batch (sequential
+/// execution). Backends with real parallel boots
+/// (Firecracker v0.4) report the high-water mark of
+/// their boot semaphore — for a 100-plan round with
+/// `cfg.max_concurrent = 8`, the peak is `8`, not
+/// `100`. A tuple return would force the pool to
+/// deconstruct it; the named-field struct keeps the
+/// call sites self-documenting and the
+/// `Default`-implementation story clean.
+#[derive(Clone, Debug)]
+pub struct RunPlansOutcome {
+    /// One entry per input plan, in input order.
+    /// `results.len() == plans.len()`.
+    pub results: Vec<Result<Vec<RunOutcome>, BackendError>>,
+    /// The high-water mark of *simultaneous* boot
+    /// attempts observed during the batch. For the
+    /// default sequential impl, this is `1` for a
+    /// non-empty batch and `0` for an empty batch.
+    /// For backends that override
+    /// [`RuntimeBackend::run_plans_parallel`] with
+    /// real concurrent VM boots (Firecracker v0.4),
+    /// this is the peak of the boot semaphore —
+    /// which may be less than `cfg.max_concurrent` if
+    /// the batch is smaller, and is the upper bound
+    /// the backend chose to honour if the batch is
+    /// larger.
+    pub peak_concurrency: usize,
 }
 
 /// Errors a backend can produce.
@@ -621,16 +675,20 @@ mod tests {
     fn run_plans_parallel_default_iterates_in_input_order() {
         // The default impl calls `run_plan` once per
         // input plan in input order. The returned
-        // `Vec<Result<Vec<RunOutcome>, _>>` has one
-        // entry per input, and each Ok entry contains
-        // the per-command outcomes in plan order.
+        // `RunPlansOutcome.results` has one entry per
+        // input, and each Ok entry contains the
+        // per-command outcomes in plan order. The
+        // `peak_concurrency` is `1` for the sequential
+        // default.
         let order = Arc::new(AtomicUsize::new(0));
         let backend = SeqOrderBackend { order: order.clone() };
         let plans: Vec<RuntimePlan> = (0..4).map(|i| emit_plan(i as u64 + 1)).collect();
-        let results = backend.run_plans_parallel(&RuntimeConfig::default(), &plans);
-        assert_eq!(results.len(), 4);
+        let outcome = backend.run_plans_parallel(&RuntimeConfig::default(), &plans);
+        assert_eq!(outcome.results.len(), 4);
+        // The default impl is sequential: peak is 1.
+        assert_eq!(outcome.peak_concurrency, 1);
         // Each plan has 2 commands (the two traits).
-        for (i, r) in results.iter().enumerate() {
+        for (i, r) in outcome.results.iter().enumerate() {
             let outcomes = r.as_ref().expect("ok");
             assert_eq!(outcomes.len(), 2, "plan {i} expected 2 outcomes");
             // First command's exit_code is `i * 1000`,
@@ -644,11 +702,15 @@ mod tests {
 
     #[test]
     fn run_plans_parallel_default_empty_input_is_noop() {
+        // The default impl: empty input → empty
+        // results, peak = 0. The contract is "do
+        // nothing", and the metric reflects it.
         let backend = SeqOrderBackend {
             order: Arc::new(AtomicUsize::new(0)),
         };
-        let results = backend.run_plans_parallel(&RuntimeConfig::default(), &[]);
-        assert!(results.is_empty());
+        let outcome = backend.run_plans_parallel(&RuntimeConfig::default(), &[]);
+        assert!(outcome.results.is_empty());
+        assert_eq!(outcome.peak_concurrency, 0);
     }
 
     // -- v0.3: ReusableBackend subtrait ------

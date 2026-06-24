@@ -252,16 +252,23 @@ impl RuntimePool {
         // (NoopBackend, gVisor, containerd). Those
         // backends still work — they just run
         // sequentially, with `peak_concurrency` of 1.
-        let results = self.backend.run_plans_parallel(&self.cfg, plans);
+        let run_outcome = self.backend.run_plans_parallel(&self.cfg, plans);
         let mut outcomes = Vec::with_capacity(n);
         let mut ok = 0;
         let mut err = 0;
         // The backend's `run_plans_parallel` returns
-        // one entry per plan, in input order. The
+        // a `RunPlansOutcome` with one entry per
+        // plan in `results`, in input order. The
         // pool translates each `Result` into a
         // `PoolOutcome` so the swarm sees a uniform
         // shape regardless of which backend ran.
-        for (i, r) in results.into_iter().enumerate() {
+        // The `peak_concurrency` is forwarded as-is
+        // — for backends with real parallel boots
+        // (Firecracker) this is the high-water mark
+        // of the boot semaphore; for the sequential
+        // default it's `1` (or `0` for an empty
+        // batch).
+        for r in run_outcome.results {
             let outcome = match r {
                 Ok(v) => {
                     ok += 1;
@@ -278,21 +285,19 @@ impl RuntimePool {
             plans_total: n,
             plans_ok: ok,
             plans_err: err,
-            // The pool no longer tracks peak
-            // concurrency itself — that knowledge
-            // moved to the backend. For backends that
-            // fan out internally (Firecracker), the
-            // backend's own peak_concurrency is the
-            // meaningful number; for sequential
-            // backends (default impl), it's 1. The
-            // pool surfaces `cfg.max_concurrent` as
-            // a conservative upper bound so the
-            // /api/runtime/plan payload stays
-            // informative even without backend-side
-            // metrics. v0.4.1 will thread a real
-            // peak counter from the backend into
-            // PoolStats.
-            peak_concurrency: self.max_concurrent().min(n).max(if n > 0 { 1 } else { 0 }),
+            // Forwarded from the backend's
+            // `RunPlansOutcome`. v0.4.1: this
+            // replaces the v0.4-era upper-bound
+            // expression
+            // (`self.max_concurrent().min(n).max(1)`)
+            // with a measured value. Backends that
+            // haven't overridden `run_plans_parallel`
+            // report the default's sequential peak
+            // (1 for non-empty batches, 0 for
+            // empty ones); backends that have
+            // overridden report the boot-semaphore
+            // high-water mark.
+            peak_concurrency: run_outcome.peak_concurrency,
         };
         Ok((outcomes, stats))
     }
@@ -717,7 +722,7 @@ impl WorkerPool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::BackendKind;
+    use crate::backend::{BackendKind, RunPlansOutcome};
     use crate::emitter::RuntimeEmitter;
     use bicera_core::{Generation, Genome, Lineage, Trait};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -832,44 +837,123 @@ mod tests {
                 // `pool_concurrent_preserves_order_with_slow_backend`.
                 // The cap is `cfg.max_concurrent`, matching
                 // the Firecracker backend's contract.
+                //
+                // Returns a `RunPlansOutcome` with a
+                // measured `peak_concurrency`: the
+                // `in_flight` AtomicUsize + CAS loop is
+                // the test-backend equivalent of the
+                // Firecracker boot semaphore. The
+                // `peak_concurrency` field on the
+                // returned struct is the high-water mark
+                // of `in_flight` over the batch's
+                // lifetime, which is what
+                // `pool_concurrent_preserves_order_with_slow_backend`
+                // asserts on after the v0.4.1 metric
+                // change.
                 fn run_plans_parallel(
                     &self,
                     cfg: &RuntimeConfig,
                     plans: &[crate::emitter::RuntimePlan],
-                ) -> Vec<Result<Vec<RunOutcome>, BackendError>> {
+                ) -> RunPlansOutcome {
                     let n = plans.len();
                     if n == 0 {
-                        return Vec::new();
+                        return RunPlansOutcome {
+                            results: Vec::new(),
+                            peak_concurrency: 0,
+                        };
                     }
                     let cap = cfg.max_concurrent.max(1).min(n);
+                    let in_flight = std::sync::Arc::new(
+                        std::sync::atomic::AtomicUsize::new(0),
+                    );
+                    let peak = std::sync::Arc::new(
+                        std::sync::atomic::AtomicUsize::new(0),
+                    );
                     let slots: Vec<std::sync::Mutex<Option<Result<Vec<RunOutcome>, BackendError>>>> =
                         (0..n).map(|_| std::sync::Mutex::new(None)).collect();
-                    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                    let next_idx: std::sync::Arc<std::sync::atomic::AtomicUsize> =
+                        std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let slots = std::sync::Arc::new(slots);
+                    let in_flight_w = std::sync::Arc::clone(&in_flight);
+                    let peak_w = std::sync::Arc::clone(&peak);
+                    let slots_w = std::sync::Arc::clone(&slots);
                     std::thread::scope(|s| {
                         for _ in 0..cap {
-                            s.spawn(|| {
+                            let in_flight = std::sync::Arc::clone(&in_flight_w);
+                            let peak = std::sync::Arc::clone(&peak_w);
+                            let slots = std::sync::Arc::clone(&slots_w);
+                            let next_idx = std::sync::Arc::clone(&next_idx);
+                            s.spawn(move || {
                                 loop {
                                     let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                     if idx >= n {
                                         return;
                                     }
+                                    // Claim a slot + bump
+                                    // peak. The pattern is
+                                    // identical to
+                                    // Firecracker's
+                                    // (CAS loop on
+                                    // `in_flight`, then
+                                    // CAS loop on `peak`).
+                                    let cur = {
+                                        loop {
+                                            let observed = in_flight
+                                                .load(std::sync::atomic::Ordering::Acquire);
+                                            if observed < cap {
+                                                if in_flight
+                                                    .compare_exchange(
+                                                        observed,
+                                                        observed + 1,
+                                                        std::sync::atomic::Ordering::AcqRel,
+                                                        std::sync::atomic::Ordering::Acquire,
+                                                    )
+                                                    .is_ok()
+                                                {
+                                                    break observed + 1;
+                                                }
+                                                continue;
+                                            }
+                                            std::thread::sleep(std::time::Duration::from_millis(2));
+                                        }
+                                    };
+                                    let mut observed = peak
+                                        .load(std::sync::atomic::Ordering::Acquire);
+                                    while cur > observed {
+                                        match peak.compare_exchange(
+                                            observed,
+                                            cur,
+                                            std::sync::atomic::Ordering::AcqRel,
+                                            std::sync::atomic::Ordering::Acquire,
+                                        ) {
+                                            Ok(_) => break,
+                                            Err(actual) => observed = actual,
+                                        }
+                                    }
                                     let res = self.run_plan(cfg, &plans[idx]);
                                     if let Ok(mut slot) = slots[idx].lock() {
                                         *slot = Some(res);
                                     }
+                                    in_flight.fetch_sub(1, std::sync::atomic::Ordering::Release);
                                 }
                             });
                         }
                     });
-                    slots
-                        .into_iter()
+                    let results: Vec<Result<Vec<RunOutcome>, BackendError>> = slots
+                        .as_ref()
+                        .iter()
                         .map(|s| {
                             s.lock()
                                 .ok()
                                 .and_then(|mut g| g.take())
                                 .unwrap_or_else(|| Err(BackendError::Spawn("worker panic".into())))
                         })
-                        .collect()
+                        .collect();
+                    let peak_concurrency = peak.load(std::sync::atomic::Ordering::Acquire).max(1);
+                    RunPlansOutcome {
+                        results,
+                        peak_concurrency,
+                    }
                 }
             }
 
