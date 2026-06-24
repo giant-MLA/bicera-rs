@@ -361,6 +361,78 @@ per-command audit trail from the real sandbox.
   the pool to the oneshot path
   on Linux.
 
+## Project status (Chapter 10 — "v0.4 concurrent microVM boots")
+
+* ✅ **`run_plans_parallel` trait method**
+  (`RuntimeBackend::run_plans_parallel`) with a
+  default sequential impl. Backends that boot
+  many microVMs in parallel from one call
+  (Firecracker v0.4) override it. The return
+  type is the new `RunPlansOutcome { results,
+  peak_concurrency }` struct — order-preserving
+  per-plan outcomes plus a measured peak
+  concurrency number. The pool's
+  `run_plans_concurrent` is a one-liner that
+  dispatches to the backend's batch method and
+  forwards `peak_concurrency` to `PoolStats`.
+* ✅ **Firecracker override**
+  (`FirecrackerBackend::run_plans_parallel`)
+  with a boot-semaphore (`AtomicUsize` + CAS
+  loop) that caps simultaneous boot attempts
+  at `cfg.max_concurrent`. The fan-out uses
+  `std::thread::scope` so a worker panic still
+  tears down; per-thread `next_idx` cursors
+  fill the result slots in round-robin order
+  (input order is preserved on the way out).
+  Empty / safety-floor / network-policy
+  short-circuits return N identical errors
+  without booting any VMs. The existing
+  `run_plan` logic is reused unchanged — the
+  parallel path is *only* a fan-out wrapper.
+* ✅ **`RunPlansOutcome` metric (v0.4.1)** —
+  the new struct carries the real
+  `peak_concurrency` (the boot-semaphore
+  high-water mark, tracked with a second CAS
+  loop) so the `/api/swarm/:id/runtime-plan`
+  payload reports a real measured value on
+  Firecracker and the sequential peak on the
+  default impl. The v0.4-era upper-bound
+  expression is gone.
+* ✅ **Tests**: 4 new contract tests in
+  `firecracker.rs::tests` cover the
+  empty-batch, safety-floor, network-policy,
+  and default-impl-falls-back paths (Linux +
+  x86_64 only — the firecracker module is
+  `cfg`-gated). 3 new tests in
+  `backend.rs::tests` cover the default-impl
+  input-order iteration, empty-input no-op,
+  and the sequential `peak_concurrency = 1`.
+  v0.4.1 lifts the `peak_concurrency`
+  assertion to 2 net new assertions (no new
+  test functions). The pool's test-only
+  `Backend` is updated to override
+  `run_plans_parallel` with the same CAS-loop
+  pattern so the timing assertion in
+  `pool_concurrent_preserves_order_with_slow_backend`
+  exercises real concurrent fan-out. The
+  runtime crate test count is **111** (was
+  109).
+* **v0.4 caveat:** v0.4 is *concurrent* boots
+  (N microVMs booting simultaneously), not
+  *amortised* boots (one VM reused across many
+  plan calls — the v0.3 per-VM
+  `ReusableBackend` work, which is still
+  pending for Firecracker). The two are
+  orthogonal. The "100 microVMs in 12 seconds
+  instead of 100 × 125 ms" headline is a
+  v0.3+ result; v0.4 is the necessary but not
+  sufficient step toward it. gVisor and
+  containerd inherit the sequential default in
+  v0.4 (the v0.4.1 follow-up lifts both into
+  the parallel path — same `std::thread::scope`
+  + boot-semaphore pattern as Firecracker, ~30
+  lines per backend).
+
 ## Project status (Chapter 5 — "ML scoring + drift + calibration")
 
 * ✅ **Hand-rolled MLP** learns the symbolic-sandbox oracle
