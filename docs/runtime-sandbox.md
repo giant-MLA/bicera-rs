@@ -681,3 +681,280 @@ Real VM reuse (per-worker VM pool) is the v0.3
 work; v0.2.1 only solves the dispatch concurrency,
 not the VM boot concurrency.
 
+## v0.4 — Concurrent microVM boots (Chapter 10)
+
+v0.2 lifted the dispatch to a bounded thread-pool;
+v0.2.1 lifted the Windows-side bridge. Both kept
+the v0.1 contract: one VM boots per `run_plan`
+call, the pool's `max_concurrent` is a queue
+depth, not a *simultaneous*-boot cap. v0.4 lifts
+the per-VM contract too — `run_plans_parallel`
+boots up to `cfg.max_concurrent` microVMs
+**simultaneously**, gated by a per-backend
+boot semaphore. The result: a 100-plan round
+with `max_concurrent = 8` boots 8 microVMs at
+a time, not 100 in series. The headline
+"100 microVMs in 12 seconds instead of 100 ×
+125 ms" is a *separate* result (v0.3 per-VM
+reuse) — v0.4 is the necessary but not
+sufficient step toward it.
+
+### `run_plans_parallel` on the trait
+
+The `RuntimeBackend` trait gains one new
+method, with a default impl so every existing
+backend keeps working:
+
+```rust
+fn run_plans_parallel(
+    &self,
+    cfg: &RuntimeConfig,
+    plans: &[RuntimePlan],
+) -> RunPlansOutcome
+```
+
+**Return type.** `RunPlansOutcome` is a new
+struct with two fields:
+
+* `results: Vec<Result<Vec<RunOutcome>,
+  BackendError>>` — one entry per input plan,
+  in input order. Per-plan failures land as
+  `Err`; the batch never aborts mid-flight.
+* `peak_concurrency: usize` — the high-water
+  mark of simultaneous boot attempts. The
+  default impl reports `1` for non-empty
+  batches and `0` for empty ones. Backends
+  with real parallel boots (Firecracker v0.4)
+  report the high-water mark of their boot
+  semaphore.
+
+**Default impl.** The trait's default
+implementation iterates `run_plan` × N in
+input order. This is the v0.2-era contract
+preserved for backends that haven't
+overridden — NoopBackend, gVisor, containerd
+in the v0.4 line. They run sequentially with
+`peak_concurrency = 1`. v0.4.1 lifts gVisor
+and containerd into the parallel path too
+(see [[bicera-runtime-pooling]]).
+
+**Why a trait method, not just a
+`RuntimePool` change.** Backends know their
+own resource ceiling — e.g. Firecracker wants
+to cap *simultaneous* boot attempts so a
+1000-plan round doesn't try to spawn 1000 KVM
+processes at once. Putting the parallel loop
+on the backend keeps that knowledge inside
+the backend; the pool stays a thin
+dispatcher. v0.4 lifts the v0.2-era
+`std::thread::scope` fan-out from the pool
+to the backend's own implementation; the
+pool's `run_plans_concurrent` is now a
+one-liner that calls the backend's batch
+method.
+
+### Firecracker's override
+
+`FirecrackerBackend::run_plans_parallel`
+(`crates/bicera-runtime/src/firecracker.rs`)
+boots N microVMs in parallel, one per input
+plan. The contract:
+
+* **Order preservation.** The returned
+  `RunPlansOutcome.results` is the same length
+  as `plans` and indexed position-for-position.
+  `results[i]` is the outcome for `plans[i]`,
+  regardless of which VM finished first.
+* **Partial-failure tolerance.** One plan
+  returning `Err` does not abort the batch.
+  The other VMs continue to their own outcomes
+  (or their own errors).
+* **Bounded resource use.** At any moment, at
+  most `cfg.max_concurrent` VMs are *booting*
+  (between the start of `run_plan` and the
+  completion of the first guest command). A
+  1000-plan round with `max_concurrent = 8`
+  holds a working set of ~8 KVM slots + ~8 ×
+  `cfg.limits.memory_mb` MB of RAM, not 1000.
+  This is what makes the runtime safe to feed
+  "100s of microVMs" at a host that doesn't
+  have 100s of GB to spare.
+* **Same per-VM contract.** Each plan still
+  gets its own workdir, API socket, audit-log
+  entry, and shutdown. The existing `run_plan`
+  logic is reused unchanged — the parallel
+  path is *only* a fan-out wrapper around it.
+
+**The boot semaphore.** The
+`cfg.max_concurrent` cap is enforced by an
+`AtomicUsize` + CAS loop. Each worker
+atomically claims a slot before booting a
+VM:
+
+```rust
+loop {
+    let observed = in_flight.load(Ordering::Acquire);
+    if observed < cap {
+        if in_flight
+            .compare_exchange(observed, observed + 1, ...)
+            .is_ok()
+        { break; }
+        continue;
+    }
+    std::thread::sleep(Duration::from_millis(2));
+}
+```
+
+A thread that finds `>= cap` busy-waits
+with a 2 ms back-off until a slot frees
+up. The cap is `cfg.max_concurrent.max(1)
+.min(n)` — the `.min(n)` is defensive
+(there's no point having a semaphore of
+100 when the batch is 3).
+
+**`peak_concurrency` tracking.** v0.4.1
+adds a second `AtomicUsize` that records
+the high-water mark of `in_flight` over
+the batch's lifetime. Each worker that
+claims a slot runs a CAS loop on the peak
+counter:
+
+```rust
+let mut observed = peak.load(Ordering::Acquire);
+while cur > observed {
+    match peak.compare_exchange(observed, cur, ...) {
+        Ok(_) => break,
+        Err(actual) => observed = actual,
+    }
+}
+```
+
+After `std::thread::scope` returns, the
+backend loads `peak` and returns
+`RunPlansOutcome { results, peak_concurrency:
+peak.load(Acquire).max(1) }`. The `.max(1)`
+floor is defensive: every worker that ran a
+plan went through `in_flight.fetch_add(1)`,
+so `peak >= 1` whenever `n > 0`.
+
+**Empty-batch short-circuit.** The empty
+input path returns
+`RunPlansOutcome { results: Vec::new(),
+peak_concurrency: 0 }` without spawning a
+thread or claiming a slot.
+
+**Safety-floor + network-policy short-circuits.**
+A config that violates the safety floor (or
+that has `network != Disabled`) returns N
+identical `IncompatibleConfig` errors with
+`peak_concurrency = 0` — we refused to boot
+any VMs, so no peak was observed. The
+short-circuit avoids a duplicate-copy of the
+floor logic that `run_plan` already
+per-thread-checks.
+
+### What v0.4 is *not*
+
+**v0.4 is concurrent boots, not amortised
+boots.** v0.3's per-VM `ReusableBackend`
+reuse is still pending for Firecracker. The
+two are orthogonal:
+
+* **v0.4 (concurrent):** N microVMs boot
+  simultaneously. Boot cost is paid N
+  times; the speedup is the parallelism.
+* **v0.3 (amortised):** one VM stays alive
+  across many plan calls. Boot cost is
+  paid once; the speedup is the absence
+  of repeated boots.
+
+The "100 microVMs in 12 seconds instead
+of 100 × 125 ms" win is a v0.3+ result.
+v0.4 is a necessary but not sufficient
+step. They're stackable: v0.4 gives
+concurrent boots of fresh microVMs, v0.3
+reuses each microVM, v0.4+v0.3 is the
+production deployment.
+
+**gVisor and containerd inherit the
+sequential default.** The v0.4.1 line
+gains `run_plans_parallel` overrides for
+both backends (same `std::thread::scope`
++ boot-semaphore pattern as Firecracker,
+~30 lines per backend). Until then, a
+mixed-backend round where gVisor or
+containerd is the active backend runs
+sequentially (the pool's `peak_concurrency`
+in that round is `1`, not
+`cfg.max_concurrent`).
+
+**`WslBridge` is unchanged.** The Windows
+bridge has its own `run_plan` (not a trait
+impl, a custom method on the struct). The
+v0.2.1 layer's concurrent dispatch covers
+the Windows path; v0.4 lifts the Linux
+path. v0.4.1's peak-concurrency thread is
+about the `RunPlansOutcome` return type on
+the trait, which `WslBridge` doesn't
+override (it stays on the sequential
+default).
+
+### `peak_concurrency` semantics (v0.4.1)
+
+The `PoolStats::peak_concurrency` field
+now reports a real measured value, not an
+upper bound. The v0.4-era expression
+`self.max_concurrent().min(n).max(1)` is
+gone. The contract:
+
+* **Backends with real parallel boots
+  (Firecracker):** `peak_concurrency` is
+  the high-water mark of the boot
+  semaphore over the batch's lifetime. For
+  a 100-plan round with `max_concurrent =
+  8` and 8 simultaneous KVM boots, the
+  reported peak is `8`. For a 3-plan
+  round with `max_concurrent = 8`, the
+  reported peak is `3` (the cap is
+  `.min(n)`).
+* **Backends on the sequential default
+  (gVisor, containerd, NoopBackend):**
+  `peak_concurrency` is `1` for non-empty
+  batches, `0` for empty ones. The default
+  impl reports the sequential peak; the
+  metric is honest.
+* **Backends that error before any VM
+  boots (Firecracker's safety-floor or
+  network-policy short-circuits):**
+  `peak_concurrency` is `0`. The
+  short-circuit refused to boot, so no
+  peak was observed.
+
+The `RunPlansOutcome` struct is the
+trait-level contract. `PoolStats` reads
+`outcome.peak_concurrency` and surfaces it
+on `/api/swarm/:id/runtime-plan` for the
+Yew UI's Runtime view. The metric is
+honest on the active backend; the v0.4-era
+"upper bound" caveat is removed.
+
+## v0.4.1 — Honour the contract on the metric
+(Chapter 10.1)
+
+`RunPlansOutcome` is the v0.4.1 lift. The
+struct carries both the per-plan outcomes
+and a measured peak. The default impl
+returns `1` / `0` (sequential). The
+Firecracker override tracks the boot
+semaphore's real high-water mark with a
+CAS loop. `RuntimePool::run_plans_concurrent`
+forwards the peak to `PoolStats` so the
+runtime-plan endpoint reports a real
+metric on every backend. The four
+`firecracker::tests::run_plans_parallel_*`
+contract tests assert on `outcome.results`
+and `outcome.peak_concurrency`; the two
+`backend::tests::run_plans_parallel_default_*`
+tests assert on the default's sequential
+peak.
+
