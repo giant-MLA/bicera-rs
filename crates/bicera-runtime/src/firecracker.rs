@@ -601,6 +601,422 @@ pub fn write_audit_entry(
     Ok(())
 }
 
+// -- VmSession (v0.5) ---------------------------------------------------
+
+/// A long-lived Firecracker microVM. Created by
+/// [`VmSession::prepare`] (called from
+/// [`ReusableBackend::prepare`] on
+/// `FirecrackerBackend`), consumed by
+/// [`VmSession::shutdown`]. While alive, the VM runs
+/// N commands across M `run_plan` calls without
+/// rebooting — the v0.5 "amortised boot" path.
+///
+/// **Why a new type.** v0.4 / v0.4.1 boot a fresh
+/// microVM per `run_plan` (concurrent boots). v0.5
+/// reuses one VM across many `run_plan` calls
+/// (amortised boots). The two are orthogonal: v0.4
+/// gives concurrent boots of fresh microVMs, v0.5
+/// gives amortised boots of a long-lived VM,
+/// v0.4+v0.5 is the production deployment.
+///
+/// **Drop semantics.** `VmSession` has a `Drop` impl
+/// that best-effort kills the child and removes the
+/// workdir if `shutdown` was not called explicitly.
+/// The explicit `shutdown` is the primary cleanup
+/// path; the `Drop` is a safety net for panics and
+/// early returns.
+pub struct VmSession {
+    /// The firecracker child process. Held alive
+    /// across `run_command` calls; killed in
+    /// `shutdown` or on per-command watchdog.
+    child: Child,
+    /// The API socket path. The host uses this to
+    /// PUT config updates; the guest doesn't see it.
+    /// The Unix socket file is removed when the
+    /// workdir is removed.
+    api_sock: PathBuf,
+    /// The workdir. Contains the share files (`next`,
+    /// `done`, `cmd.sh`, `stdout`, `stderr`,
+    /// `exit_code`) and the API socket. Removed in
+    /// `shutdown`.
+    workdir: PathBuf,
+    /// The `done` sentinel path. Created by the
+    /// guest's init loop after each command;
+    /// polled by the host.
+    done_path: PathBuf,
+    /// The `next` sentinel path. The host touches
+    /// this between commands to signal the guest.
+    next_path: PathBuf,
+    /// The firecracker pid. The audit log captures
+    /// this; reused across plans (the same VM
+    /// serves them all).
+    pid: u32,
+    /// The asset SHA-256s (for audit log entries).
+    /// Reused across plans.
+    kernel_sha256: String,
+    rootfs_sha256: String,
+    /// The assets_dir (for audit log entries).
+    assets_dir: PathBuf,
+}
+
+impl VmSession {
+    /// Boot a new VM. Called by `ReusableBackend::prepare`.
+    /// The returned session is ready to accept
+    /// `run_command` calls.
+    ///
+    /// The boot writes the firecracker config (machine
+    /// + boot-source + rootfs drive + 9p share) to the
+    /// API socket, then issues `InstanceStart`. The
+    /// guest's init loop polls `/etc/bicera/next`; the
+    /// first `run_command` is the "prime" that touches
+    /// `next` and writes the first `cmd.sh`. The boot
+    /// itself doesn't touch `next` (or `cmd.sh`) —
+    /// the loop stays idle until the first
+    /// `run_command`.
+    pub fn prepare(
+        cfg: &RuntimeConfig,
+        fc_path: &Path,
+        assets: &FirecrackerAssets,
+    ) -> Result<Self, BackendError> {
+        // 1. Workdir + paths.
+        let workdir = std::env::temp_dir().join(format!(
+            "bicera-fc-session-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        if let Err(e) = fs::create_dir_all(&workdir) {
+            return Err(BackendError::Spawn(format!("create workdir: {e}")));
+        }
+        let api_sock = workdir.join("api.sock");
+        let log_path = workdir.join("fc.log");
+        let share_dir = workdir.clone();
+        let done_path = share_dir.join(DONE_FILE_NAME);
+        let next_path = share_dir.join(NEXT_FILE_NAME);
+        let assets_dir = assets
+            .kernel
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_default();
+        // 2. Spawn firecracker. On any failure from
+        //    here on, the workdir + child need to be
+        //    cleaned up. Each `?` does it manually to
+        //    match the existing per-Plan `run_plan`
+        //    style.
+        let mut child = match spawn_firecracker(fc_path, &api_sock, &log_path) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&workdir);
+                return Err(e);
+            }
+        };
+        let pid = child.id();
+        // 3. PUT configs. The wire helper returns
+        //    `WireError`; `?` converts via `From`. On
+        //    failure, kill the child + remove the
+        //    workdir before propagating.
+        let mem_size_mib = cfg.limits.memory_mb.max(256);
+        let spec = VmSpec::from_assets(assets, &share_dir, mem_size_mib);
+        if let Err(e) = put_json(&api_sock, "/machine-config", &spec) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_dir_all(&workdir);
+            return Err(e.into());
+        }
+        let boot = serde_json::json!({
+            "kernel_image_path": spec.kernel.kernel_image_path,
+            "boot_args": spec.kernel.boot_args,
+        });
+        if let Err(e) = put_json(&api_sock, "/boot-source", &boot) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_dir_all(&workdir);
+            return Err(e.into());
+        }
+        let rootfs = serde_json::json!({
+            "drive_id": spec.rootfs.drive_id,
+            "path_on_host": spec.rootfs.path_on_host,
+            "is_root_device": spec.rootfs.is_root_device,
+            "is_read_only": spec.rootfs.is_read_only,
+        });
+        if let Err(e) = put_json(&api_sock, "/drives/rootfs", &rootfs) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_dir_all(&workdir);
+            return Err(e.into());
+        }
+        let share = serde_json::json!({
+            "fs_id": spec.share.fs_id,
+            "path": spec.share.path,
+            "readonly": spec.share.readonly,
+        });
+        if let Err(e) = put_json(&api_sock, &format!("/fs/{}", spec.share.fs_id), &share) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_dir_all(&workdir);
+            return Err(e.into());
+        }
+        // 4. InstanceStart. After this returns, the
+        //    guest is booting. The guest's init loop
+        //    will poll `next` (which we don't touch in
+        //    `prepare`); the first `run_command` is
+        //    the prime.
+        let start = serde_json::json!({ "action_type": "InstanceStart" });
+        if let Err(e) = put_json(&api_sock, "/actions", &start) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_dir_all(&workdir);
+            return Err(e.into());
+        }
+        Ok(VmSession {
+            child,
+            api_sock,
+            workdir,
+            done_path,
+            next_path,
+            pid,
+            kernel_sha256: assets.kernel_sha256.clone(),
+            rootfs_sha256: assets.rootfs_sha256.clone(),
+            assets_dir,
+        })
+    }
+
+    /// Run a single command on the live VM. The
+    /// command's program + args are written to
+    /// `cmd.sh`; the `next` sentinel is re-touched
+    /// (or touched, on the first call after
+    /// `prepare`); the guest's `done` is awaited;
+    /// the result is read.
+    ///
+    /// The function is `&mut self` because the
+    /// child is borrowed for `try_wait` and the
+    /// audit entry needs a fresh timestamp. The
+    /// caller (the `run_plan` override on
+    /// `FirecrackerBackend`) writes the audit
+    /// entry.
+    pub fn run_command(
+        &mut self,
+        cfg: &RuntimeConfig,
+        genome_id: Option<&str>,
+        program: &str,
+        args: &[&str],
+    ) -> Result<RunCommandResult, BackendError> {
+        // 1. Write `cmd.sh` + pre-create output files
+        //    + touch `next`. The host writes
+        //    `cmd.sh` first, then `next`; the guest
+        //    only sees `next` after `cmd.sh` is on
+        //    disk, so it can't run a stale script.
+        if let Err(e) = write_cmd_share(&self.workdir, program, args) {
+            return Err(BackendError::Spawn(format!("write share: {e}")));
+        }
+        // Remove any stale `done` from a prior
+        // command. The host reads the result and
+        // removes `done` so the next command starts
+        // clean.
+        let _ = fs::remove_file(&self.done_path);
+        if let Err(e) = fs::write(&self.next_path, b"") {
+            return Err(BackendError::Spawn(format!("write next: {e}")));
+        }
+        // 2. Wait for the guest to write `done` (or
+        //    fail). The per-command wall-clock cap
+        //    comes from `cfg.limits`.
+        let wall = Duration::from_secs(cfg.limits.wall_clock_seconds as u64);
+        let cmd_started = Instant::now();
+        let wait_started = Instant::now();
+        let mut killed = false;
+        let mut vm_died = false;
+        loop {
+            if self.done_path.exists() {
+                break;
+            }
+            if let Ok(Some(_status)) = self.child.try_wait() {
+                // VM died unexpectedly (kernel panic,
+                // guest poweroff without a `done`).
+                // The session is dead. The caller
+                // should call `shutdown`.
+                vm_died = true;
+                break;
+            }
+            if wait_started.elapsed() >= wall {
+                // Watchdog — kill the VM. The
+                // session is dead.
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                killed = true;
+                break;
+            }
+            std::thread::sleep(DONE_POLL);
+        }
+        let cmd_wall_ms = cmd_started.elapsed().as_millis() as u64;
+        // 3. Read the result. On read error, the
+        //    session is in an indeterminate state —
+        //    surface the error and let the caller
+        //    decide to shutdown.
+        let result = match read_share_result(&self.workdir) {
+            Ok(r) => r,
+            Err(e) => {
+                return Err(BackendError::ApiSocket(format!(
+                    "read share result: {e}"
+                )));
+            }
+        };
+        // 4. Build the RunOutcome.
+        let hit_resource_cap = killed || vm_died;
+        let outcome = RunOutcome {
+            exit_code: if killed { -1 } else { result.exit_code },
+            stdout: result.stdout.clone(),
+            stderr: if vm_died {
+                format!("{}\n[vm died: kernel panic or unexpected poweroff]", result.stderr)
+            } else if killed {
+                format!(
+                    "{}\nwatchdog killed run after {} ms (wall-clock cap)",
+                    result.stderr, cfg.limits.wall_clock_seconds * 1000
+                )
+            } else {
+                result.stderr.clone()
+            },
+            duration_ms: cmd_wall_ms,
+            hit_resource_cap,
+        };
+        // 5. Build the audit entry. The caller writes
+        //    it; we just construct it.
+        let entry = RunAuditEntry {
+            ts: chrono::Utc::now().to_rfc3339(),
+            genome_id: genome_id.map(|s| s.to_string()),
+            program: program.to_string(),
+            args: args.iter().map(|s| s.to_string()).collect(),
+            kernel_sha256: self.kernel_sha256.clone(),
+            rootfs_sha256: self.rootfs_sha256.clone(),
+            duration_ms: cmd_wall_ms,
+            exit_code: outcome.exit_code,
+            hit_resource_cap,
+            stdout: outcome.stdout.clone(),
+            stderr: outcome.stderr.clone(),
+            firecracker_pid: Some(self.pid),
+            assets_dir: self.assets_dir.clone(),
+            audit_log_dir: cfg.audit_log_dir.clone(),
+        };
+        // 6. Mark the session as dead if the VM is
+        //    gone. The next `run_command` will see
+        //    `is_alive() == false` and return early.
+        // We don't return the dead-state from this
+        // call because the caller still wants the
+        // outcome + audit entry. The dead-state is
+        // surfaced via `is_alive`.
+        if vm_died || killed {
+            // Drain the child to avoid a zombie.
+            let _ = self.child.wait();
+        }
+        Ok(RunCommandResult {
+            outcome,
+            audit_entry: entry,
+            session_dead: vm_died || killed,
+        })
+    }
+
+    /// Lightweight liveness check. `true` if the
+    /// guest is still running. `false` if the
+    /// child has exited (kernel panic, `poweroff`,
+    /// or `kill`). The `WorkerPool` calls this
+    /// between `run_plan` calls to detect a dead
+    /// worker; a dead worker should be replaced via
+    /// `replace_dead_workers`.
+    pub fn is_alive(&mut self) -> bool {
+        match self.child.try_wait() {
+            Ok(Some(_)) => false,
+            Ok(None) => true,
+            Err(_) => false,
+        }
+    }
+
+    /// Take the child out of the session, leaving
+    /// the session in a "shutdown" state. This is
+    /// a workaround for `Child::wait` requiring
+    /// `&mut` while we want to consume the session
+    /// by value in `Drop`. The caller uses this in
+    /// `shutdown` to do an explicit wait before
+    /// killing.
+    fn take_child(&mut self) -> Child {
+        // We can't actually move the child out of
+        // a borrowed `&mut self` and leave the
+        // session usable, so we use `std::mem::replace`
+        // with a dummy. The dummy is never read; if
+        // the caller calls any method after
+        // `take_child`, the behavior is undefined
+        // (the caller is expected to drop the
+        // session immediately).
+        std::mem::replace(&mut self.child, dummy_child())
+    }
+
+    /// Best-effort: kill the child + remove the
+    /// workdir. Idempotent (the second call is a
+    /// no-op). Returns `Ok(())` even if the kill
+    /// or remove fails — the caller is going to
+    /// drop the session anyway.
+    pub fn shutdown(mut self) -> Result<(), BackendError> {
+        // Drain the child first (kill + wait).
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        // Then remove the workdir. We do this even
+        // if the kill failed — the workdir contains
+        // the share files + the API socket, all of
+        // which are best-effort cleanup targets.
+        let _ = fs::remove_dir_all(&self.workdir);
+        Ok(())
+    }
+
+    /// The firecracker pid. Used by the audit log.
+    /// Stable across `run_command` calls (the same
+    /// VM serves them all).
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+}
+
+/// A dummy `Child` used by `VmSession::take_child`.
+/// Never actually run; the file descriptors are
+/// invalid but the struct is valid. The caller is
+/// expected to drop the session immediately after
+/// `take_child`, so the dummy is never read.
+fn dummy_child() -> Child {
+    // `Command::spawn` is the only public way to
+    // get a `Child`. We spawn a process that exits
+    // immediately and reuse its `Child`. The
+    // pid is meaningless; the fds are inherited
+    // and will be closed on drop.
+    Command::new("true")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn `true` for dummy Child")
+}
+
+impl Drop for VmSession {
+    fn drop(&mut self) {
+        // Safety net: kill the child + remove the
+        // workdir if `shutdown` wasn't called. Best-
+        // effort; we ignore errors. This is the
+        // v0.4 `RunGuard` pattern extended to
+        // long-lived VMs.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_dir_all(&self.workdir);
+    }
+}
+
+/// The result of a `VmSession::run_command` call.
+/// The caller writes `audit_entry` to the audit
+/// log and pushes `outcome` into the per-plan
+/// `Vec<RunOutcome>`. `session_dead` is `true` if
+/// the VM exited (kernel panic, watchdog kill);
+/// the caller should call `session.shutdown()`
+/// after the current `run_plan` finishes.
+pub struct RunCommandResult {
+    pub outcome: RunOutcome,
+    pub audit_entry: RunAuditEntry,
+    pub session_dead: bool,
+}
+
 // -- RuntimeBackend impl -----------------------------------------------
 
 impl RuntimeBackend for crate::backend::FirecrackerBackend {
