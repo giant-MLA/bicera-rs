@@ -1169,6 +1169,15 @@ impl RuntimeBackend for crate::backend::FirecrackerBackend {
     /// guest runs `cmd.sh`, writes `done`, and loops until
     /// the host stops setting `next`. The wall-clock cap
     /// from `cfg.limits` applies to each command.
+    ///
+    /// v0.5: this is the **one-shot** path. The runtime
+    /// prepares a fresh [`VmSession`] (one microVM boot),
+    /// runs N commands on it, then shuts it down. The
+    /// **reuse** path lives in the `ReusableBackend` impl
+    /// and is reached via [`Self::run_plan`] when a
+    /// session has been pre-prepared. Both paths share
+    /// the same per-command work via
+    /// [`VmSession::run_command`].
     fn run_plan(
         &self,
         cfg: &RuntimeConfig,
@@ -1191,230 +1200,66 @@ impl RuntimeBackend for crate::backend::FirecrackerBackend {
         if plan.commands.is_empty() {
             return Err(BackendError::Spawn("empty plan".into()));
         }
-        // 3. Firecracker binary + assets.
+        // 3. Firecracker binary + assets. v0.5: the boot
+        //    logic lives in VmSession::prepare, not in
+        //    this method.
         let fc_path = probe_on_path("firecracker")
             .ok_or(BackendError::NotInstalled(BackendKind::Firecracker))?;
         let assets = FirecrackerAssets::discover(cfg)?;
-        // 4. Workdir + share dir. The share tag is the workdir
-        //    itself (the existing per-Command `run` uses the
-        //    same layout).
-        let workdir = std::env::temp_dir().join(format!(
-            "bicera-fc-plan-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
-        ));
-        if let Err(e) = fs::create_dir_all(&workdir) {
-            return Err(BackendError::Spawn(format!("create workdir: {e}")));
-        }
-        let share_dir = workdir.clone();
-        let api_sock = workdir.join("api.sock");
-        let log_path = workdir.join("fc.log");
-        let done_path = share_dir.join(DONE_FILE_NAME);
-        let next_path = share_dir.join(NEXT_FILE_NAME);
-        // 5. Write the first command + `next` sentinel so
-        //    the guest's init-loop has work to do at boot.
-        let first = &plan.commands[0];
-        let first_args: Vec<&str> = first.args.iter().map(String::as_str).collect();
-        if let Err(e) = write_cmd_share(&share_dir, &first.program, &first_args) {
-            let _ = fs::remove_dir_all(&workdir);
-            return Err(BackendError::Spawn(format!("write share: {e}")));
-        }
-        if let Err(e) = fs::write(&next_path, b"") {
-            let _ = fs::remove_dir_all(&workdir);
-            return Err(BackendError::Spawn(format!("write next: {e}")));
-        }
-        // 6. Boot the VM ONCE.
-        let mem_size_mib = cfg.limits.memory_mb.max(256);
-        let spec = VmSpec::from_assets(&assets, &share_dir, mem_size_mib);
-        let mut child = match spawn_firecracker(&fc_path, &api_sock, &log_path) {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = fs::remove_dir_all(&workdir);
-                return Err(e);
-            }
-        };
-        let pid = child.id();
-        if let Err(e) = put_json(&api_sock, "/machine-config", &spec) {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = fs::remove_dir_all(&workdir);
-            return Err(e.into());
-        }
-        let boot = serde_json::json!({
-            "kernel_image_path": spec.kernel.kernel_image_path,
-            "boot_args": spec.kernel.boot_args,
-        });
-        if let Err(e) = put_json(&api_sock, "/boot-source", &boot) {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = fs::remove_dir_all(&workdir);
-            return Err(e.into());
-        }
-        let rootfs = serde_json::json!({
-            "drive_id": spec.rootfs.drive_id,
-            "path_on_host": spec.rootfs.path_on_host,
-            "is_root_device": spec.rootfs.is_root_device,
-            "is_read_only": spec.rootfs.is_root_device,
-        });
-        if let Err(e) = put_json(&api_sock, "/drives/rootfs", &rootfs) {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = fs::remove_dir_all(&workdir);
-            return Err(e.into());
-        }
-        let share = serde_json::json!({
-            "fs_id": spec.share.fs_id,
-            "path": spec.share.path,
-            "readonly": spec.share.readonly,
-        });
-        if let Err(e) = put_json(&api_sock, &format!("/fs/{}", spec.share.fs_id), &share) {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = fs::remove_dir_all(&workdir);
-            return Err(e.into());
-        }
-        let start = serde_json::json!({ "action_type": "InstanceStart" });
-        if let Err(e) = put_json(&api_sock, "/actions", &start) {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = fs::remove_dir_all(&workdir);
-            return Err(e.into());
-        }
-        // 7. Loop: poll for `done`, read result, write next
-        //    command. Per-command wall-clock cap.
+        // 4. Prepare a fresh session. v0.5's one-shot
+        //    path always prepares; the reuse path
+        //    (v0.5 worker pool) will use an already-
+        //    prepared session via the
+        //    `ReusableBackend::prepare` impl.
+        let mut session = VmSession::prepare(cfg, &fc_path, &assets)?;
+        // 5. Run N commands on the live VM. The
+        //    per-command work (write cmd.sh, touch
+        //    next, poll done, read result, build
+        //    outcome + audit entry) is in
+        //    VmSession::run_command. We write the
+        //    audit entry per command (Phase 3.6)
+        //    and push the outcome.
         let mut outcomes = Vec::with_capacity(plan.commands.len());
-        let wall = Duration::from_secs(cfg.limits.wall_clock_seconds as u64);
-        let assets_dir = assets
-            .kernel
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_default();
-        for (i, cmd) in plan.commands.iter().enumerate() {
-            let started = Instant::now();
-            let wait_start = Instant::now();
-            // 7a. Wait for the guest to write `done` (or
-            //     fail). The guest's `sleep 0.05` after
-            //     `touch done` gives the host time to write
-            //     the next `next` file before the guest
-            //     re-enters the `while` check.
-            loop {
-                if done_path.exists() {
-                    break;
-                }
-                if let Ok(Some(status)) = child.try_wait() {
-                    // VM died unexpectedly (kernel panic,
-                    // guest poweroff without a `done`).
-                    // Kill cleanly, mark the rest as
-                    // skipped.
-                    let _ = child.wait();
-                    let _ = fs::remove_dir_all(&workdir);
-                    let partial = read_share_result(&share_dir).unwrap_or_default();
-                    outcomes.push(partial_outcome(partial, started.elapsed().as_millis() as u64));
-                    for _ in (i + 1)..plan.commands.len() {
-                        outcomes.push(skipped_outcome("skipped: VM died"));
-                    }
-                    return Ok(outcomes);
-                }
-                if wait_start.elapsed() >= wall {
-                    // Watchdog — kill the VM and mark this
-                    // command + the rest as hit_resource_cap.
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = fs::remove_dir_all(&workdir);
-                    let partial =
-                        read_share_result(&share_dir).unwrap_or_default();
-                    outcomes.push(partial_outcome(
-                        partial,
-                        started.elapsed().as_millis() as u64,
-                    ));
-                    for _ in (i + 1)..plan.commands.len() {
-                        outcomes.push(skipped_outcome("skipped: previous command timeout"));
-                    }
-                    return Ok(outcomes);
-                }
-                std::thread::sleep(DONE_POLL);
-            }
-            let cmd_wall = started.elapsed().as_millis() as u64;
-            // 7b. Read the result.
-            let result = match read_share_result(&share_dir) {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = fs::remove_dir_all(&workdir);
-                    return Err(BackendError::ApiSocket(format!(
-                        "read share result: {e}"
-                    )));
-                }
-            };
-            let outcome = RunOutcome {
-                exit_code: result.exit_code,
-                stdout: result.stdout.clone(),
-                stderr: result.stderr.clone(),
-                duration_ms: cmd_wall,
-                hit_resource_cap: false,
-            };
-            // 7c. Per-Command audit entry. Phase 3.6:
-            //     populate `genome_id` from the plan.
-            let entry = RunAuditEntry {
-                ts: chrono::Utc::now().to_rfc3339(),
-                genome_id: Some(plan.genome_id.0.to_string()),
-                program: cmd.program.clone(),
-                args: cmd.args.clone(),
-                kernel_sha256: assets.kernel_sha256.clone(),
-                rootfs_sha256: assets.rootfs_sha256.clone(),
-                duration_ms: cmd_wall,
-                exit_code: result.exit_code,
-                hit_resource_cap: false,
-                stdout: result.stdout.clone(),
-                stderr: result.stderr.clone(),
-                firecracker_pid: Some(pid),
-                assets_dir: assets_dir.clone(),
-                audit_log_dir: cfg.audit_log_dir.clone(),
-            };
-            if let Err(e) = write_audit_entry(cfg, &entry) {
+        for cmd in &plan.commands {
+            let args: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
+            // On Err, the session is dropped, Drop
+            // fires the kill + remove_workdir
+            // safety net. We propagate the error
+            // and the caller sees the per-command
+            // failure.
+            let result = session.run_command(
+                cfg,
+                Some(&plan.genome_id.0.to_string()),
+                &cmd.program,
+                &args,
+            )?;
+            // Per-Command audit entry. The audit
+            // log is the safety trail; the
+            // runtime writes it for every
+            // command regardless of `result.session_dead`.
+            if let Err(e) = write_audit_entry(cfg, &result.audit_entry) {
                 tracing::warn!(error = %e, "audit log write failed");
             }
-            outcomes.push(outcome);
-            // 7d. If there are more commands, rewrite
-            //     `cmd.sh` and re-touch `next`. The guest
-            //     has a `sleep 0.05` after `touch done`
-            //     which gives us this window.
-            if i + 1 < plan.commands.len() {
-                let next_cmd = &plan.commands[i + 1];
-                let next_args: Vec<&str> =
-                    next_cmd.args.iter().map(String::as_str).collect();
-                if let Err(e) = write_cmd_share(&share_dir, &next_cmd.program, &next_args) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = fs::remove_dir_all(&workdir);
-                    return Err(BackendError::Spawn(format!(
-                        "rewrite share: {e}"
-                    )));
+            outcomes.push(result.outcome);
+            if result.session_dead {
+                // The VM died (kernel panic or
+                // watchdog kill). The session is
+                // dead. Mark the remaining
+                // commands as skipped and
+                // shutdown.
+                for _ in outcomes.len()..plan.commands.len() {
+                    outcomes.push(skipped_outcome("skipped: VM died"));
                 }
-                let _ = fs::remove_file(&done_path);
-                if let Err(e) = fs::write(&next_path, b"") {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = fs::remove_dir_all(&workdir);
-                    return Err(BackendError::Spawn(format!(
-                        "rewrite next: {e}"
-                    )));
-                }
-            } else {
-                // Last command — don't re-touch `next`, so
-                // the guest's `while` exits, umounts, and
-                // powers off.
-                let _ = fs::remove_file(&next_path);
+                let _ = session.shutdown();
+                return Ok(outcomes);
             }
         }
-        // 8. Best-effort: wait for the guest to power off.
-        //     The VM should exit on its own after the last
-        //     command (no `next`). We don't fail the run if
-        //     the wait is slow — the per-Command outcomes
-        //     are already collected.
-        let _ = child.wait();
-        let _ = fs::remove_dir_all(&workdir);
+        // 6. Shutdown: remove `next` (signals the
+        //    guest to exit the polling loop, umount,
+        //    and poweroff), wait for the child to
+        //    exit, remove the workdir. Matches the
+        //    v0.1 / v0.4 one-shot behavior.
+        let _ = session.shutdown();
         Ok(outcomes)
     }
 
