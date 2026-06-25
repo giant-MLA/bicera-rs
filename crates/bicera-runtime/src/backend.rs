@@ -581,16 +581,56 @@ pub(crate) fn gvisor_explicit_path(b: &GvisorBackend) -> Option<&std::path::Path
 // -- Firecracker backend --------------------------------------------------
 
 /// Firecracker microVM backend. Real Phase 3.3+ work.
+///
+/// v0.5: the struct holds two Linux + x86_64 fields
+/// for the per-VM reuse path:
+/// * `session: Mutex<Option<VmSession>>` — the
+///   long-lived microVM, if `ReusableBackend::prepare`
+///   has been called. `None` means "oneshot mode"
+///   (the v0.4 / v0.4.1 contract: every `run_plan`
+///   call boots a fresh microVM).
+/// * `boot_config: RuntimeConfig` — the config used
+///   at `prepare` time. The `run` and `run_plan`
+///   trait methods still take a `&RuntimeConfig`
+///   parameter (for back-compat with the v0.1
+///   signature); the boot uses `boot_config`.
+///
+/// The Windows target compiles without these fields
+/// (the `#[cfg]` gate excludes them). On Windows the
+/// `WslBridge` is the active backend; `FirecrackerBackend`
+/// on Windows is just a stub used by `detect_backend`'s
+/// PATH probe.
 pub struct FirecrackerBackend {
     #[allow(dead_code)]
     explicit_path: Option<PathBuf>,
+    /// v0.5: the prepared microVM, if any. `None`
+    /// on Windows (the field is cfg-gated).
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    session: Mutex<Option<crate::firecracker::VmSession>>,
+    /// v0.5: the config used at `prepare` time.
+    /// Default constructor uses `RuntimeConfig::default()`;
+    /// `with_config` sets it to the caller's value.
+    /// The `run` / `run_plan` trait methods take
+    /// `&RuntimeConfig` as a parameter; the boot
+    /// uses this stored config.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    boot_config: Mutex<RuntimeConfig>,
 }
 
 impl FirecrackerBackend {
     /// Construct with the default PATH-probe.
+    /// `boot_config` is `RuntimeConfig::default()`.
+    /// On Linux, the operator should call
+    /// `with_config(cfg)` before
+    /// `ReusableBackend::prepare` to set the assets
+    /// dir + memory limit + wall-clock cap.
     pub fn new() -> Self {
         Self {
             explicit_path: None,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            session: Mutex::new(None),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            boot_config: Mutex::new(RuntimeConfig::default()),
         }
     }
     /// Pin the backend to a specific `firecracker` path. See
@@ -598,7 +638,36 @@ impl FirecrackerBackend {
     pub fn with_explicit_path(path: PathBuf) -> Self {
         Self {
             explicit_path: Some(path),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            session: Mutex::new(None),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            boot_config: Mutex::new(RuntimeConfig::default()),
         }
+    }
+    /// v0.5: construct with an explicit boot config.
+    /// The config is the one used by
+    /// `ReusableBackend::prepare` to boot the
+    /// microVM. The `run` and `run_plan` trait
+    /// methods continue to take a `&RuntimeConfig`
+    /// parameter; the boot config is independent.
+    pub fn with_config(cfg: RuntimeConfig) -> Self {
+        Self {
+            explicit_path: None,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            session: Mutex::new(None),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            boot_config: Mutex::new(cfg),
+        }
+    }
+    /// v0.5: set the boot config in place. Used by
+    /// the runtime to configure the backend before
+    /// `ReusableBackend::prepare`. Idempotent
+    /// (replacing an already-set config is allowed;
+    /// the typical use is "set once before
+    /// prepare").
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub fn set_boot_config(&self, cfg: RuntimeConfig) {
+        *self.boot_config.lock().unwrap() = cfg;
     }
 }
 

@@ -42,7 +42,7 @@ use crate::config::{NetworkPolicy, RuntimeConfig};
 use crate::emitter::RuntimePlan;
 use crate::probe::probe_on_path;
 use crate::shell::shell_quote;
-use crate::backend::{BackendError, BackendKind, RunOutcome, RuntimeBackend};
+use crate::backend::{BackendError, BackendKind, ReusableBackend, RunOutcome, RuntimeBackend};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -928,25 +928,6 @@ impl VmSession {
         }
     }
 
-    /// Take the child out of the session, leaving
-    /// the session in a "shutdown" state. This is
-    /// a workaround for `Child::wait` requiring
-    /// `&mut` while we want to consume the session
-    /// by value in `Drop`. The caller uses this in
-    /// `shutdown` to do an explicit wait before
-    /// killing.
-    fn take_child(&mut self) -> Child {
-        // We can't actually move the child out of
-        // a borrowed `&mut self` and leave the
-        // session usable, so we use `std::mem::replace`
-        // with a dummy. The dummy is never read; if
-        // the caller calls any method after
-        // `take_child`, the behavior is undefined
-        // (the caller is expected to drop the
-        // session immediately).
-        std::mem::replace(&mut self.child, dummy_child())
-    }
-
     /// Best-effort: kill the child + remove the
     /// workdir. Idempotent (the second call is a
     /// no-op). Returns `Ok(())` even if the kill
@@ -970,25 +951,6 @@ impl VmSession {
     pub fn pid(&self) -> u32 {
         self.pid
     }
-}
-
-/// A dummy `Child` used by `VmSession::take_child`.
-/// Never actually run; the file descriptors are
-/// invalid but the struct is valid. The caller is
-/// expected to drop the session immediately after
-/// `take_child`, so the dummy is never read.
-fn dummy_child() -> Child {
-    // `Command::spawn` is the only public way to
-    // get a `Child`. We spawn a process that exits
-    // immediately and reuse its `Child`. The
-    // pid is meaningless; the fds are inherited
-    // and will be closed on drop.
-    Command::new("true")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn `true` for dummy Child")
 }
 
 impl Drop for VmSession {
@@ -1200,53 +1162,82 @@ impl RuntimeBackend for crate::backend::FirecrackerBackend {
         if plan.commands.is_empty() {
             return Err(BackendError::Spawn("empty plan".into()));
         }
-        // 3. Firecracker binary + assets. v0.5: the boot
-        //    logic lives in VmSession::prepare, not in
-        //    this method.
+        // 3. Reuse path: a `WorkerPool` (or
+        //    operator-driven `prepare`) has
+        //    pre-prepared a session. Run N
+        //    commands on the live VM and return;
+        //    don't shutdown. The next `run_plan`
+        //    call reuses the same VM.
+        if let Ok(mut session_slot) = self.session.lock() {
+            if let Some(session) = session_slot.as_mut() {
+                let mut outcomes = Vec::with_capacity(plan.commands.len());
+                for cmd in &plan.commands {
+                    let args: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
+                    let result = session.run_command(
+                        cfg,
+                        Some(&plan.genome_id.0.to_string()),
+                        &cmd.program,
+                        &args,
+                    )?;
+                    if let Err(e) = write_audit_entry(cfg, &result.audit_entry) {
+                        tracing::warn!(error = %e, "audit log write failed");
+                    }
+                    outcomes.push(result.outcome);
+                    if result.session_dead {
+                        // The session is dead.
+                        // Take it out of the
+                        // slot, shut it down,
+                        // mark the remaining
+                        // commands as skipped,
+                        // return. The next
+                        // `run_plan` call will
+                        // see `None` and take
+                        // the one-shot path
+                        // (or trigger a
+                        // `WorkerPool::replace_dead_workers`
+                        // → `prepare`).
+                        let dead = session_slot.take().unwrap();
+                        for _ in outcomes.len()..plan.commands.len() {
+                            outcomes.push(skipped_outcome("skipped: VM died"));
+                        }
+                        let _ = dead.shutdown();
+                        return Ok(outcomes);
+                    }
+                }
+                // VM stays alive for the next
+                // `run_plan` call. The
+                // `WorkerPool` (or the operator)
+                // calls `shutdown` between
+                // batches / when the worker is
+                // replaced.
+                return Ok(outcomes);
+            }
+        }
+        // 4. One-shot path: prepare a fresh
+        //    session, run N commands, shutdown.
+        //    Matches the v0.1 / v0.4 / v0.4.1
+        //    contract. Used when the operator
+        //    hasn't called `prepare` (the
+        //    default for backends that don't
+        //    use the WorkerPool).
         let fc_path = probe_on_path("firecracker")
             .ok_or(BackendError::NotInstalled(BackendKind::Firecracker))?;
         let assets = FirecrackerAssets::discover(cfg)?;
-        // 4. Prepare a fresh session. v0.5's one-shot
-        //    path always prepares; the reuse path
-        //    (v0.5 worker pool) will use an already-
-        //    prepared session via the
-        //    `ReusableBackend::prepare` impl.
         let mut session = VmSession::prepare(cfg, &fc_path, &assets)?;
-        // 5. Run N commands on the live VM. The
-        //    per-command work (write cmd.sh, touch
-        //    next, poll done, read result, build
-        //    outcome + audit entry) is in
-        //    VmSession::run_command. We write the
-        //    audit entry per command (Phase 3.6)
-        //    and push the outcome.
         let mut outcomes = Vec::with_capacity(plan.commands.len());
         for cmd in &plan.commands {
             let args: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
-            // On Err, the session is dropped, Drop
-            // fires the kill + remove_workdir
-            // safety net. We propagate the error
-            // and the caller sees the per-command
-            // failure.
             let result = session.run_command(
                 cfg,
                 Some(&plan.genome_id.0.to_string()),
                 &cmd.program,
                 &args,
             )?;
-            // Per-Command audit entry. The audit
-            // log is the safety trail; the
-            // runtime writes it for every
-            // command regardless of `result.session_dead`.
             if let Err(e) = write_audit_entry(cfg, &result.audit_entry) {
                 tracing::warn!(error = %e, "audit log write failed");
             }
             outcomes.push(result.outcome);
             if result.session_dead {
-                // The VM died (kernel panic or
-                // watchdog kill). The session is
-                // dead. Mark the remaining
-                // commands as skipped and
-                // shutdown.
                 for _ in outcomes.len()..plan.commands.len() {
                     outcomes.push(skipped_outcome("skipped: VM died"));
                 }
@@ -1254,11 +1245,6 @@ impl RuntimeBackend for crate::backend::FirecrackerBackend {
                 return Ok(outcomes);
             }
         }
-        // 6. Shutdown: remove `next` (signals the
-        //    guest to exit the polling loop, umount,
-        //    and poweroff), wait for the child to
-        //    exit, remove the workdir. Matches the
-        //    v0.1 / v0.4 one-shot behavior.
         let _ = session.shutdown();
         Ok(outcomes)
     }
@@ -1509,6 +1495,98 @@ impl RuntimeBackend for crate::backend::FirecrackerBackend {
         RunPlansOutcome {
             results,
             peak_concurrency,
+        }
+    }
+}
+
+/// v0.5: per-VM reuse. `ReusableBackend` is the
+/// v0.3 subtrait that gives long-lived VMs a
+/// `prepare` / `shutdown` / `is_alive` lifecycle
+/// on top of `RuntimeBackend`. The trait's
+/// default impls are no-op + `true`; Firecracker's
+/// v0.5 override actually boots a microVM and
+/// keeps it alive across many `run_plan` calls.
+///
+/// **Why a Linux + x86_64 only impl.** The struct
+/// is `#[cfg]`-gated on every backend file, so
+/// the `ReusableBackend` impl is too. On Windows,
+/// `WslBridge` is the active backend; the
+/// `FirecrackerBackend` struct exists only for
+/// the `detect_backend` PATH probe (which doesn't
+/// `prepare`).
+impl ReusableBackend for crate::backend::FirecrackerBackend {
+    /// Boot a microVM and store the session in
+    /// the backend. Subsequent `run_plan` calls
+    /// use the prepared session (no reboot per
+    /// call) until `shutdown` is called. Uses
+    /// the backend's `boot_config` for the
+    /// `assets_dir` / `memory_mb` /
+    /// `wall_clock_seconds` settings.
+    ///
+    /// **Idempotency.** A second `prepare` call
+    /// without a `shutdown` in between: the
+    /// existing session is shut down (best-
+    /// effort) and replaced. The operator
+    /// shouldn't call `prepare` twice; the
+    /// idempotency is for safety (a buggy
+    /// `WorkerPool::replace_dead_workers` could
+    /// double-prepare).
+    fn prepare(&mut self) -> Result<(), BackendError> {
+        // Lock the session slot. If a session
+        // already exists, shut it down (best-
+        // effort) and replace. The lock is held
+        // across the shutdown to prevent
+        // concurrent `run_plan` calls from
+        // racing the replacement.
+        let mut session_slot = self.session.lock().unwrap();
+        if let Some(old) = session_slot.take() {
+            let _ = old.shutdown();
+        }
+        // Boot config. `boot_config` is always
+        // set (default in `new()`, or via
+        // `with_config` / `set_boot_config`).
+        let cfg = self.boot_config.lock().unwrap().clone();
+        // Discover firecracker + assets.
+        let fc_path = probe_on_path("firecracker")
+            .ok_or(BackendError::NotInstalled(BackendKind::Firecracker))?;
+        let assets = FirecrackerAssets::discover(&cfg)?;
+        // Boot. VmSession::prepare handles its
+        // own cleanup on failure (kill child +
+        // remove workdir) and returns the
+        // session on success.
+        let session = VmSession::prepare(&cfg, &fc_path, &assets)?;
+        *session_slot = Some(session);
+        Ok(())
+    }
+
+    /// Best-effort: kill the child + remove
+    /// the workdir. Idempotent. The session is
+    /// taken out of the slot before shutdown so
+    /// a follow-up `prepare` is a clean
+    /// operation.
+    fn shutdown(&mut self) -> Result<(), BackendError> {
+        let mut session_slot = self.session.lock().unwrap();
+        if let Some(session) = session_slot.take() {
+            let _ = session.shutdown();
+        }
+        Ok(())
+    }
+
+    /// `true` iff the prepared microVM is still
+    /// running. `true` is also returned when
+    /// no session is prepared (the backend is
+    /// "oneshot mode"; every `run_plan` boots
+    /// a fresh VM, which is the v0.4 / v0.4.1
+    /// contract). The WorkerPool uses this to
+    /// detect a dead worker and call
+    /// `replace_dead_workers`.
+    fn is_alive(&self) -> bool {
+        match self.session.lock() {
+            Ok(mut g) => match g.as_mut() {
+                Some(s) => s.is_alive(),
+                None => true,
+            },
+            Err(_) => false,
         }
     }
 }
