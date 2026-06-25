@@ -2316,6 +2316,176 @@ mod tests {
             "parallel wall-clock {parallel_ms}ms exceeds predicted {predicted_ms}ms (waves={waves}, baseline={baseline_ms}ms, margin={MARGIN}x bound={bound_ms}ms) — concurrent boots regressed to serial"
         );
     }
+
+    // -- v0.5: ReusableBackend lifecycle tests ---------
+
+    /// `ReusableBackend::prepare` on a host
+    /// without `firecracker` on `$PATH` returns
+    /// `BackendError::NotInstalled(Firecracker)`.
+    /// This test runs on any Linux + x86_64 host
+    /// (no KVM or cached assets needed) — the
+    /// PATH probe fails before the asset
+    /// discovery.
+    #[test]
+    fn reusable_backend_prepare_returns_not_installed_when_firecracker_missing() {
+        // Build a backend with a `with_explicit_path`
+        // that points at a file that doesn't exist.
+        // The PATH probe would also fail (assuming
+        // the test host doesn't have firecracker
+        // — common in CI); the explicit path is
+        // a stronger guarantee.
+        let mut backend = crate::backend::FirecrackerBackend::with_explicit_path(
+            std::path::PathBuf::from("/definitely/not/a/real/path/bicera-fc-shim"),
+        );
+        let res = backend.prepare();
+        match res {
+            Err(BackendError::NotInstalled(kind)) => {
+                assert_eq!(kind, BackendKind::Firecracker);
+            }
+            Err(BackendError::Asset(msg)) => {
+                // The PATH probe found firecracker
+                // (the test host has it) but the
+                // asset discovery failed. Acceptable
+                // on hosts with firecracker but no
+                // cached assets.
+                assert!(
+                    msg.contains("asset") || msg.contains("manifest"),
+                    "got: {msg}"
+                );
+            }
+            Err(other) => panic!("expected NotInstalled or Asset, got {other:?}"),
+            Ok(()) => panic!("prepare should not succeed on a host without firecracker + assets"),
+        }
+    }
+
+    /// `ReusableBackend::shutdown` is idempotent.
+    /// Calling it on a fresh backend (no session)
+    /// returns `Ok(())`. The session slot is
+    /// `None`; the `take()` returns `None`; the
+    /// `if let Some(...)` branch is skipped; the
+    /// function returns `Ok(())`. The default
+    /// trait impls also do nothing, but the
+    /// Firecracker override needs to handle the
+    /// `None` case explicitly (the default is
+    /// used by other backends).
+    #[test]
+    fn reusable_backend_shutdown_is_idempotent_on_fresh_backend() {
+        let mut backend = crate::backend::FirecrackerBackend::new();
+        // First shutdown: no session, no-op.
+        assert!(backend.shutdown().is_ok());
+        // Second shutdown: still no session, no-op.
+        assert!(backend.shutdown().is_ok());
+    }
+
+    /// `ReusableBackend::is_alive` returns `true`
+    /// for a backend with no prepared session
+    /// (oneshot mode — every `run_plan` boots a
+    /// fresh VM, which is the v0.4 / v0.4.1
+    /// contract).
+    #[test]
+    fn reusable_backend_is_alive_is_true_for_oneshot_mode() {
+        let backend = crate::backend::FirecrackerBackend::new();
+        assert!(backend.is_alive());
+    }
+
+    /// `ReusableBackend::is_alive` returns `true`
+    /// after a successful `prepare`. We can't
+    /// actually prepare a real microVM in a unit
+    /// test (no KVM), so we exercise the
+    /// `set_boot_config` + `is_alive` path
+    /// without a session: `is_alive` should
+    /// return `true` regardless of the boot
+    /// config.
+    #[test]
+    fn reusable_backend_is_alive_is_true_after_set_boot_config() {
+        let backend = crate::backend::FirecrackerBackend::new();
+        backend.set_boot_config(RuntimeConfig::default());
+        // Still no session; is_alive returns true.
+        assert!(backend.is_alive());
+    }
+
+    /// v0.5: the actual speedup. Gated
+    /// `#[ignore]` because it requires
+    /// firecracker + KVM + cached assets. The
+    /// test:
+    /// 1. Measures 5 fresh `run_plan` calls via
+    ///    the oneshot path (each call boots a
+    ///    fresh VM).
+    /// 2. Prepares one VM via
+    ///    `ReusableBackend::prepare`, then
+    ///    measures 5 `run_plan` calls on the
+    ///    prepared session.
+    /// 3. Asserts the reuse wall-clock is
+    ///    significantly less than the oneshot
+    ///    wall-clock. The expected speedup is
+    ///    roughly 5x (5 plans on 1 VM = 1 boot;
+    ///    5 plans on 5 fresh VMs = 5 boots).
+    ///    Real KVM hosts should see ~4-5x; the
+    ///    test allows 1.5x as a conservative
+    ///    bound (the per-plan overhead is shared
+    ///    between the two paths, so the
+    ///    speedup comes from the boot cost
+    ///    alone).
+    #[test]
+    #[ignore = "requires firecracker + KVM + cached assets; run with `cargo test -p bicera-runtime -- --ignored`"]
+    fn reuse_amortises_boot_cost_across_plans() {
+        const N: usize = 5;
+        const MIN_SPEEDUP: f64 = 1.5;
+
+        let cfg = RuntimeConfig::default();
+        let mut backend = crate::backend::FirecrackerBackend::new();
+        let plans: Vec<RuntimePlan> = (0..N)
+            .map(|i| {
+                let g = Genome::new(
+                    GenomeId(3_000 + i as u64),
+                    vec![
+                        Trait::ScanFile {
+                            path_pattern: "/var/log".into(),
+                            recursive: true,
+                        },
+                        Trait::LogAlert {
+                            severity: 3,
+                            channel: "ops".into(),
+                        },
+                    ],
+                    Generation(0),
+                    Lineage::seed(),
+                    "test",
+                )
+                .expect("non-empty");
+                RuntimeEmitter::new().emit(&g).expect("emit")
+            })
+            .collect();
+
+        // 1. Oneshot baseline. 5 `run_plan` calls,
+        //    each boots a fresh VM.
+        let oneshot_start = Instant::now();
+        for plan in &plans {
+            backend.run_plan(&cfg, plan).expect("oneshot run_plan");
+        }
+        let oneshot_ms = oneshot_start.elapsed().as_millis() as u64;
+        // 2. Prepare one VM.
+        backend.prepare().expect("prepare");
+        // 3. Reuse path. 5 `run_plan` calls on
+        //    the prepared VM. No reboots.
+        let reuse_start = Instant::now();
+        for plan in &plans {
+            backend.run_plan(&cfg, plan).expect("reuse run_plan");
+        }
+        let reuse_ms = reuse_start.elapsed().as_millis() as u64;
+        // 4. Shutdown the prepared VM.
+        backend.shutdown().expect("shutdown");
+
+        // 5. Assert the speedup. The reuse
+        //    wall-clock should be at least
+        //    `MIN_SPEEDUP`x faster than the
+        //    oneshot wall-clock.
+        let speedup = oneshot_ms as f64 / reuse_ms.max(1) as f64;
+        assert!(
+            speedup >= MIN_SPEEDUP,
+            "reuse wall-clock {reuse_ms}ms is not significantly faster than oneshot {oneshot_ms}ms (speedup={speedup:.2}x, min={MIN_SPEEDUP}x) — reuse path didn't amortise the boot cost"
+        );
+    }
 }
     }
 }
