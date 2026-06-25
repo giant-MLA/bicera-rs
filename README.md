@@ -434,6 +434,74 @@ per-command audit trail from the real sandbox.
   sandboxes in parallel with the same
   `cfg.max_concurrent` cap as Firecracker.
 
+## Project status (Chapter 11 — "v0.5 per-VM reuse")
+
+* ✅ **`VmSession` struct** in `firecracker.rs`
+  (`pub(crate)`). Holds the long-lived
+  microVM state (child, API socket, workdir,
+  share sentinels, asset metadata) and
+  exposes the lifecycle: `prepare` (boot),
+  `run_command` (per-command work),
+  `is_alive`, `shutdown`. `Drop` is the
+  safety net (kill + remove workdir on
+  every drop, even if `shutdown` was
+  called).
+* ✅ **`ReusableBackend for FirecrackerBackend`**
+  (Linux + x86_64 only). `prepare` shuts
+  down any existing session (best-effort)
+  and boots a fresh one via
+  `VmSession::prepare`; `shutdown` is
+  idempotent; `is_alive` returns `true`
+  for oneshot mode (no session) or a
+  live session, `false` for a dead child.
+* ✅ **`FirecrackerBackend` struct gains
+  the `session` and `boot_config` fields**
+  (both `#[cfg]`-gated on Linux + x86_64
+  so Windows + macOS compile unchanged).
+  New constructors: `with_config(cfg)` for
+  the `WorkerPool` factory; `set_boot_config`
+  for in-place reconfiguration.
+* ✅ **`run_plan` reuse path** — at the
+  top, checks for a pre-prepared session.
+  If `Some`, runs N commands on the live
+  VM and returns (the VM stays alive for
+  the next call). If the session dies
+  mid-run, it's taken out of the slot +
+  shut down + remaining commands marked
+  as skipped. The one-shot path (no
+  prepared session) is unchanged.
+* ✅ **Tests**: 4 unit tests cover the
+  `ReusableBackend` lifecycle (prepare
+  returns `NotInstalled` on a host without
+  firecracker, shutdown is idempotent,
+  is_alive is true for oneshot mode +
+  after `set_boot_config`). The 4 tests
+  are gated on Linux + x86_64; the unit
+  tests run on any Linux host regardless
+  of KVM. A 5th test, `#[ignore]` and
+  gated on KVM, asserts the actual v0.5
+  speedup: 5 `run_plan` calls on one
+  prepared VM complete in at least 1.5x
+  less wall-clock than 5 oneshot calls.
+  Real KVM hosts should see 4-5x. The
+  runtime crate test count is **115** (was
+  111 in v0.4.1; the 4 new tests + the
+  KVM-gated one).
+* **v0.5 caveat:** v0.5 is *amortised*
+  boots, not *concurrent* boots (v0.4).
+  They're orthogonal: v0.5 + v0.4 is the
+  production deployment (a `WorkerPool`
+  of N long-lived VMs, each with a
+  `run_plans_parallel` fan-out for the
+  cross-plan concurrency). v0.5 is also
+  Linux + x86_64 only; gVisor and
+  containerd inherit the default
+  `ReusableBackend` impl (no-op + `true`)
+  and the oneshot mode for now. The
+  `WslBridge` continues to use its
+  custom `run_plan` method (not a
+  `ReusableBackend` trait impl).
+
 ## Project status (Chapter 5 — "ML scoring + drift + calibration")
 
 * ✅ **Hand-rolled MLP** learns the symbolic-sandbox oracle

@@ -966,3 +966,219 @@ and `outcome.peak_concurrency`; the two
 tests assert on the default's sequential
 peak.
 
+## v0.5 — Per-VM reuse (Chapter 11)
+
+v0.4 / v0.4.1 give concurrent boots of
+fresh microVMs. v0.5 gives *amortised*
+boots: one microVM lives across many
+`run_plan` calls, paying the ~125 ms
+boot cost once instead of N times. The
+two are orthogonal: v0.4 is "N VMs
+booting simultaneously"; v0.5 is "1 VM
+serving N calls sequentially". A
+production deployment runs both
+(`run_plans_parallel` for the cross-plan
+fan-out + `ReusableBackend::prepare` for
+the per-worker long-lived VM).
+
+### `VmSession` — the long-lived microVM
+
+The unit of reuse is `VmSession`, a
+`pub(crate)` type in `firecracker.rs`:
+
+* `VmSession::prepare(cfg, fc_path,
+  assets) -> Result<VmSession>` — boot a
+  fresh microVM. The firecracker child
+  spawns; the API socket is created; the
+  machine-config / boot-source /
+  drives/rootfs / fs configs are PUT;
+  `InstanceStart` is issued. The boot
+  does *not* touch `next` or `cmd.sh` on
+  purpose — the guest's init loop is left
+  idle until the first `run_command` is
+  the "prime". All cleanup-on-error paths
+  follow the existing per-Plan style
+  (kill child + remove workdir on every
+  `?`).
+* `VmSession::run_command(cfg,
+  genome_id, program, args) ->
+  Result<RunCommandResult>` — write
+  `cmd.sh`, remove stale `done`, touch
+  `next`, poll for `done` (20 ms
+  interval), read result, build
+  `RunOutcome` + `RunAuditEntry`. The
+  per-command wall-clock cap comes from
+  `cfg.limits.wall_clock_seconds`. On
+  kernel panic, watchdog timeout, or
+  read-share-result error, the function
+  returns the partial result with
+  `hit_resource_cap = true` (or
+  `Err(...)`) and a `session_dead: bool`
+  flag; the caller is expected to call
+  `VmSession::shutdown` after the current
+  `run_plan` finishes.
+* `VmSession::is_alive(&mut self) -> bool`
+  — `try_wait` on the child. The
+  `WorkerPool` uses this between
+  `run_plan` calls to detect a dead
+  worker; a dead worker is replaced via
+  `replace_dead_workers`.
+* `VmSession::shutdown(self) -> Result<()>` —
+  signal the guest to exit the polling
+  loop (remove `next`), wait for the
+  child to umount + poweroff, remove the
+  workdir. Best-effort (errors are
+  swallowed because the caller is going
+  to drop the session anyway).
+* `Drop for VmSession` — kill the child +
+  remove the workdir. The safety net for
+  panics and early returns; the explicit
+  `shutdown` is the primary cleanup path.
+
+### `ReusableBackend` for `FirecrackerBackend`
+
+The v0.3 `ReusableBackend` subtrait (in
+`backend.rs`) gains a real impl on
+`FirecrackerBackend` (Linux + x86_64
+only; the `#[cfg]`-gated struct + impl
+are absent on Windows + macOS). The
+trait's three methods:
+
+* `prepare(&mut self)` — shut down any
+  existing session (best-effort, in case
+  of double-prepare), discover
+  firecracker + assets, call
+  `VmSession::prepare`, store the session
+  in the slot. The lock is held across
+  the shutdown to prevent concurrent
+  `run_plan` from racing the replacement.
+* `shutdown(&mut self)` — take the
+  session out of the slot and call its
+  `shutdown`. Idempotent.
+* `is_alive(&self) -> bool` — `true` if
+  no session (oneshot mode, the v0.4 /
+  v0.4.1 contract), or if the session's
+  child is still running. `false` on a
+  dead child or a poisoned mutex. The
+  `WorkerPool` uses this to detect dead
+  workers.
+
+The `FirecrackerBackend` struct gains
+two Linux + x86_64 fields (gated):
+
+* `session: Mutex<Option<VmSession>>` —
+  the prepared microVM. `None` means
+  oneshot mode.
+* `boot_config: Mutex<RuntimeConfig>` —
+  the config used at `prepare` time. Set
+  via `with_config(cfg)` (constructor)
+  or `set_boot_config(cfg)` (setter). The
+  `run` and `run_plan` trait methods
+  continue to take `&RuntimeConfig` as
+  a parameter; the boot config is
+  independent.
+
+The new constructors on
+`FirecrackerBackend`:
+
+* `with_config(cfg: RuntimeConfig) ->
+  Self` — construct with an explicit
+  boot config. The `WorkerPool` factory
+  uses this to give each worker its
+  own config.
+* `set_boot_config(&self, cfg:
+  RuntimeConfig)` — set the boot config
+  in place on an existing backend.
+  Idempotent.
+
+### The reuse path in `run_plan`
+
+The trait's `run_plan` method (Linux +
+x86_64) now checks for a pre-prepared
+session at the top:
+
+```rust
+if let Ok(mut session_slot) = self.session.lock() {
+    if let Some(session) = session_slot.as_mut() {
+        // Reuse path: run N commands on the
+        // live VM, return. The VM stays alive
+        // for the next run_plan call.
+        for cmd in &plan.commands {
+            // ... session.run_command ...
+        }
+        return Ok(outcomes);
+    }
+}
+// One-shot path (no prepared session):
+// VmSession::prepare + run N + shutdown.
+```
+
+The reuse path doesn't call `shutdown`
+at the end — the VM stays alive for the
+next call. If the session dies mid-run
+(VM panic, watchdog kill), it's taken
+out of the slot, shut down, the
+remaining commands are marked as
+skipped, and the function returns. The
+next `run_plan` call sees `None` and
+falls back to the one-shot path.
+
+### What v0.5 is *not*
+
+* **Not a replacement for v0.4.** v0.4
+  boots N microVMs concurrently; v0.5
+  reuses one microVM. A mixed round
+  (e.g. `run_plans_parallel` + prepared
+  workers) would need the runtime to
+  choose: v0.4 wins on batch throughput
+  (concurrent), v0.5 wins on per-call
+  cost (amortised). The current
+  `RuntimePool` uses v0.4 only; the
+  `WorkerPool` (v0.3) is the v0.5 entry
+  point. v0.5.1 (a future work) will
+  let the runtime compose both: a
+  `WorkerPool` of N long-lived VMs, each
+  with a `run_plans_parallel` fan-out.
+* **Not a `ReusableBackend` impl for
+  gVisor / containerd / WslBridge.**
+  Only `FirecrackerBackend` implements
+  it (Linux + x86_64 only; the trait's
+  default `prepare` / `shutdown` /
+  `is_alive` are no-op + `true` for the
+  other backends). v0.5.1 will lift
+  gVisor and containerd.
+* **Not a `ReusableBackend` impl for
+  gVisor / containerd in the runtime
+  fan-out.** The v0.4.1 fan-out helper
+  (`run_plans_parallel_fanout`) is the
+  runtime's path. The `WorkerPool` is the
+  v0.5 path. The two are independent.
+
+### What v0.5 enables
+
+* **The 100-microVMs-in-12-seconds
+  headline.** 100 plans on a `WorkerPool`
+  of 8 long-lived VMs: each VM serves
+  ~12 plans, paying the 125 ms boot
+  cost once. Wall-clock is
+  `(100 / 8) × (per_plan_ms + 0)`
+  = `12.5 × per_plan_ms`, not
+  `100 × 125 ms`. On a real KVM host
+  with `per_plan_ms ≈ 100 ms`, that's
+  ~1.25 seconds instead of 12.5.
+* **Operator-side configuration.** The
+  `WorkerPool` factory constructs
+  backends with `with_config(cfg)`. The
+  operator sets `cfg.assets_dir`,
+  `cfg.max_concurrent`, `cfg.limits.*`
+  once and the pool reuses it.
+* **Dead-worker replacement.** The
+  `WorkerPool::replace_dead_workers`
+  method (already there) is the
+  recovery path: a worker whose
+  `is_alive() == false` is replaced
+  with a freshly-prepared backend.
+  The audit log + integrity monitor
+  see the replacement (a new
+  `firecracker_pid` per plan).
+
