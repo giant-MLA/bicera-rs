@@ -58,7 +58,8 @@ use crate::config::{NetworkPolicy, RuntimeConfig};
 use crate::firecracker::FirecrackerAssets;
 use crate::probe::probe_on_path;
 use crate::shell::shell_quote;
-use crate::backend::{BackendError, BackendKind, RunOutcome, RuntimeBackend};
+use crate::backend::{BackendError, BackendKind, RunOutcome, RunPlansOutcome, RuntimeBackend};
+use crate::emitter::RuntimePlan;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -292,6 +293,104 @@ impl RuntimeBackend for crate::backend::GvisorBackend {
             }),
         }
     }
+
+    /// v0.4.1: run N [`RuntimePlan`]s in parallel,
+    /// each in its own `runsc` sandbox.
+    ///
+    /// The default impl in `backend.rs` would
+    /// iterate `run_plan × N` (one container per
+    /// `Command`). gVisor v0.4.1 boots N sandboxes
+    /// in parallel — true concurrent `runsc` spawns,
+    /// gated by the same `cfg.max_concurrent` boot
+    /// semaphore Firecracker uses. The per-plan work
+    /// is delegated to the trait's default
+    /// `run_plan` (which calls `self.run` per
+    /// `Command`); the v0.1 contract of "one
+    /// container per `Command`" is preserved — the
+    /// speedup is from N sandboxes booting
+    /// simultaneously, not from any single sandbox
+    /// running multiple commands.
+    ///
+    /// **Why a separate override, not just a
+    /// `RuntimePool` change.** Same reason as
+    /// Firecracker: the boot-semaphore cap is
+    /// per-backend knowledge (gVisor caps
+    /// simultaneous `runsc` spawns; Firecracker
+    /// caps simultaneous KVM boots). Putting the
+    /// parallel loop on the backend keeps that
+    /// knowledge inside the backend; the pool
+    /// stays a thin dispatcher.
+    ///
+    /// The fan-out itself is delegated to the
+    /// shared `run_plans_parallel_fanout` helper
+    /// in `backend.rs` so the boot-semaphore +
+    /// CAS-loop pattern lives in one place.
+    fn run_plans_parallel(
+        &self,
+        cfg: &RuntimeConfig,
+        plans: &[RuntimePlan],
+    ) -> RunPlansOutcome {
+        let n = plans.len();
+        // Empty batch: short-circuit. No thread, no
+        // boot semaphore, no allocation. Peak is 0 —
+        // no work was attempted.
+        if n == 0 {
+            return RunPlansOutcome {
+                results: Vec::new(),
+                peak_concurrency: 0,
+            };
+        }
+        // Safety floor + no-network. The fan-out
+        // helper would happily call `self.run` for
+        // each plan and surface the same error N
+        // times, but the per-thread cost of the
+        // safety-floor check is wasted work when we
+        // already know the config is bad. Short-
+        // circuit at the top of the override.
+        if !cfg.meets_safety_floor() {
+            return RunPlansOutcome {
+                results: (0..n)
+                    .map(|_| {
+                        Err(BackendError::IncompatibleConfig(
+                            "config does not meet safety floor (see RuntimeConfig::meets_safety_floor)"
+                                .into(),
+                        ))
+                    })
+                    .collect(),
+                peak_concurrency: 0,
+            };
+        }
+        if !matches!(cfg.network, NetworkPolicy::Disabled) {
+            return RunPlansOutcome {
+                results: (0..n)
+                    .map(|_| {
+                        Err(BackendError::IncompatibleConfig(format!(
+                            "gVisor sandbox has no NIC; cfg.network = {:?} not supported",
+                            cfg.network
+                        )))
+                    })
+                    .collect(),
+                peak_concurrency: 0,
+            };
+        }
+        // The fan-out. The closure calls
+        // `self.run_plan` (the trait's default,
+        // which iterates `self.run` per
+        // `Command`). The helper handles the boot
+        // semaphore, the peak tracker, and the
+        // order-preserving slot assembly. The
+        // closure is wrapped in an `Arc` so the
+        // helper can share it across the worker
+        // threads; the helper takes `Arc<F>` so
+        // we don't need a `Clone` bound on the
+        // closure (closures capturing by `&`
+        // reference aren't auto-`Clone`).
+        crate::backend::run_plans_parallel_fanout(
+            plans,
+            cfg.max_concurrent,
+            std::sync::Arc::new(|plan| self.run_plan(cfg, plan)),
+        )
+    }
 }
 
 /// Build the OCI runtime spec (`config.json`).
@@ -456,6 +555,8 @@ fn wait_with_timeout(
 mod tests {
     use super::*;
     use crate::config::RuntimeConfig;
+    use crate::emitter::RuntimeEmitter;
+    use bicera_core::{Generation, Genome, GenomeId, Lineage, Trait};
 
     #[test]
     fn run_refuses_unsafe_config() {
@@ -642,5 +743,116 @@ mod tests {
         fs::write(dir.join("exit_code"), b"42\n").unwrap();
         assert_eq!(read_exit_code(&dir), 42);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // -- v0.4.1: run_plans_parallel contract tests -----
+
+    #[test]
+    fn run_plans_parallel_empty_batch_is_noop() {
+        // Same contract as Firecracker: empty
+        // input → RunPlansOutcome { results:
+        // vec![], peak_concurrency: 0 }. No
+        // thread is spawned, no boot semaphore,
+        // no `runsc` invocation. The gVisor
+        // override is gated on Linux; this test
+        // is part of the gVisor test module so
+        // it only runs on Linux hosts.
+        let backend: Box<dyn RuntimeBackend> =
+            Box::new(crate::backend::GvisorBackend::new());
+        let cfg = RuntimeConfig::default();
+        let res = backend.run_plans_parallel(&cfg, &[]);
+        assert!(res.results.is_empty());
+        assert_eq!(res.peak_concurrency, 0);
+    }
+
+    #[test]
+    fn run_plans_parallel_unsafe_config_returns_n_errors() {
+        // A config that violates the safety floor
+        // returns N identical `IncompatibleConfig`
+        // errors with peak_concurrency = 0 (we
+        // refused to boot any `runsc` sandboxes).
+        // This is the gVisor-flavored equivalent
+        // of the Firecracker contract test. The
+        // exact error text is gVisor-specific.
+        let mut cfg = RuntimeConfig::default();
+        cfg.audit_log = false; // violates the floor
+        let backend: Box<dyn RuntimeBackend> =
+            Box::new(crate::backend::GvisorBackend::new());
+        // The plans are 2-element batches so we
+        // can assert on the N=2 shape.
+        let plans: Vec<RuntimePlan> = (0..2)
+            .map(|i| {
+                let g = Genome::new(
+                    GenomeId(1_500 + i),
+                    vec![
+                        Trait::ScanFile {
+                            path_pattern: "/var/log".into(),
+                            recursive: true,
+                        },
+                        Trait::LogAlert {
+                            severity: 3,
+                            channel: "ops".into(),
+                        },
+                    ],
+                    Generation(0),
+                    Lineage::seed(),
+                    "test",
+                )
+                .expect("non-empty");
+                RuntimeEmitter::new().emit(&g).expect("emit")
+            })
+            .collect();
+        let res = backend.run_plans_parallel(&cfg, &plans);
+        assert_eq!(res.results.len(), 2);
+        assert_eq!(res.peak_concurrency, 0);
+        for r in &res.results {
+            match r {
+                Err(BackendError::IncompatibleConfig(msg)) => {
+                    assert!(msg.contains("safety floor"), "got: {msg}");
+                }
+                other => panic!("expected IncompatibleConfig, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn run_plans_parallel_loopback_network_returns_n_errors() {
+        // The network policy check returns N
+        // errors with peak_concurrency = 0.
+        // gVisor's ptrace mode has no NIC; the
+        // safety floor subsumes the network
+        // check.
+        let mut cfg = RuntimeConfig::default();
+        cfg.network = NetworkPolicy::Loopback;
+        let backend: Box<dyn RuntimeBackend> =
+            Box::new(crate::backend::GvisorBackend::new());
+        let plans: Vec<RuntimePlan> = (0..2)
+            .map(|i| {
+                let g = Genome::new(
+                    GenomeId(1_600 + i),
+                    vec![
+                        Trait::ScanFile {
+                            path_pattern: "/var/log".into(),
+                            recursive: true,
+                        },
+                        Trait::LogAlert {
+                            severity: 3,
+                            channel: "ops".into(),
+                        },
+                    ],
+                    Generation(0),
+                    Lineage::seed(),
+                    "test",
+                )
+                .expect("non-empty");
+                RuntimeEmitter::new().emit(&g).expect("emit")
+            })
+            .collect();
+        let res = backend.run_plans_parallel(&cfg, &plans);
+        assert_eq!(res.results.len(), 2);
+        assert_eq!(res.peak_concurrency, 0);
+        for r in &res.results {
+            assert!(matches!(r, Err(BackendError::IncompatibleConfig(_))));
+        }
     }
 }

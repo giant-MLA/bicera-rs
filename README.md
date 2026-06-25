@@ -427,11 +427,12 @@ per-command audit trail from the real sandbox.
   instead of 100 × 125 ms" headline is a
   v0.3+ result; v0.4 is the necessary but not
   sufficient step toward it. gVisor and
-  containerd inherit the sequential default in
-  v0.4 (the v0.4.1 follow-up lifts both into
-  the parallel path — same `std::thread::scope`
-  + boot-semaphore pattern as Firecracker, ~30
-  lines per backend).
+  containerd now override
+  `run_plans_parallel` (v0.4.1) via the
+  shared `run_plans_parallel_fanout` helper
+  in `backend.rs`; both backends boot
+  sandboxes in parallel with the same
+  `cfg.max_concurrent` cap as Firecracker.
 
 ## Project status (Chapter 5 — "ML scoring + drift + calibration")
 

@@ -24,6 +24,9 @@ use crate::config::RuntimeConfig;
 use crate::emitter::RuntimePlan;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use thiserror::Error;
 
 /// Which sandbox backend the runtime should use.
@@ -285,6 +288,178 @@ pub struct RunPlansOutcome {
     /// the backend chose to honour if the batch is
     /// larger.
     pub peak_concurrency: usize,
+}
+
+/// v0.4.1: shared fan-out helper for backends that want
+/// real parallel `run_plans_parallel` boots without
+/// re-implementing the boot-semaphore + CAS-loop
+/// pattern. The helper is `pub(crate)` so the
+/// per-backend files (`gvisor.rs`, `containerd.rs`)
+/// can use it; the trait's default impl still inlines
+/// the sequential loop because the helper requires
+/// `Sync` (and the default's closure passes a `&Self`
+/// reference which is `Sync` for the backends we
+/// care about, but the default doesn't need the
+/// fan-out anyway).
+///
+/// **Why a helper, not a trait default.** The default
+/// impl's contract is "sequential" — for backends that
+/// want real concurrent fan-out (Firecracker / gVisor /
+/// containerd v0.4.1+), the boot-semaphore cap is
+/// caller-controlled (each backend passes its own
+/// `cap` based on `cfg.max_concurrent`). The shared
+/// helper takes the cap as a parameter; each backend
+/// passes its own.
+///
+/// The fan-out is `std::thread::scope`-based (matching
+/// the v0.2 pool's primitive) so a worker panic
+/// still tears down cleanly and we get the
+/// `Send + 'static`-without-borrow ergonomics. The
+/// `Mutex<Option<Result<...>>>` slot pattern is
+/// order-preserving: the final pass walks the slots
+/// in input order, surfacing `Err` for any `None`
+/// left behind (a worker panic mid-run).
+pub(crate) fn run_plans_parallel_fanout<F>(
+    plans: &[RuntimePlan],
+    cap: usize,
+    f: Arc<F>,
+) -> RunPlansOutcome
+where
+    F: Fn(&RuntimePlan) -> Result<Vec<RunOutcome>, BackendError> + Send + Sync + ?Sized,
+{
+    let n = plans.len();
+    // Empty batch: short-circuit. No thread, no
+    // boot semaphore, no allocation. Peak is 0 —
+    // no work was attempted.
+    if n == 0 {
+        return RunPlansOutcome {
+            results: Vec::new(),
+            peak_concurrency: 0,
+        };
+    }
+    // Boot semaphore + peak tracker. The cap is
+    // floor-1 on simultaneous boots, also capped
+    // at `n` (no point having a semaphore of 100
+    // when the batch is 3).
+    let cap = cap.max(1).min(n);
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let slots: Arc<Vec<Mutex<Option<Result<Vec<RunOutcome>, BackendError>>>>> =
+        Arc::new((0..n).map(|_| Mutex::new(None)).collect());
+    // Parallel fan-out. The thread count is
+    // `min(cap, n)`: more threads than boots in
+    // flight would just sleep on the semaphore.
+    let n_workers = cap;
+    std::thread::scope(|s| {
+        for worker_id in 0..n_workers {
+            // Each worker gets its own clone of
+            // the shared boot semaphore + the
+            // peak tracker + the slots arc + the
+            // closure. The closure is shared
+            // across workers via `Arc<F>` (the
+            // helper takes `Arc<F>` so we don't
+            // need a `Clone` bound on the
+            // closure itself).
+            let in_flight = Arc::clone(&in_flight);
+            let peak = Arc::clone(&peak);
+            let slots = Arc::clone(&slots);
+            let f = Arc::clone(&f);
+            s.spawn(move || {
+                let mut next_idx = worker_id;
+                while next_idx < n {
+                    // Claim a boot slot. The loop
+                    // back-offs on contention so we
+                    // don't burn a CPU on a
+                    // 1000-plan / cap=8 batch.
+                    let cur;
+                    loop {
+                        let observed = in_flight.load(Ordering::Acquire);
+                        if observed < cap {
+                            if in_flight
+                                .compare_exchange(
+                                    observed,
+                                    observed + 1,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                )
+                                .is_ok()
+                            {
+                                cur = observed + 1;
+                                break;
+                            }
+                            // Lost the race; retry.
+                            continue;
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    // Bump peak with a CAS loop so
+                    // two workers don't both write a
+                    // stale lower value. The new
+                    // peak candidate is `cur` (the
+                    // post-increment value of
+                    // `in_flight`); the observed
+                    // peak is the current value of
+                    // `peak`. If `cur > observed`,
+                    // try to install it. Retry on
+                    // a CAS miss (a peer installed
+                    // a higher value in the
+                    // meantime).
+                    let mut observed = peak.load(Ordering::Acquire);
+                    while cur > observed {
+                        match peak.compare_exchange(
+                            observed,
+                            cur,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ) {
+                            Ok(_) => break,
+                            Err(actual) => observed = actual,
+                        }
+                    }
+                    // Run the plan via the caller's
+                    // closure. The result is stored
+                    // in the slot for `next_idx`,
+                    // preserving the input →
+                    // output index mapping.
+                    let res = f(&plans[next_idx]);
+                    if let Ok(mut slot) = slots[next_idx].lock() {
+                        *slot = Some(res);
+                    }
+                    in_flight.fetch_sub(1, Ordering::Release);
+                    next_idx += n_workers;
+                }
+            });
+        }
+    });
+    // Assemble. Walking `slots` in input order
+    // preserves the input → output index mapping.
+    // `Arc::as_ref` gives us a `&Vec<...>` so we
+    // can iterate without consuming the Arc
+    // (consuming would mean only the last worker
+    // could release the handle).
+    let results: Vec<Result<Vec<RunOutcome>, BackendError>> = slots
+        .as_ref()
+        .iter()
+        .map(|s| {
+            s.lock().ok().and_then(|mut g| g.take()).unwrap_or_else(|| {
+                Err(BackendError::Spawn(
+                    "run_plans_parallel_fanout: worker panic (no outcome)".into(),
+                ))
+            })
+        })
+        .collect();
+    // The observed peak is the high-water mark of
+    // simultaneous boot attempts. The `max(1)`
+    // floor is defensive: every worker that ran a
+    // plan went through `in_flight.fetch_add(1)`,
+    // so `peak >= 1` whenever `n > 0`. The floor
+    // makes the contract explicit if a future
+    // refactor breaks the invariant.
+    let peak_concurrency = peak.load(Ordering::Acquire).max(1);
+    RunPlansOutcome {
+        results,
+        peak_concurrency,
+    }
 }
 
 /// Errors a backend can produce.

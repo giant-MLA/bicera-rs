@@ -876,17 +876,25 @@ concurrent boots of fresh microVMs, v0.3
 reuses each microVM, v0.4+v0.3 is the
 production deployment.
 
-**gVisor and containerd inherit the
-sequential default.** The v0.4.1 line
-gains `run_plans_parallel` overrides for
-both backends (same `std::thread::scope`
-+ boot-semaphore pattern as Firecracker,
-~30 lines per backend). Until then, a
-mixed-backend round where gVisor or
-containerd is the active backend runs
-sequentially (the pool's `peak_concurrency`
-in that round is `1`, not
-`cfg.max_concurrent`).
+**gVisor and containerd override
+`run_plans_parallel`.** The v0.4.1 line
+lifts both backends into the parallel
+path. Each override uses the shared
+`run_plans_parallel_fanout` helper in
+`backend.rs` (the boot-semaphore +
+CAS-loop pattern lives in one place; each
+backend's override is the empty /
+safety-floor / network-policy short-
+circuits + the call to the helper with a
+closure that calls `self.run_plan`). The
+Linux-only test suite (3 contract tests
+per backend) covers the empty batch, the
+safety-floor rejection, and the
+network-policy rejection. A mixed-backend
+round where gVisor or containerd is the
+active backend now runs in parallel, with
+`peak_concurrency` capped at
+`cfg.max_concurrent`.
 
 **`WslBridge` is unchanged.** The Windows
 bridge has its own `run_plan` (not a trait
