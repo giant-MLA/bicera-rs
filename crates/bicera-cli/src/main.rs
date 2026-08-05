@@ -743,17 +743,22 @@ fn main() -> Result<()> {
 fn runtime_config() {
     let cfg = bicera_runtime::RuntimeConfig::default();
     println!("runtime config (Phase 3.6+: per-Plan execution live):");
-    println!("  network          : {:?}", cfg.network);
-    println!("  storage          : {:?}", cfg.storage);
-    println!("  bind_mount       : {:?}", cfg.bind_mount);
-    println!("  cpu_millicores   : {}", cfg.limits.cpu_millicores);
-    println!("  memory_mb        : {}", cfg.limits.memory_mb);
-    println!("  wall_clock_sec   : {}", cfg.limits.wall_clock_seconds);
-    println!("  pids_max         : {}", cfg.limits.pids_max);
-    println!("  fd_max           : {}", cfg.limits.fd_max);
-    println!("  audit_log        : {}", cfg.audit_log);
-    println!("  audit_log_dir    : {}", cfg.audit_log_dir.display());
-    println!("  safety_floor     : {}", cfg.meets_safety_floor());
+    println!("  network                 : {:?}", cfg.network);
+    println!("  storage                 : {:?}", cfg.storage);
+    println!("  bind_mount              : {:?}", cfg.bind_mount);
+    println!("  cpu_millicores          : {}", cfg.limits.cpu_millicores);
+    println!("  memory_mb               : {}", cfg.limits.memory_mb);
+    println!("  wall_clock_sec          : {}", cfg.limits.wall_clock_seconds);
+    println!("  pids_max                : {}", cfg.limits.pids_max);
+    println!("  fd_max                  : {}", cfg.limits.fd_max);
+    println!("  audit_log               : {}", cfg.audit_log);
+    println!("  audit_log_dir           : {}", cfg.audit_log_dir.display());
+    println!("  assets_dir              : {:?}", cfg.assets_dir);
+    println!(
+        "  quarantine_on_runtime_cap: {}",
+        cfg.quarantine_on_runtime_cap
+    );
+    println!("  safety_floor            : {}", cfg.meets_safety_floor());
 }
 
 /// Replay a runtime audit-log directory and print the

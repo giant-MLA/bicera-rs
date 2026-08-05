@@ -75,7 +75,9 @@ pub use backend::{
 pub use config::{NetworkPolicy, ResourceLimits, RuntimeConfig, StoragePolicy};
 pub use emitter::{RuntimeEmitter, RuntimeError, RuntimeManifest, RuntimePlan};
 pub use probe::probe_on_path;
-pub use shell::{Command, FORBIDDEN_FOR_RUN, is_safe_to_run, refused_tags, shell_for_trait, shell_quote};
+pub use shell::{
+    is_safe_to_run, refused_tags, shell_for_trait, shell_quote, Command, FORBIDDEN_FOR_RUN,
+};
 pub use threat::{ThreatModel, ThreatSeverity};
 
 /// Auto-detect the best available backend. Returns a

@@ -43,8 +43,8 @@ pub mod models {
                 .map_err(|e| ApiError::Internal(e.to_string()))?;
         }
         let mut out = Vec::new();
-        let read = std::fs::read_dir(&state.model_dir)
-            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        let read =
+            std::fs::read_dir(&state.model_dir).map_err(|e| ApiError::Internal(e.to_string()))?;
         for e in read {
             let e = e.map_err(|e| ApiError::Internal(e.to_string()))?;
             if let Some(name) = e.file_name().to_str() {
@@ -248,7 +248,10 @@ pub mod train {
             if let Job::Train(t) = j {
                 t.status = JobStatus::Cancelled;
             }
-            Ok(Json(CancelResponse { job_id, cancelled: true }))
+            Ok(Json(CancelResponse {
+                job_id,
+                cancelled: true,
+            }))
         } else {
             Err(ApiError::NotFound)
         }
@@ -355,8 +358,7 @@ pub mod swarm {
             let jobs_for_cb = jobs.clone();
             let id_for_cb = id_for_task.clone();
             let storage_for_cb = state.storage.clone();
-            let job_id_uuid = Uuid::parse_str(&id_for_task)
-                .unwrap_or_else(|_| Uuid::nil());
+            let job_id_uuid = Uuid::parse_str(&id_for_task).unwrap_or_else(|_| Uuid::nil());
             swarm.set_on_round(Some(Box::new(move |round, lb| {
                 // 1. Broadcast the leaderboard update
                 //    for the WebSocket subscribers.
@@ -385,9 +387,7 @@ pub mod swarm {
                 //    spawn_blocking (no ambient
                 //    runtime).
                 if let Some(storage) = storage_for_cb.as_ref() {
-                    let entries = super::agent_leaderboard_entries(
-                        &job_id_uuid, round, lb,
-                    );
+                    let entries = super::agent_leaderboard_entries(&job_id_uuid, round, lb);
                     let storage = storage.clone();
                     let write_result = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
@@ -395,10 +395,7 @@ pub mod swarm {
                         .map_err(|e| bicera_storage::StorageError::Schema(e.to_string()))
                         .and_then(|rt| {
                             rt.block_on(async {
-                                storage
-                                    .leaderboard()
-                                    .insert_agent_batch(&entries)
-                                    .await
+                                storage.leaderboard().insert_agent_batch(&entries).await
                             })
                         });
                     match write_result {
@@ -491,7 +488,10 @@ pub mod swarm {
             if let Job::Swarm(s) = j {
                 s.status = JobStatus::Cancelled;
             }
-            Ok(Json(CancelResponse { job_id, cancelled: true }))
+            Ok(Json(CancelResponse {
+                job_id,
+                cancelled: true,
+            }))
         } else {
             Err(ApiError::NotFound)
         }
@@ -579,10 +579,7 @@ pub mod ws {
     use futures_util::{SinkExt, StreamExt};
 
     /// `GET /ws` — upgrade to a WebSocket and stream [`ServerEvent`]s.
-    pub async fn ws_handler(
-        State(state): State<AppState>,
-        ws: WebSocketUpgrade,
-    ) -> Response {
+    pub async fn ws_handler(State(state): State<AppState>, ws: WebSocketUpgrade) -> Response {
         ws.on_upgrade(move |socket| async move { run_socket(socket, state).await })
     }
 
@@ -626,9 +623,7 @@ pub mod ws {
 /// Flatten a `bicera_swarm::leaderboard::Leaderboard` into the
 /// wire format. Used by the per-round observer and the
 /// `GET /api/swarm/:id/leaderboard` endpoint.
-pub fn leaderboard_entries(
-    lb: &bicera_swarm::leaderboard::Leaderboard,
-) -> Vec<LeaderboardEntry> {
+pub fn leaderboard_entries(lb: &bicera_swarm::leaderboard::Leaderboard) -> Vec<LeaderboardEntry> {
     lb.entries()
         .map(|e| LeaderboardEntry {
             id: e.id.0,
@@ -699,9 +694,7 @@ pub mod leaderboard {
     ) -> Result<Json<LeaderboardResponse>, ApiError> {
         let job = state.get_job(&job_id).ok_or(ApiError::NotFound)?;
         let Job::Swarm(s) = job else {
-            return Err(ApiError::BadRequest(
-                "job is not a swarm job".into(),
-            ));
+            return Err(ApiError::BadRequest("job is not a swarm job".into()));
         };
         // The leaderboard is updated by the
         // swarm's on_round callback after
@@ -748,9 +741,7 @@ pub mod graph {
     ) -> Result<Json<GraphResponse>, ApiError> {
         let job = state.get_job(&job_id).ok_or(ApiError::NotFound)?;
         let Job::Swarm(s) = job else {
-            return Err(ApiError::BadRequest(
-                "job is not a swarm job".into(),
-            ));
+            return Err(ApiError::BadRequest("job is not a swarm job".into()));
         };
         match s.graph.as_ref() {
             Some(snap) => Ok(Json(GraphResponse {
@@ -802,14 +793,10 @@ pub mod pareto {
     ) -> Result<Json<ParetoResponse>, ApiError> {
         let job = state.get_job(&job_id).ok_or(ApiError::NotFound)?;
         let Job::Swarm(s) = job else {
-            return Err(ApiError::BadRequest(
-                "job is not a swarm job".into(),
-            ));
+            return Err(ApiError::BadRequest("job is not a swarm job".into()));
         };
         let lb = s.leaderboard.as_ref().ok_or_else(|| {
-            ApiError::BadRequest(
-                "leaderboard not ready (no round has completed yet)".into(),
-            )
+            ApiError::BadRequest("leaderboard not ready (no round has completed yet)".into())
         })?;
         let k = q.k.unwrap_or(10).max(1);
         // Delegate to the swarm crate's NSGA-II
@@ -944,9 +931,7 @@ pub mod runtime {
 
     /// The handler. Cheap (one allocation for the auto-
     /// detected backend, then a JSON serialise).
-    pub async fn status(
-        State(state): State<AppState>,
-    ) -> Result<Json<StatusResponse>, ApiError> {
+    pub async fn status(State(state): State<AppState>) -> Result<Json<StatusResponse>, ApiError> {
         let cfg: &RuntimeConfig = &state.runtime_config;
         let backend = detect_backend();
         Ok(Json(StatusResponse {
@@ -995,7 +980,8 @@ mod tests {
 
     #[tokio::test]
     async fn leaderboard_endpoint_returns_404_for_unknown_job() {
-        let state = crate::state::AppState::new(std::path::PathBuf::from("/tmp/bicera-test-models"), None);
+        let state =
+            crate::state::AppState::new(std::path::PathBuf::from("/tmp/bicera-test-models"), None);
         let app = crate::router(state);
         let resp = app
             .oneshot(
@@ -1014,10 +1000,8 @@ mod tests {
         // A swarm job with a leaderboard snapshot
         // attached should return the per-agent
         // entries (not the v0.1 empty stub).
-        let state = crate::state::AppState::new(
-            std::path::PathBuf::from("/tmp/bicera-test-models"),
-            None,
-        );
+        let state =
+            crate::state::AppState::new(std::path::PathBuf::from("/tmp/bicera-test-models"), None);
         let job_id = "test-job-1".to_string();
         // Build a leaderboard with two entries.
         let mut lb = Leaderboard::new();
@@ -1048,8 +1032,7 @@ mod tests {
         let body_bytes = axum::body::to_bytes(resp.into_body(), 8192)
             .await
             .expect("body");
-        let parsed: serde_json::Value =
-            serde_json::from_slice(&body_bytes).expect("json");
+        let parsed: serde_json::Value = serde_json::from_slice(&body_bytes).expect("json");
         let entries = parsed["entries"].as_array().expect("entries array");
         assert_eq!(entries.len(), 2, "expected 2 leaderboard entries");
     }
@@ -1061,10 +1044,8 @@ mod tests {
         // pathogens: one is on the boundary,
         // the other is interior; the endpoint
         // returns the boundary first.
-        let state = crate::state::AppState::new(
-            std::path::PathBuf::from("/tmp/bicera-test-models"),
-            None,
-        );
+        let state =
+            crate::state::AppState::new(std::path::PathBuf::from("/tmp/bicera-test-models"), None);
         let job_id = "test-job-pareto".to_string();
         let mut lb = Leaderboard::new();
         // (0.9, 0.1) — boundary
@@ -1096,8 +1077,7 @@ mod tests {
         let body_bytes = axum::body::to_bytes(resp.into_body(), 8192)
             .await
             .expect("body");
-        let parsed: serde_json::Value =
-            serde_json::from_slice(&body_bytes).expect("json");
+        let parsed: serde_json::Value = serde_json::from_slice(&body_bytes).expect("json");
         let entries = parsed["entries"].as_array().expect("entries array");
         assert_eq!(entries.len(), 2, "k=2 should return both pathogens");
         // Each entry has mean_fitness and mean_novelty.
@@ -1113,10 +1093,8 @@ mod tests {
         // snapshot (no round has completed) should
         // return an error so the client knows to
         // poll later.
-        let state = crate::state::AppState::new(
-            std::path::PathBuf::from("/tmp/bicera-test-models"),
-            None,
-        );
+        let state =
+            crate::state::AppState::new(std::path::PathBuf::from("/tmp/bicera-test-models"), None);
         state.insert_job(crate::state::Job::Swarm(crate::state::SwarmJob {
             id: "no-snapshot".to_string(),
             n_attackers: 1,
@@ -1145,7 +1123,8 @@ mod tests {
 
     #[tokio::test]
     async fn graph_endpoint_returns_404_for_unknown_job() {
-        let state = crate::state::AppState::new(std::path::PathBuf::from("/tmp/bicera-test-models"), None);
+        let state =
+            crate::state::AppState::new(std::path::PathBuf::from("/tmp/bicera-test-models"), None);
         let app = crate::router(state);
         let resp = app
             .oneshot(
@@ -1161,10 +1140,8 @@ mod tests {
 
     #[tokio::test]
     async fn runtime_status_endpoint_returns_config() {
-        let state = crate::state::AppState::new(
-            std::path::PathBuf::from("/tmp/bicera-test-models"),
-            None,
-        );
+        let state =
+            crate::state::AppState::new(std::path::PathBuf::from("/tmp/bicera-test-models"), None);
         let app = crate::router(state);
         let resp = app
             .oneshot(
@@ -1179,8 +1156,7 @@ mod tests {
         let body_bytes = axum::body::to_bytes(resp.into_body(), 8192)
             .await
             .expect("body");
-        let parsed: serde_json::Value =
-            serde_json::from_slice(&body_bytes).expect("json");
+        let parsed: serde_json::Value = serde_json::from_slice(&body_bytes).expect("json");
         // Default RuntimeConfig values.
         assert_eq!(parsed["network"], serde_json::json!("disabled"));
         assert_eq!(parsed["storage"], serde_json::json!("ephemeral"));

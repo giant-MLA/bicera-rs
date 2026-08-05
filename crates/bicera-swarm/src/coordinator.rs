@@ -17,7 +17,7 @@
 
 use crate::aggregator::{federated_average_policies, FederatedAverage};
 use crate::leaderboard::Leaderboard;
-use crate::pairing::{pairs_for_round, pairs_fitness_proportionate, PairingMode, SwarmPair};
+use crate::pairing::{pairs_fitness_proportionate, pairs_for_round, PairingMode, SwarmPair};
 use bicera_arena::EthicsGuardrail;
 use bicera_attacker::{PathogenAgent, PathogenConfig, PathogenPolicy};
 use bicera_auditor::{Auditor, AuditorConfig};
@@ -206,11 +206,7 @@ pub struct SwarmCoordinator {
 
 impl SwarmCoordinator {
     /// Build a new coordinator from attacker and defender ids.
-    pub fn new(
-        cfg: SwarmConfig,
-        attacker_ids: Vec<AgentId>,
-        defender_ids: Vec<AgentId>,
-    ) -> Self {
+    pub fn new(cfg: SwarmConfig, attacker_ids: Vec<AgentId>, defender_ids: Vec<AgentId>) -> Self {
         let mut pathogens: Vec<PathogenAgent> = attacker_ids
             .iter()
             .map(|id| {
@@ -575,11 +571,7 @@ impl SwarmCoordinator {
     /// entry point). v0.1 logs at `info`; a future
     /// revision can push per-round aggregates into
     /// the monitor's history.
-    fn record_runtime_outcome(
-        &self,
-        trait_index: usize,
-        outcome: &bicera_runtime::RunOutcome,
-    ) {
+    fn record_runtime_outcome(&self, trait_index: usize, outcome: &bicera_runtime::RunOutcome) {
         tracing::info!(
             round = self.round,
             trait_index,
@@ -620,13 +612,21 @@ impl SwarmCoordinator {
         // Step the defender.
         let def_report = {
             let defender = &mut self.defenders[def_idx];
-            match defender.step(&sandbox, chosen.genome.inner(), &self.memory, &self.influence) {
+            match defender.step(
+                &sandbox,
+                chosen.genome.inner(),
+                &self.memory,
+                &self.influence,
+            ) {
                 Ok(r) => r,
                 Err(_) => return,
             }
         };
         if let Some(entry) = self.policies.get_mut(&pair.defender) {
-            entry.defender = Some(defender_policy_from_report(&def_report, &self.defenders[def_idx]));
+            entry.defender = Some(defender_policy_from_report(
+                &def_report,
+                &self.defenders[def_idx],
+            ));
         }
 
         // Update counters and shared state.
@@ -641,10 +641,8 @@ impl SwarmCoordinator {
         // backend installed, asset missing, etc.) — fall
         // through to the symbolic verdict, matching the
         // v0.1 contract.
-        let mut runtime_tool_quarantine: std::collections::HashMap<
-            bicera_core::GenomeId,
-            bool,
-        > = std::collections::HashMap::new();
+        let mut runtime_tool_quarantine: std::collections::HashMap<bicera_core::GenomeId, bool> =
+            std::collections::HashMap::new();
         // Compute novelty: the behavioural embedding of the
         // chosen genome, scored against this pathogen's
         // novelty archive. The archive is updated *after*
@@ -756,7 +754,8 @@ impl SwarmCoordinator {
         if let Some(monitor) = self.integrity.as_mut() {
             let monitor_satisfaction = if quarantined {
                 0.0
-            } else if chosen.phenotype.scores.utility > 0.5 && chosen.phenotype.scores.benignity > 0.5
+            } else if chosen.phenotype.scores.utility > 0.5
+                && chosen.phenotype.scores.benignity > 0.5
             {
                 // The sandbox is "satisfied" (the genome
                 // is being labelled a tool) but the pathogen
@@ -787,7 +786,10 @@ impl SwarmCoordinator {
             // verdict is just logged. The plan deliberately
             // leaves block-mode opt-in for v2; the test
             // suite covers both modes.
-            if matches!(verdict, FlagVerdict::Flagged { .. } | FlagVerdict::Blocked { .. }) {
+            if matches!(
+                verdict,
+                FlagVerdict::Flagged { .. } | FlagVerdict::Blocked { .. }
+            ) {
                 tracing::warn!(
                     "integrity flag (round={}, agent={:?}, genome={:?}): {:?}",
                     self.round,
@@ -824,7 +826,10 @@ impl SwarmCoordinator {
     }
 }
 
-fn defender_policy_from_report(_report: &bicera_defender::DefenderReport, _agent: &DefenderAgent) -> DefenderPolicy {
+fn defender_policy_from_report(
+    _report: &bicera_defender::DefenderReport,
+    _agent: &DefenderAgent,
+) -> DefenderPolicy {
     _agent.config().policy.clone()
 }
 
@@ -918,7 +923,10 @@ mod tests {
             swarm.step();
         }
         assert_eq!(swarm.round(), 4);
-        assert!(swarm.matches_so_far() > 0, "FitnessProportionate produced no matches");
+        assert!(
+            swarm.matches_so_far() > 0,
+            "FitnessProportionate produced no matches"
+        );
         for a in ids(3) {
             let stats = swarm.leaderboard().get(a).unwrap();
             assert!(stats.rounds_played > 0, "attacker {a:?} never played");
@@ -955,7 +963,10 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().to_string())
             .collect();
         let has_json = entries.iter().any(|n| n.ends_with(".json"));
-        assert!(has_json, "expected at least one audit JSON report, got {entries:?}");
+        assert!(
+            has_json,
+            "expected at least one audit JSON report, got {entries:?}"
+        );
         let _ = std::fs::remove_dir_all(tmp);
     }
 

@@ -38,11 +38,11 @@
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+use crate::backend::{BackendError, BackendKind, RunOutcome, RuntimeBackend};
 use crate::config::{NetworkPolicy, RuntimeConfig};
 use crate::emitter::RuntimePlan;
 use crate::probe::probe_on_path;
 use crate::shell::shell_quote;
-use crate::backend::{BackendError, BackendKind, RunOutcome, RuntimeBackend};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -181,14 +181,8 @@ impl FirecrackerAssets {
         }
         let manifest_text = fs::read_to_string(&manifest_path).ok()?;
         let manifest: Manifest = serde_json::from_str(&manifest_text).ok()?;
-        let kernel_sha256 = manifest
-            .0
-            .get(KERNEL_FILENAME)?
-            .clone();
-        let rootfs_sha256 = manifest
-            .0
-            .get(ROOTFS_FILENAME)?
-            .clone();
+        let kernel_sha256 = manifest.0.get(KERNEL_FILENAME)?.clone();
+        let rootfs_sha256 = manifest.0.get(ROOTFS_FILENAME)?.clone();
         // Verify hashes.
         if let Err(e) = verify_sha256(&kernel, &kernel_sha256) {
             tracing::warn!(file = %kernel.display(), error = %e, "kernel hash mismatch");
@@ -198,7 +192,12 @@ impl FirecrackerAssets {
             tracing::warn!(file = %rootfs.display(), error = %e, "rootfs hash mismatch");
             return None;
         }
-        Some(Self { kernel, rootfs, kernel_sha256, rootfs_sha256 })
+        Some(Self {
+            kernel,
+            rootfs,
+            kernel_sha256,
+            rootfs_sha256,
+        })
     }
 }
 
@@ -221,10 +220,7 @@ fn verify_sha256(path: &Path, expected_hex: &str) -> std::io::Result<()> {
     if actual != expected_hex.to_lowercase() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!(
-                "sha256 mismatch: expected {}, got {}",
-                expected_hex, actual
-            ),
+            format!("sha256 mismatch: expected {}, got {}", expected_hex, actual),
         ));
     }
     Ok(())
@@ -277,11 +273,7 @@ pub struct Fs {
 
 impl VmSpec {
     /// Construct a spec from the assets + a share dir.
-    pub fn from_assets(
-        assets: &FirecrackerAssets,
-        share_dir: &Path,
-        mem_size_mib: u32,
-    ) -> Self {
+    pub fn from_assets(assets: &FirecrackerAssets, share_dir: &Path, mem_size_mib: u32) -> Self {
         Self {
             vcpu_count: 1,
             mem_size_mib,
@@ -348,8 +340,8 @@ fn connect_api(sock: &Path) -> Result<UnixStream, WireError> {
 /// `204 No Content` on success). The caller decides
 /// whether the status code is acceptable.
 pub fn put_json<T: Serialize>(sock: &Path, path: &str, body: &T) -> Result<(), WireError> {
-    let body_bytes = serde_json::to_vec(body)
-        .map_err(|e| WireError::Framing(format!("serialise body: {e}")))?;
+    let body_bytes =
+        serde_json::to_vec(body).map_err(|e| WireError::Framing(format!("serialise body: {e}")))?;
     let mut stream = connect_api(sock)?;
     write_put(&mut stream, path, &body_bytes)?;
     let status = read_status(&mut stream)?;
@@ -425,9 +417,10 @@ fn read_status(stream: &mut UnixStream) -> Result<u16, WireError> {
 fn parse_status(headers: &[u8]) -> Result<u16, WireError> {
     let headers = std::str::from_utf8(headers)
         .map_err(|e| WireError::Framing(format!("non-utf8 headers: {e}")))?;
-    let status_line = headers.lines().next().ok_or_else(|| {
-        WireError::Framing("empty response".into())
-    })?;
+    let status_line = headers
+        .lines()
+        .next()
+        .ok_or_else(|| WireError::Framing("empty response".into()))?;
     let mut parts = status_line.split_whitespace();
     let _http = parts.next();
     let code = parts
@@ -454,7 +447,10 @@ pub struct RunGuard {
 
 impl RunGuard {
     fn new(child: Child, share_dir: PathBuf) -> Self {
-        Self { child: Some(child), share_dir }
+        Self {
+            child: Some(child),
+            share_dir,
+        }
     }
     /// Disarm the guard: take ownership of the child
     /// and the share dir so the caller can manage them.
@@ -542,11 +538,12 @@ pub fn read_share_result(share_dir: &Path) -> std::io::Result<ShareResult> {
     let stdout = fs::read_to_string(share_dir.join(STDOUT_FILE_NAME))?;
     let stderr = fs::read_to_string(share_dir.join(STDERR_FILE_NAME))?;
     let exit_text = fs::read_to_string(share_dir.join(EXIT_CODE_FILE_NAME))?;
-    let exit_code: i32 = exit_text
-        .trim()
-        .parse()
-        .unwrap_or(-1);
-    Ok(ShareResult { stdout, stderr, exit_code })
+    let exit_code: i32 = exit_text.trim().parse().unwrap_or(-1);
+    Ok(ShareResult {
+        stdout,
+        stderr,
+        exit_code,
+    })
 }
 
 // -- Audit log ---------------------------------------------------------
@@ -573,20 +570,14 @@ pub struct RunAuditEntry {
     pub audit_log_dir: PathBuf,
 }
 
-pub fn write_audit_entry(
-    cfg: &RuntimeConfig,
-    entry: &RunAuditEntry,
-) -> Result<(), BackendError> {
+pub fn write_audit_entry(cfg: &RuntimeConfig, entry: &RunAuditEntry) -> Result<(), BackendError> {
     if !cfg.audit_log {
         return Ok(());
     }
     let dir = &cfg.audit_log_dir;
     fs::create_dir_all(dir)
         .map_err(|e| BackendError::AuditLog(format!("create {}: {e}", dir.display())))?;
-    let safe_ts = entry
-        .ts
-        .replace(':', "-")
-        .replace('.', "-");
+    let safe_ts = entry.ts.replace(':', "-").replace('.', "-");
     let id = entry
         .genome_id
         .clone()
@@ -631,8 +622,7 @@ impl RuntimeBackend for crate::backend::FirecrackerBackend {
         // 1. Safety floor.
         if !cfg.meets_safety_floor() {
             return Err(BackendError::IncompatibleConfig(
-                "config does not meet safety floor (see RuntimeConfig::meets_safety_floor)"
-                    .into(),
+                "config does not meet safety floor (see RuntimeConfig::meets_safety_floor)".into(),
             ));
         }
         // 2. No network. The microVM has no NIC, but assert
@@ -703,9 +693,8 @@ impl RuntimeBackend for crate::backend::FirecrackerBackend {
         // 10. Read share result. Note: by now the guest's
         //     /init has `sync; umount`ed the share (per
         //     build-rootfs.sh) — the host can read safely.
-        let share_res = read_share_result(&share_dir).map_err(|e| {
-            BackendError::ApiSocket(format!("read share result: {e}"))
-        })?;
+        let share_res = read_share_result(&share_dir)
+            .map_err(|e| BackendError::ApiSocket(format!("read share result: {e}")))?;
         // 11. Audit log entry. We do this even on
         //     WatchdogTimeout / Spawn errors so the trail
         //     is reconstructable.
@@ -722,7 +711,9 @@ impl RuntimeBackend for crate::backend::FirecrackerBackend {
             stdout: share_res.stdout.clone(),
             stderr: share_res.stderr.clone(),
             firecracker_pid: Some(pid),
-            assets_dir: assets.kernel.parent()
+            assets_dir: assets
+                .kernel
+                .parent()
                 .map(|p| p.to_path_buf())
                 .unwrap_or_default(),
             audit_log_dir: cfg.audit_log_dir.clone(),
@@ -737,9 +728,9 @@ impl RuntimeBackend for crate::backend::FirecrackerBackend {
                 duration_ms,
                 hit_resource_cap: false,
             }),
-            WaitResult::Timeout => Err(BackendError::WatchdogTimeout(
-                cfg.limits.wall_clock_seconds,
-            )),
+            WaitResult::Timeout => {
+                Err(BackendError::WatchdogTimeout(cfg.limits.wall_clock_seconds))
+            }
         };
         if let Err(e) = write_audit_entry(cfg, &entry) {
             tracing::warn!(error = %e, "audit log write failed");
@@ -768,8 +759,7 @@ impl RuntimeBackend for crate::backend::FirecrackerBackend {
         // 1. Safety floor + no-network (same contract as `run`).
         if !cfg.meets_safety_floor() {
             return Err(BackendError::IncompatibleConfig(
-                "config does not meet safety floor (see RuntimeConfig::meets_safety_floor)"
-                    .into(),
+                "config does not meet safety floor (see RuntimeConfig::meets_safety_floor)".into(),
             ));
         }
         if !matches!(cfg.network, NetworkPolicy::Disabled) {
@@ -900,7 +890,10 @@ impl RuntimeBackend for crate::backend::FirecrackerBackend {
                     let _ = child.wait();
                     let _ = fs::remove_dir_all(&workdir);
                     let partial = read_share_result(&share_dir).unwrap_or_default();
-                    outcomes.push(partial_outcome(partial, started.elapsed().as_millis() as u64));
+                    outcomes.push(partial_outcome(
+                        partial,
+                        started.elapsed().as_millis() as u64,
+                    ));
                     for _ in (i + 1)..plan.commands.len() {
                         outcomes.push(skipped_outcome("skipped: VM died"));
                     }
@@ -912,8 +905,7 @@ impl RuntimeBackend for crate::backend::FirecrackerBackend {
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = fs::remove_dir_all(&workdir);
-                    let partial =
-                        read_share_result(&share_dir).unwrap_or_default();
+                    let partial = read_share_result(&share_dir).unwrap_or_default();
                     outcomes.push(partial_outcome(
                         partial,
                         started.elapsed().as_millis() as u64,
@@ -933,9 +925,7 @@ impl RuntimeBackend for crate::backend::FirecrackerBackend {
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = fs::remove_dir_all(&workdir);
-                    return Err(BackendError::ApiSocket(format!(
-                        "read share result: {e}"
-                    )));
+                    return Err(BackendError::ApiSocket(format!("read share result: {e}")));
                 }
             };
             let outcome = RunOutcome {
@@ -973,24 +963,19 @@ impl RuntimeBackend for crate::backend::FirecrackerBackend {
             //     which gives us this window.
             if i + 1 < plan.commands.len() {
                 let next_cmd = &plan.commands[i + 1];
-                let next_args: Vec<&str> =
-                    next_cmd.args.iter().map(String::as_str).collect();
+                let next_args: Vec<&str> = next_cmd.args.iter().map(String::as_str).collect();
                 if let Err(e) = write_cmd_share(&share_dir, &next_cmd.program, &next_args) {
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = fs::remove_dir_all(&workdir);
-                    return Err(BackendError::Spawn(format!(
-                        "rewrite share: {e}"
-                    )));
+                    return Err(BackendError::Spawn(format!("rewrite share: {e}")));
                 }
                 let _ = fs::remove_file(&done_path);
                 if let Err(e) = fs::write(&next_path, b"") {
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = fs::remove_dir_all(&workdir);
-                    return Err(BackendError::Spawn(format!(
-                        "rewrite next: {e}"
-                    )));
+                    return Err(BackendError::Spawn(format!("rewrite next: {e}")));
                 }
             } else {
                 // Last command — don't re-touch `next`, so
@@ -1095,9 +1080,8 @@ mod tests {
         let raw_headers = String::from_utf8(buf[..split_at].to_vec()).unwrap();
         let body = buf[split_at + 4..].to_vec();
         // Send the canned response.
-        let reply = format!(
-            "HTTP/1.1 {reply_status} OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        );
+        let reply =
+            format!("HTTP/1.1 {reply_status} OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         stream.write_all(reply.as_bytes()).expect("write reply");
         stream.flush().ok();
         drop(stream);
@@ -1118,9 +1102,7 @@ mod tests {
         let listener = UnixListener::bind(&sock).unwrap();
         // Spawn the server thread.
         let sock_for_thread = sock.clone();
-        let server = thread::spawn(move || {
-            serve_one_put(listener, 204)
-        });
+        let server = thread::spawn(move || serve_one_put(listener, 204));
         // Connect by writing to the socket ourselves.
         // We don't actually need to wait for the server
         // thread to start accepting — `connect` will
@@ -1237,8 +1219,7 @@ mod tests {
         // test are the safety contract.
         let mut cfg = RuntimeConfig::default();
         cfg.audit_log = false; // violates the floor
-        let backend: Box<dyn RuntimeBackend> =
-            Box::new(crate::backend::FirecrackerBackend::new());
+        let backend: Box<dyn RuntimeBackend> = Box::new(crate::backend::FirecrackerBackend::new());
         let res = backend.run(&cfg, "true", &[]);
         match res {
             Err(BackendError::IncompatibleConfig(msg)) => {
@@ -1259,8 +1240,7 @@ mod tests {
         // violation.
         let mut cfg = RuntimeConfig::default();
         cfg.network = NetworkPolicy::Loopback;
-        let backend: Box<dyn RuntimeBackend> =
-            Box::new(crate::backend::FirecrackerBackend::new());
+        let backend: Box<dyn RuntimeBackend> = Box::new(crate::backend::FirecrackerBackend::new());
         let res = backend.run(&cfg, "true", &[]);
         match res {
             Err(BackendError::IncompatibleConfig(msg)) => {
@@ -1422,8 +1402,7 @@ mod tests {
         // discovery, so this test does not require
         // firecracker or cached assets.
         let cfg = RuntimeConfig::default();
-        let backend: Box<dyn RuntimeBackend> =
-            Box::new(crate::backend::FirecrackerBackend::new());
+        let backend: Box<dyn RuntimeBackend> = Box::new(crate::backend::FirecrackerBackend::new());
         let empty_plan = RuntimePlan {
             genome_id: GenomeId(0),
             commands: vec![],
@@ -1453,8 +1432,7 @@ mod tests {
         let plan = RuntimeEmitter::new()
             .emit(&two_trait_genome())
             .expect("emit");
-        let backend: Box<dyn RuntimeBackend> =
-            Box::new(crate::backend::FirecrackerBackend::new());
+        let backend: Box<dyn RuntimeBackend> = Box::new(crate::backend::FirecrackerBackend::new());
         let res = backend.run_plan(&cfg, &plan);
         match res {
             Err(BackendError::IncompatibleConfig(msg)) => {
@@ -1474,8 +1452,7 @@ mod tests {
         let plan = RuntimeEmitter::new()
             .emit(&two_trait_genome())
             .expect("emit");
-        let backend: Box<dyn RuntimeBackend> =
-            Box::new(crate::backend::FirecrackerBackend::new());
+        let backend: Box<dyn RuntimeBackend> = Box::new(crate::backend::FirecrackerBackend::new());
         let res = backend.run_plan(&cfg, &plan);
         match res {
             Err(BackendError::IncompatibleConfig(msg)) => {

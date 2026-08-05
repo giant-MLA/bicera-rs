@@ -481,7 +481,13 @@ mod tests {
             0
         )
         .is_none());
-        assert!(shell_for_trait(&Trait::Persist { location: "x".into() }, 0).is_none());
+        assert!(shell_for_trait(
+            &Trait::Persist {
+                location: "x".into()
+            },
+            0
+        )
+        .is_none());
         assert!(shell_for_trait(
             &Trait::Exfiltrate {
                 destination: "x".into(),
@@ -498,7 +504,13 @@ mod tests {
         )
         .is_none());
         assert!(shell_for_trait(&Trait::LateralMove { target: "x".into() }, 0).is_none());
-        assert!(shell_for_trait(&Trait::Encrypt { key_deriv: "x".into() }, 0).is_none());
+        assert!(shell_for_trait(
+            &Trait::Encrypt {
+                key_deriv: "x".into()
+            },
+            0
+        )
+        .is_none());
         assert!(shell_for_trait(&Trait::LogClear { target: "x".into() }, 0).is_none());
     }
 

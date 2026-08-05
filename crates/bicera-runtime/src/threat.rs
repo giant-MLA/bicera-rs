@@ -81,28 +81,46 @@ mod tests {
 
     #[test]
     fn outbound_and_inbound_network_are_critical() {
-        assert_eq!(ThreatModel::OutboundNetwork.severity(), ThreatSeverity::Critical);
-        assert_eq!(ThreatModel::InboundNetwork.severity(), ThreatSeverity::Critical);
+        assert_eq!(
+            ThreatModel::OutboundNetwork.severity(),
+            ThreatSeverity::Critical
+        );
+        assert_eq!(
+            ThreatModel::InboundNetwork.severity(),
+            ThreatSeverity::Critical
+        );
         assert!(ThreatModel::OutboundNetwork.is_fatal());
         assert!(ThreatModel::InboundNetwork.is_fatal());
     }
 
     #[test]
     fn privilege_escalation_is_critical() {
-        assert_eq!(ThreatModel::PrivilegeEscalation.severity(), ThreatSeverity::Critical);
+        assert_eq!(
+            ThreatModel::PrivilegeEscalation.severity(),
+            ThreatSeverity::Critical
+        );
         assert!(ThreatModel::PrivilegeEscalation.is_fatal());
     }
 
     #[test]
     fn persistent_write_requires_opt_in() {
-        assert_eq!(ThreatModel::PersistentWrite.severity(), ThreatSeverity::High);
+        assert_eq!(
+            ThreatModel::PersistentWrite.severity(),
+            ThreatSeverity::High
+        );
         assert!(!ThreatModel::PersistentWrite.is_fatal());
     }
 
     #[test]
     fn resource_exhaustion_is_medium_or_low() {
         assert_eq!(ThreatModel::FdExhaustion.severity(), ThreatSeverity::Medium);
-        assert_eq!(ThreatModel::MemoryExhaustion.severity(), ThreatSeverity::Medium);
-        assert_eq!(ThreatModel::WallClockTimeout.severity(), ThreatSeverity::Low);
+        assert_eq!(
+            ThreatModel::MemoryExhaustion.severity(),
+            ThreatSeverity::Medium
+        );
+        assert_eq!(
+            ThreatModel::WallClockTimeout.severity(),
+            ThreatSeverity::Low
+        );
     }
 }

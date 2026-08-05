@@ -71,7 +71,12 @@ pub trait RuntimeBackend: Send + Sync {
     /// shape is Phase-3.2 work; v0 returns
     /// `BackendError::NotImplemented` for any non-trivial
     /// command.
-    fn run(&self, _config: &RuntimeConfig, _command: &str, _args: &[&str]) -> Result<RunOutcome, BackendError> {
+    fn run(
+        &self,
+        _config: &RuntimeConfig,
+        _command: &str,
+        _args: &[&str],
+    ) -> Result<RunOutcome, BackendError> {
         Err(BackendError::NotImplemented)
     }
     /// Run a [`RuntimePlan`] in the sandbox. Phase 3.6+:
@@ -167,7 +172,12 @@ impl RuntimeBackend for NoopBackend {
     fn check_available(&self, _config: &RuntimeConfig) -> Result<(), BackendError> {
         Ok(())
     }
-    fn run(&self, _config: &RuntimeConfig, _command: &str, _args: &[&str]) -> Result<RunOutcome, BackendError> {
+    fn run(
+        &self,
+        _config: &RuntimeConfig,
+        _command: &str,
+        _args: &[&str],
+    ) -> Result<RunOutcome, BackendError> {
         Err(BackendError::NotImplemented)
     }
 }
@@ -213,9 +223,7 @@ impl Default for FirecrackerBackend {
 /// the field itself stays private so the public
 /// surface doesn't grow a redundant getter.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) fn firecracker_explicit_path(
-    b: &FirecrackerBackend,
-) -> Option<&std::path::Path> {
+pub(crate) fn firecracker_explicit_path(b: &FirecrackerBackend) -> Option<&std::path::Path> {
     b.explicit_path.as_deref()
 }
 

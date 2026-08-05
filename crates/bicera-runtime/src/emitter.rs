@@ -160,7 +160,9 @@ impl RuntimeEmitter {
             let path = dir.join(format!("{i:03}.sh"));
             let body = format!(
                 "#!/bin/sh\n# {}\n# trait_index={}\n{}\n",
-                cmd.safety_note, cmd.trait_index, cmd.to_shell_line()
+                cmd.safety_note,
+                cmd.trait_index,
+                cmd.to_shell_line()
             );
             std::fs::write(&path, body)?;
             paths.push(path);
@@ -311,8 +313,7 @@ mod tests {
         let plan = emitter.emit(&clean_genome()).expect("clean");
         assert_eq!(plan.manifest.timestamp, "2026-06-11T00:00:00+00:00");
 
-        let emitter2 =
-            RuntimeEmitter::new().with_clock(|| "2026-06-11T00:00:01+00:00".to_string());
+        let emitter2 = RuntimeEmitter::new().with_clock(|| "2026-06-11T00:00:01+00:00".to_string());
         let plan2 = emitter2.emit(&clean_genome()).expect("clean");
         assert_ne!(plan.manifest.timestamp, plan2.manifest.timestamp);
     }
