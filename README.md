@@ -93,7 +93,7 @@ defender policies.
 | `bicera-auditor` | **NEW** — structured fuzzing set (third population), JSON+Markdown audit reports, closed-loop opt-in |
 | `bicera-integrity` | **NEW** — tournament integrity monitor (reward-hack + entropy-collapse canary), flag-only by default |
 | `bicera-toolgen` | **NEW** — real tool emission: defender genomes → YARA / Sigma / Sysmon / bash artifacts |
-| `bicera-runtime` | **NEW (Phase 3.7 done)** — gVisor / Firecracker / containerd execution sandbox: config, threat model, **`is_safe_to_run` gate`, **trait → shell registry**, `RuntimeEmitter`, **concrete backends** (`GvisorBackend` spawns `runsc run --bundle` with the BICERA rootfs and an OCI `config.json`; `FirecrackerBackend` boots a microVM on Linux + x86_64 with API-socket protocol, 9p IPC, SHA-256-verified assets, audit log, `run_plan` for one-boot N-commands; `ContainerdBackend` runs `ctr run --rm` with a vanilla Alpine image, OCI bundle from `tools/make-oci.sh`), **`detect_backend()`**, **`WslBridge` on Windows** |
+| `bicera-runtime` | **NEW (Linux + x86_64 only)** — Firecracker execution sandbox: config, threat model, **`is_safe_to_run` gate`, **trait → shell registry**, `RuntimeEmitter`, **`FirecrackerBackend`** (sole backend: boots a microVM with the Firecracker API-socket protocol, 9p IPC, SHA-256-verified assets, audit log, `run_plan` for one-boot N-commands), `detect_backend()`, **`NoopBackend`** fallback. **Linux only**: no Windows host, no WSL bridge, no gVisor/containerd alternative. |
 | `bicera-datasets` | Bundled MITRE ATT&CK + D3FEND technique fingerprints |
 | `bicera-rl` | PPO trainer, envs, policy net, checkpoint save/load |
 | `bicera-swarm` | N×M coordinator, federated averaging, leaderboard, **per-pathogen novelty**, **integrity wiring**, **`runtime: RuntimeConfig`** |
@@ -141,62 +141,35 @@ Four-phase plan, documented in
   `bicera sandbox train-ml` is the CLI entry
   point; `MlScoringSandbox` falls back to the
   hand-written rules on any failure.
-* 🟡 **Phase 3 — Real execution sandbox (in
-  progress).** `bicera-runtime` ships the trait → shell
+* 🟡 **Phase 3 — Real execution sandbox (shipped).**
+  `bicera-runtime` ships the trait → shell
   registry, the `RuntimeEmitter` that turns a clean
   genome into a staging directory of audited `*.sh`
-  scripts plus a `manifest.json`, three concrete
-  backends (`GvisorBackend` with real `runsc` PATH
-  probing, `FirecrackerBackend` and `ContainerdBackend`
-  as probe-only stubs), and the host-side wiring
-  (`SwarmConfig::runtime`, `bicera runtime
-  {config,check,emit,run}` CLI subcommands,
-  `GET /api/runtime/status`). The
+  scripts plus a `manifest.json`, one concrete
+  backend (`FirecrackerBackend` on Linux + x86_64),
+  and the host-side wiring (`SwarmConfig::runtime`,
+  `bicera runtime {config,check,emit,run}` CLI
+  subcommands, `GET /api/runtime/status`). The
   `is_safe_to_run` gate refuses genomes carrying any
   of the seven offensive `BehaviourTag`s. Safety
   floor still enforced via
-  `RuntimeConfig::meets_safety_floor`.
-  **Phase 3.3 done.** `FirecrackerBackend::run()`
-  actually boots a microVM on Linux + x86_64 (full
-  API-socket protocol hand-rolled over
+  `RuntimeConfig::meets_safety_floor`. **Phase 3.3
+  done.** `FirecrackerBackend::run()` actually boots
+  a microVM on Linux + x86_64 (full API-socket
+  protocol hand-rolled over
   `std::os::unix::net::UnixStream`; 9p share for
   host↔guest IPC; SHA-256-verified kernel + rootfs
   assets; `RunGuard` `Drop` for cleanup; JSON audit
-  log entry per run). On Windows, `WslBridge`
-  (`#[cfg(target_os = "windows")]`) takes the place
-  of `FirecrackerBackend` and spawns `wsl.exe --
-  bash -lc "..."` to host the actual VM. The project
-  should live in the WSL2 VFS (`~/projects/bicera-rs`),
-  not on DrvFs. The maintainer-side rootfs prep
-  is `crates/bicera-runtime/tools/build-rootfs.sh`.
-  **Phase 3.6 done.** The `RuntimeBackend` trait
-  gained a `run_plan` method (one VM boot, N
-  commands). `FirecrackerBackend::run_plan` is the
-  v0.2 fast path; the default impl iterates
-  `run × N` for backends that haven't shipped
-  `run_plan` yet. `SwarmCoordinator::step` calls
-  `backend.run_plan` per defender tool after the
-  symbolic verdict; runtime errors fall back to the
-  symbolic verdict. The audit log gets a
-  per-`Command` `RunAuditEntry` with `genome_id`
-  populated from the plan. The integrity monitor's
-  new `runtime_outcome` signal is computed post-hoc
-  via `bicera integrity replay <dir>`.
-  **Phase 3.4 done.** `ContainerdBackend::run()`
-  uses the `ctr` CLI shim (`ctr run --rm`) with a
-  vanilla Alpine image; `tools/make-oci.sh` packs
-  the BICERA-built ext4 into an OCI bundle for
-  air-gapped dev hosts. v0.1 is one container per
-  `Command`; v0.2 will use the CRI gRPC API for
-  one-sandbox-many-commands.
-  **Phase 3.7 done.** `GvisorBackend::run()` spawns
-  `runsc run --bundle <dir> <id>` with the BICERA
-  rootfs (the same ext4 as Firecracker) and a
-  programmatically-generated OCI `config.json`.
-  v0.1 is one container per `Command`; v0.2 will
-  use `runsc exec` for the one-sandbox-many-
-  commands fast path. The next per the reordered
-  roadmap is Phase 2 (ML scoring).
+  log entry per run). **Phase 3.6 done.** The
+  `RuntimeBackend` trait gained a `run_plan` method
+  (one VM boot, N commands). `FirecrackerBackend::run_plan`
+  is the one-boot fast path. **Linux-only
+  consolidation.** gVisor, containerd, and the
+  Windows WSL bridge were removed; the runtime is
+  Linux + x86_64 only. The new opt-in
+  `RuntimeConfig::quarantine_on_runtime_cap` flag
+  quarantines a defender tool whose runtime run
+  reports a resource-cap hit or non-zero exit.
 * ✅ **Phase 4 done.** `bicera-cve-feeds` crate ships
   CISA KEV + NVD per-CVE parsers, a hand-curated
   top-table of 10 representative CVEs (EternalBlue,
@@ -378,25 +351,26 @@ See `docs/web-ui.md` for the full event protocol and file tree.
 cargo test --workspace
 ```
 
-**385 unit + integration tests** (on the WSL/Linux build;
-**101** on the Windows build, where the `firecracker` and
-`wsl_bridge` modules are `#[cfg]`-gated) covering the core
-types (`ValidatedGenome`), the GA, the sandbox scoring, the
-agents, the arena (with the new memory-gate adapter), the
-auditor, the tiered memory + heuristic gate, the integrity
-monitor (signals + monitor + policy entropy), the **real tool
-emission (YARA, Sigma, Sysmon, bash)**, the **runtime sandbox
-config + threat model + trait→shell registry + emitter +
-concrete backends + host-side wiring + WSL2 bridge +
-firecracker microVM execution** (Phase 3.2 + 3.3), the datasets,
-the PPO trainer, the swarm coordinator (with novelty +
-integrity + `SwarmConfig::runtime` wiring), the Axum server
-(in-process, including `/api/runtime/status`), the CLI
-(including the `runtime {config,check,emit,run}`
-subcommands), and JSON serialisation. The `ui/` crate is
-tested separately with `cargo check --target
-wasm32-unknown-unknown` (no tests of its own; the SPA is
-hand-validated).
+**~340 unit + integration tests** (Linux + x86_64 build)
+covering the core types (`ValidatedGenome`), the GA,
+the sandbox scoring, the agents, the arena (with the
+new memory-gate adapter), the auditor, the tiered
+memory + heuristic gate, the integrity monitor
+(signals + monitor + policy entropy), the **real
+tool emission (YARA, Sigma, Sysmon, bash)**, the
+**runtime sandbox config + threat model +
+trait→shell registry + emitter + concrete Firecracker
+backend + host-side wiring** (Phase 3.2 + 3.3), the
+datasets, the PPO trainer, the swarm coordinator
+(with novelty + integrity + `SwarmConfig::runtime`
+wiring + `quarantine_on_runtime_cap` opt-in), the
+Axum server (in-process, including
+`/api/runtime/status`), the CLI (including the
+`runtime {config,check,emit,run}` subcommands), and
+JSON serialisation. The `ui/` crate is tested
+separately with `cargo check --target
+wasm32-unknown-unknown` (no tests of its own; the SPA
+is hand-validated).
 
 ## Safety boundary
 
@@ -432,10 +406,10 @@ lifts the *output* layer from symbolic to real
 2. **Real ML scoring** — the hand-crafted
    scoring policy + combination rules are replaced
    with learned models. v2 work.
-3. **Real execution sandbox** — gVisor / Firecracker
-   with mandatory `no-network` / `no-persistence` /
-   `no-privileged` / `CPU+mem+wall caps` / `audit
-   log`. Phase 3 design doc in
+3. **Real execution sandbox** — Firecracker
+   microVM with mandatory `no-network` /
+   `no-persistence` / `no-privileged` / `CPU+mem+wall
+   caps` / `audit log`. Phase 3 design doc in
    `docs/runtime-sandbox.md`.
 4. **Real CVE / MITRE / ATT&CK feeds** — the
    vocabulary becomes real; the judgement stays

@@ -207,6 +207,18 @@ impl Default for FirecrackerBackend {
 // — kind + check_available + run). The struct
 // itself is defined here.
 
+/// Crate-internal accessor for the `explicit_path`
+/// probe. `firecracker.rs` (Linux + x86_64 gated)
+/// reads this in its `check_available` override;
+/// the field itself stays private so the public
+/// surface doesn't grow a redundant getter.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn firecracker_explicit_path(
+    b: &FirecrackerBackend,
+) -> Option<&std::path::Path> {
+    b.explicit_path.as_deref()
+}
+
 // -- auto-detection -------------------------------------------------------
 
 /// Auto-detect the best available backend. Returns a

@@ -35,9 +35,10 @@ Chapter-4 additions are marked **▶ Chapter 4 ◀**:
 * `bicera-toolgen` (real tool emission: defender
   genomes → YARA / Sigma / Sysmon / bash artifacts).
 * `bicera-runtime` (real execution sandbox; trait →
-  shell registry, RuntimeEmitter, three concrete
-  backends with Firecracker + 9p IPC + WSL2 bridge
-  for Windows).
+  shell registry, RuntimeEmitter, one concrete
+  backend: Firecracker on Linux + x86_64).
+  **Linux only**: no Windows host, no WSL bridge,
+  no gVisor / containerd alternative.
 
 Chapter-5 additions are marked **✦ Chapter 5 ✦**:
 * `bicera-cve-feeds` (Phase 4) — CISA KEV + NVD
@@ -49,11 +50,12 @@ Chapter-5 additions are marked **✦ Chapter 5 ✦**:
   backend (sqlx) for the memory graph, leaderboard,
   and audit log. v0.1 is opt-in write-through;
   v0.2 drops the in-memory mirror.
-* The runtime backends are now real: Firecracker
-  + gVisor + containerd all have working `run()`
-  impls (Phases 3.3, 3.7, 3.4). The
-  `RuntimeBackend` trait gains `run_plan` (one
-  boot, N commands) for Phase 3.6.
+* The runtime backend is now real: Firecracker
+  is the sole backend on Linux + x86_64 (the gVisor
+  + containerd backends were removed in the
+  Linux-only consolidation). The `RuntimeBackend`
+  trait gains `run_plan` (one boot, N commands)
+  for Phase 3.6.
 * `bicera-sandbox` gains a hand-rolled MLP in
   `src/ml.rs` (Phase 2). `MlScoringSandbox`
   wraps `SymbolicSandbox`; on a missing /
@@ -284,7 +286,7 @@ Foundation       ←  Algorithms      ←  Agents      ←  Arena      ←  Safe
 | `bicera-auditor` | `Auditor` + structured `ProbeSet` (from attacker seeds), `AuditReport` (JSON+Markdown), closed-loop opt-in + **probe_set_from_cves (Chapter 5)**. |
 | `bicera-integrity` | `IntegrityMonitor` (reward-hack + entropy-collapse + **runtime_outcome post-hoc, Chapter 5**), per-agent history, flag-only by default. |
 | `bicera-toolgen` | **▶ Chapter 4 ◀** — `classify::is_defensive` gate + `ToolTemplate` (YARA / Sigma / Sysmon / bash) + `ToolEmitter` + `Manifest`. |
-| `bicera-runtime` | **▶ Chapter 4 ◀** — `RuntimeConfig` + safety floor + `shell::is_safe_to_run` + `RuntimeEmitter` + **three real backends (Chapter 5)**: `FirecrackerBackend` (9p IPC + run_plan), `GvisorBackend` (runsc), `ContainerdBackend` (ctr CLI shim), `WslBridge` (Windows). |
+| `bicera-runtime` | **▶ Chapter 4 ◀** — `RuntimeConfig` + safety floor + `shell::is_safe_to_run` + `RuntimeEmitter` + **`FirecrackerBackend` (sole backend on Linux + x86_64; 9p IPC, `run_plan`)**. gVisor, containerd, and the Windows WSL bridge were removed in the Linux-only consolidation. |
 | `bicera-cve-feeds` | **✦ Chapter 5 ✦** — CISA KEV + NVD parsers, hand-curated top-table (10 CVEs in v0.1; 200 in v0.2), keyword mapping, idempotent refresh. |
 | `bicera-storage` | **✦ Chapter 5 ✦** — sqlx-based Postgres backend. 4 tables (memory_nodes, memory_edges, leaderboard_entries, audit_log) + 6 indexes + 3 write-through backends. v0.1 opt-in; v0.2 drops the in-memory mirror. |
 | `bicera-swarm` | `SwarmCoordinator`, `Leaderboard`, fitness-proportionate pairing, federated avg with momentum, per-pathogen novelty archive, integrity monitor wiring, **runtime: RuntimeConfig + run_plan dispatch (Chapter 5)**. |

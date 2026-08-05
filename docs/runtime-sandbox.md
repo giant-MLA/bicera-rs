@@ -9,17 +9,14 @@ implementation is in `crates/bicera-runtime/`.
 > **Status.** This is a *design* document. v0 of
 > `bicera-runtime` is a scaffold: configuration,
 > backend selection, threat model, and the public
-> API surface. The actual gVisor / Firecracker
-> integration is Phase 3.2+. **Current
-> progress.** Phase 3.2 shipped the trait →
-> shell registry (`bicera-runtime::shell`),
-> `RuntimeEmitter`, three concrete backends
-> (`GvisorBackend` with real `runsc` PATH probing;
-> `FirecrackerBackend` and `ContainerdBackend` as
-> probe-only stubs), `detect_backend()`, and the
-> host-side wiring (`SwarmConfig::runtime`,
-> `bicera runtime {config,check,emit}`,
-> `/api/runtime/status`).
+> API surface. The actual Firecracker integration is
+> Phase 3.2+. **Current progress.** Phase 3.2 shipped
+> the trait → shell registry (`bicera-runtime::shell`),
+> `RuntimeEmitter`, one concrete backend
+> (`FirecrackerBackend` with real `firecracker` PATH
+> probing), `detect_backend()`, and the host-side wiring
+> (`SwarmConfig::runtime`, `bicera runtime
+> {config,check,emit}`, `/api/runtime/status`).
 >
 > **Phase 3.3 in progress.** `FirecrackerBackend::run()`
 > now actually boots a microVM on Linux + x86_64
@@ -37,34 +34,28 @@ implementation is in `crates/bicera-runtime/`.
 > `crates/bicera-runtime/tools/build-rootfs.sh`
 > for the maintainer-side rootfs prep.
 >
-> **Windows hosts.** The Windows binary is a
-> transparent shim: `WslBridge` (`wsl_bridge.rs`,
-> `#[cfg(target_os = "windows")]`) takes the place
-> of `FirecrackerBackend` and spawns
-> `wsl.exe -- bash -lc "..."` to host the actual
-> Firecracker invocation. The project should live
-> in the WSL2 VFS (`~/projects/bicera-rs`), not on
-> DrvFs (`/mnt/c/...`). The bridge's status field
-> on `/api/runtime/status` is a future addition;
-> v0.1 reports the same `BackendKind::Firecracker`
-> as the Linux path.
+> **Linux-only host.** The runtime is a Linux +
+> x86_64 crate (`#[cfg(all(target_os = "linux",
+> target_arch = "x86_64"))]` on the `firecracker.rs`
+> module). Windows is **not** supported: there is no
+> WSL bridge, no cross-compile, and the Firecracker
+> binary is not available outside Linux. The
+> recommended dev host is bare-metal Linux + KVM or
+> a Linux VM with nested virtualisation enabled.
+> The maintainer-side rootfs prep is
+> `crates/bicera-runtime/tools/build-rootfs.sh`.
 >
 > **Honest scope notes (v0.1).**
 > * The trait has a `run_plan` method (one microVM
 >   boot, N commands). The default impl iterates
 >   `run × N`; Firecracker overrides it for the
 >   one-boot fast path. **Phase 3.6+ shipped.**
-> * `ContainerdBackend::run()` is live (Phase 3.4+).
->   v0.1 uses the `ctr` CLI shim (`ctr run --rm`)
->   with a vanilla Alpine image.
-> * `GvisorBackend::run()` is live (Phase 3.7+).
->   v0.1 uses the BICERA rootfs (same ext4 as
->   Firecracker) with the OCI bundle interface
->   (`runsc run --bundle <dir> <id>`). The
->   trait's default `run_plan` iterates `run × N`
->   (one container per `Command`); v0.2 will
->   switch to `runsc exec` for the one-sandbox-
->   many-commands fast path.
+> * `FirecrackerBackend::run()` is the sole backend
+>   (Phase 3.3+). `FirecrackerBackend::run_plan()` is
+>   the v0.2 fast path; the default impl iterates
+>   `run × N` for backends that haven't shipped
+>   `run_plan` yet (the only test-time case is
+>   `NoopBackend`).
 > * Per-step execution in the swarm match loop is
 >   live (Phase 3.6+ shipped). The swarm carries
 >   `runtime: RuntimeConfig` and a `backend:
@@ -72,6 +63,13 @@ implementation is in `crates/bicera-runtime/`.
 >   match loop calls `backend.run_plan` after the
 >   symbolic verdict, with the symbolic verdict as
 >   the per-round fallback when the runtime errors.
+> * The `quarantine_on_runtime_cap` opt-in policy
+>   is new (Linux-only consolidation). When `true`,
+>   a tool whose runtime run reports a resource-cap
+>   hit or a non-zero exit is marked quarantined and
+>   skipped from the memory record + influence push
+>   + repurposed edge. Off by default; the symbolic
+>   verdict remains the per-round result.
 
 ## Why
 
@@ -125,18 +123,17 @@ operator may need for legitimate uses (writing
 artifacts to disk for the toolgen pipeline is a
 "Persistent write" — gated but supported).
 
-## Sandbox tech — decision matrix
+## Sandbox tech
+
+The runtime has a single backend:
 
 | Backend | Strength | Cost | Notes |
 |---|---|---|---|
-| **gVisor (runsc)** | Syscall-level isolation. Userspace kernel intercepts every syscall. | ~50 ms startup, ~10-30% syscall overhead. | **Preferred.** Most mature userspace-sandbox for OCI images. |
-| **Firecracker** | MicroVM. Separate kernel. Strongest isolation. | ~125 ms startup, ~30 MB memory overhead. | Best when the operator needs a *real* kernel boundary (e.g. untrusted user-mode code). |
-| **containerd + seccomp + apparmor** | Namespaces + syscall filter. | <10 ms startup, ~1% overhead. | **Fallback** when gVisor / Firecracker aren't available. Weaker isolation; the runtime enforces `seccomp` + `apparmor` to compensate. |
+| **Firecracker** | MicroVM. Separate kernel. Strongest isolation. | ~125 ms startup, ~30 MB memory overhead. | **Sole backend** (Linux + x86_64). One VM boot per `RuntimePlan`; each command runs in a fresh shell inside the guest. Asset packaging is download-on-first-use with SHA-256 verification. |
 
-The runtime's auto-detection tries gVisor first,
-then Firecracker, then containerd. The operator
-can pin a specific backend via
-`RuntimeConfig::backend`.
+The runtime's auto-detection probes `firecracker` on
+`$PATH`. The operator can pin a specific binary via
+`FirecrackerBackend::with_explicit_path(...)`.
 
 ## Configuration
 
@@ -185,48 +182,17 @@ let backend: Box<dyn RuntimeBackend> = match detect_backend() {
 let outcome = backend.run(&cfg, "echo", &["hello"])?;
 ```
 
-## Windows hosts via WSL2
+## Windows hosts
 
-The runtime is a Linux-native crate (`#[cfg(all(
-target_os = "linux", target_arch = "x86_64"))]` on
-the `firecracker.rs` module). On Windows, the
-runtime's `detect_backend()` is overridden to
-return a `WslBridge` (in `wsl_bridge.rs`,
-`#[cfg(target_os = "windows")]`), which is a
-`RuntimeBackend` impl that shells to WSL2:
-
-* `check_available` runs `wsl.exe --status` and
-  asserts `Default Version: 2` + `Default
-  Distribution: <name>`. The status is surfaced in
-  `/api/runtime/status` as a future addition; v0.1
-  reports the same `BackendKind::Firecracker` as
-  the Linux path.
-
-* `run` builds a `wsl.exe -- bash -lc "..."` line
-  that cd's into the WSL2-side project path and
-  invokes `./target/debug/bicera runtime run
-  --program <prog> --args <args>`. The inner
-  binary does the actual firecracker invocation
-  on the Linux side; the Windows binary is just a
-  stream-forwarder.
-
-The project should live in the WSL2 VFS, e.g.
-`~/projects/bicera-rs`, **not** on DrvFs
-(`/mnt/c/...`). DrvFs is dramatically slower for
-`target/` churn and has the well-known Windows-
-side file-watcher race. The bridge uses
-`BICERA_WSL_PROJECT_PATH` (a Windows path) and
-converts it via `wsl.exe wslpath` to spawn the
-inner binary from the WSL2 VFS.
-
-Per-subcommand behaviour on Windows:
-
-| Subcommand | Behaviour |
-|---|---|
-| `runtime config` | Pure data, runs natively on Windows. |
-| `runtime check` | Reports WSL2 bridge status (not the host's PATH). |
-| `runtime emit` | Writes the staging dir to a Windows path; the bridge translates. |
-| `runtime run` | Spawns `wsl.exe` to host the actual VM. |
+**Not supported.** Windows hosts have no Firecracker
+binary, no microVM tooling equivalent, and no
+cross-compile path in `bicera-runtime`. Use a Linux
+host (bare-metal + KVM, or a Linux VM with nested
+virtualisation enabled). The `#[cfg(target_os =
+"linux", target_arch = "x86_64")]` gate on the
+runtime's Firecracker module is a hard compile-time
+requirement; the workspace will not build on Windows
+or on non-x86_64 Linux.
 
 ## Asset packaging
 
@@ -255,10 +221,10 @@ ext4 rootfs, downloads the Firecracker-
 recommended `vmlinux-5.10`, and writes a
 `manifest.json` with both SHA-256s. **v0.1 of
 this script is intended to be run on a Linux
-host with sudo.** (Windows is not a supported
-build environment for the rootfs; build on a
-Linux VM / WSL / bare-metal and copy the
-artifacts into the WSL2 asset cache.)
+host with sudo.** There is no Windows
+build environment — build on a Linux VM or
+bare-metal and ship the artifacts via your
+distribution channel of choice.
 
 ## Phasing
 
@@ -305,29 +271,15 @@ artifacts into the WSL2 asset cache.)
 * `tools/build-rootfs.sh` for the maintainer-side
   rootfs prep.
 
-### Phase 3.4 — containerd fallback ✅
+### Phase 3.4 — containerd fallback ✅ (removed)
 
-* `ContainerdBackend::run()` is live on Linux. v0.1
-  uses the `ctr` CLI shim (`ctr run --rm` with a
-  vanilla Alpine image); the trait's default
-  `run_plan` iterates `run × N` (one container per
-  `Command`).
-* `tools/make-oci.sh` packs the BICERA-built ext4
-  into an OCI bundle for air-gapped dev hosts. The
-  runtime doesn't pull from a registry at v0.1;
-  the maintainer can `ctr images import` the
-  bundle and use a pinned image via
-  `RuntimeConfig::containerd_image` (v0.2).
-* The v0.2 CRI gRPC fast path (`RunPodSandbox` +
-  `CreateContainer` + `StartContainer` + `ExecSync`)
-  is shared with Phase 3.7. The shared scaffolding
-  is a `crates/bicera-runtime/src/grpc.rs` helper
-  (v0.2) that the `tonic` + `prost` deps unlock.
-* Isolation: standard Linux namespaces + cgroups +
-  seccomp + AppArmor; weaker than gVisor or
-  Firecracker. The safety floor is enforced; the
-  primary defence is the `is_safe_to_run` gate
-  (refused traits never reach the runtime).
+* The containerd fallback (`ContainerdBackend`,
+  `tools/make-oci.sh`, the v0.2 CRI gRPC fast path)
+  was removed in the Linux-only consolidation.
+  Operators who need a containerd-tier backend should
+  use Firecracker's stronger isolation guarantees
+  instead. The runtime crate no longer has any
+  `ContainerdBackend` symbols.
 
 ### Phase 3.5 — host-side tool wiring ✅ (Phase 3.2 work)
 
@@ -370,27 +322,16 @@ artifacts into the WSL2 asset cache.)
   may not have assets downloaded yet; the swarm
   must still produce a tournament.
 
-### Phase 3.7 — gVisor userspace-kernel integration ✅
+### Phase 3.7 — gVisor userspace-kernel integration ✅ (removed)
 
-* `GvisorBackend::run()` is live on Linux + x86_64.
-  v0.1 uses the OCI bundle interface:
-  `runsc run --bundle <dir> <container-id>` with
-  the BICERA-built ext4 mounted as the rootfs
-  (the same rootfs Firecracker uses; the OCI
-  `config.json` is generated programmatically).
-* The trait's default `run_plan` iterates
-  `run × N` (one container per `Command`). The
-  v0.2 path uses `runsc exec` against a
-  long-running container for the one-sandbox-
-  many-commands fast path analogous to
-  Firecracker's `run_plan`.
-* Mode: v0.1 uses `ptrace` (the default; works
-  on any Linux + x86_64 with `runsc` installed).
-  v0.2 will add KVM mode (`runsc --platform=kvm`).
-* Build dependency: `runsc` on `$PATH` (or
-  `GvisorBackend::with_explicit_path(...)`). The
-  `cargo run -p bicera-cli -- runtime check`
-  subcommand probes for it.
+* The gVisor backend (`GvisorBackend`, `runsc run
+  --bundle`, the v0.2 KVM-mode flag, the v0.2
+  `runsc exec` one-sandbox-many-commands path) was
+  removed in the Linux-only consolidation. Operators
+  who need a userspace-kernel tier should use
+  Firecracker's stronger isolation guarantees
+  instead. The runtime crate no longer has any
+  `GvisorBackend` symbols.
 
 ## Open questions
 
@@ -410,10 +351,9 @@ artifacts into the WSL2 asset cache.)
   intentionally-vulnerable test target so the
   auditor and the runtime can be exercised
   end-to-end without external dependencies.
-* **What about Windows?** gVisor supports
-  Windows; Firecracker is Linux-only; containerd
-  works on both. The v1 default is Linux. Windows
-  is Phase 3.5+.
+* **What about Windows?** Not supported — see the
+  "Windows hosts" section above. The runtime is
+  Linux + x86_64 only.
 
 ## Safety review cadence
 

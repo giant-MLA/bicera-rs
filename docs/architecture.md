@@ -183,11 +183,9 @@ The major changes:
   JSON audit log line per run. The wire protocol is
   hand-rolled HTTP/1.1 over `std::os::unix::net::UnixStream`
   (no new HTTP dep); `RunGuard` ensures the child is killed
-  and the temp share is removed on every `?` path. On
-  Windows, `WslBridge` (a `#[cfg(target_os = "windows")]`
-  `RuntimeBackend` impl) takes the place of
-  `FirecrackerBackend` and spawns `wsl.exe -- bash -lc
-  "..."` to host the actual VM. Asset packaging is
+  and the temp share is removed on every `?` path. **Windows
+  is not supported** — there is no WSL bridge and no
+  cross-compile path. Asset packaging is
   download-on-first-use with SHA-256 verification
   (`crates/bicera-runtime/tools/build-rootfs.sh` builds the
   published rootfs out of band).
@@ -214,9 +212,11 @@ to these changes.
 
 Honest scope notes:
 * v0.1 of the runtime is per-`RuntimePlan` (one boot,
-  N commands via `run_plan`) on Firecracker; per-`Command`
-  on containerd + gVisor. The v0.2 CRI gRPC + `runsc
-  exec` fast path is shared between containerd and gVisor.
+  N commands via `run_plan`) on Firecracker. The
+  Firecracker `run_plan` is the v0.2 fast path; the
+  default trait impl iterates `run × N` for backends
+  that haven't shipped `run_plan` yet (the only
+  test-time case is `NoopBackend`).
 * v0.1 of `bicera-storage` is opt-in write-through;
   the in-memory mirror is the default. v0.2 drops the
   in-memory mirror and adds read-through caching,
@@ -253,20 +253,26 @@ first meta-phase (Postgres persistence) all land here.
   post-hoc via `bicera integrity replay <dir>`). If the
   runtime errors (assets missing, microVM boot fails),
   the symbolic verdict is the fallback.
-* **`ContainerdBackend::run()` (Phase 3.4, ✅)** — uses
-  the `ctr` CLI shim (`ctr run --rm`) on Linux with a
-  vanilla Alpine image. `tools/make-oci.sh` packs the
-  BICERA-built ext4 into an OCI Image Spec v1.1
-  bundle for air-gapped dev hosts. v0.1 is one
-  container per `Command`; the v0.2 CRI gRPC fast path
-  (one sandbox, N commands) is shared with Phase 3.7.
-* **`GvisorBackend::run()` (Phase 3.7, ✅)** — spawns
-  `runsc run --bundle <dir> <id>` with the BICERA
-  rootfs (the same ext4 as Firecracker) and a
-  programmatically-generated OCI `config.json`. ptrace
-  mode only in v0.1; the v0.2 KVM mode and the `runsc
-  exec` fast path (analogous to Firecracker's
-  `run_plan`) are deferred.
+* **`ContainerdBackend::run()` (Phase 3.4, removed)** —
+  was the containerd fallback (`ctr run --rm` +
+  Alpine image + `tools/make-oci.sh` OCI bundle +
+  the v0.2 CRI gRPC fast path). Removed in the
+  Linux-only consolidation; the source files
+  `crates/bicera-runtime/src/containerd.rs` and
+  `crates/bicera-runtime/tools/make-oci.sh` are
+  gone. Operators who need a containerd-tier
+  backend should use Firecracker's stronger
+  isolation guarantees instead.
+* **`GvisorBackend::run()` (Phase 3.7, removed)** —
+  was the gVisor userspace-kernel backend
+  (`runsc run --bundle <dir> <id>` + the v0.2
+  KVM-mode flag + the v0.2 `runsc exec`
+  one-sandbox-many-commands path). Removed in the
+  Linux-only consolidation; the source file
+  `crates/bicera-runtime/src/gvisor.rs` is gone.
+  Operators who need a userspace-kernel tier
+  should use Firecracker's stronger isolation
+  guarantees instead.
 * **Real ML scoring (Phase 2, ✅)** — a hand-rolled
   MLP lives in `bicera-sandbox/src/ml.rs`; it learns
   the symbolic-sandbox oracle from synthetic data. The
@@ -921,8 +927,11 @@ boundary, but the runtime lifts the *judgement*
 out of the symbolic sandbox into a real OS
 process tree (when a backend is wired up).
 Phase 3.2 (trait → shell + host wiring) and
-Phase 3.3 (real `FirecrackerBackend::run()` +
-WSL2 bridge) are both shipped.
+Phase 3.3 (real `FirecrackerBackend::run()`) are
+both shipped. The runtime is Linux + x86_64 only;
+the gVisor + containerd backends and the Windows
+WSL bridge were removed in the Linux-only
+consolidation.
 
 **Configuration + gates**
 * `config::RuntimeConfig` — the safety properties
@@ -1005,49 +1014,29 @@ WSL2 bridge) are both shipped.
   **`AuditLog(String)`**. The four bolded variants
   were added in Phase 3.3 for the real
   `run()` pipeline's failure modes.
-* `backend::GvisorBackend` — Phase 3.7's real
-  backend (✅ in Chapter 5). `check_available`
-  resolves the configured `runsc` path (or
-  `probe_on_path("runsc")`) and returns `Ok(())`
-  if the file exists,
-  `BackendError::NotInstalled(Gvisor)` otherwise.
-  `run()` spawns `runsc run --bundle <dir> <id>`
-  with the BICERA rootfs and a programmatically-
-  generated OCI `config.json`. ptrace mode only
-  in v0.1; the v0.2 KVM mode and the `runsc
-  exec` fast path are deferred.
 * `backend::FirecrackerBackend` — Phase 3.3's
-  real backend. The Linux-only `run()`
-  implementation lives in
-  `firecracker.rs` (`#[cfg(all(target_os = "linux",
+  real backend, **the sole backend** after the
+  Linux-only consolidation. The Linux + x86_64
+  `run()` and `run_plan()` implementations live in
+  `firecracker.rs`
+  (`#[cfg(all(target_os = "linux",
   target_arch = "x86_64"))]`); the struct is
-  here. On Windows, the `WslBridge` (see below)
-  takes the place of `FirecrackerBackend`.
-* `backend::ContainerdBackend` — Phase 3.4's
-  real backend (✅ in Chapter 5). Same probe
-  shape as `GvisorBackend`; `run()` uses the
-  `ctr` CLI shim (`ctr run --rm`) on Linux with
-  a vanilla Alpine image. The v0.1 contract is
-  one container per `Command`; the v0.2 CRI
-  gRPC fast path (one sandbox, N commands) is
-  shared with Phase 3.7.
+  here. Windows is not supported.
 * `backend::NoopBackend` — the test stub and
   the fallback in `detect_backend()`. Always
   passes `check_available`; `run()` returns
-  `NotImplemented`. Its `kind()` is `Containerd`
-  so the auto-detection prefers a real backend.
+  `NotImplemented`. Its `kind()` is
+  `BackendKind::Firecracker` (the only real
+  backend variant; the enum stays single-
+  variant after the Linux-only consolidation).
 * `backend::detect_backend() -> Box<dyn
-  RuntimeBackend>` — walks the preference order
-  (gVisor → Firecracker → containerd) and
-  returns the first backend whose
-  `check_available` succeeds. On Windows, an
-  override returns a `WslBridge` directly
-  (see below); the original walker compiles on
-  every target but skips the `FirecrackerBackend`
-  arm on Windows because its `RuntimeBackend`
-  impl is `#[cfg]`-gated.
+  RuntimeBackend>` — returns a `FirecrackerBackend`
+  when `firecracker` is on `$PATH` (or an
+  explicit-path override resolves), otherwise a
+  `NoopBackend`. There is no preference walk and
+  no Windows override.
 
-**Phase 3.3 — real execution: `firecracker.rs` + `wsl_bridge.rs`**
+**Phase 3.3 — real execution: `firecracker.rs`**
 * `firecracker::FirecrackerAssets` — the kernel +
   rootfs + manifest triplet. `discover()` looks
   in `BICERA_FIRECRACKER_ASSETS` → the XDG cache
@@ -1092,16 +1081,6 @@ WSL2 bridge) are both shipped.
   captured stdout/stderr, and the firecracker
   pid. This is the `SAFETY.md:82` "Mandatory
   audit log" property.
-* `wsl_bridge::WslBridge` — the
-  `#[cfg(target_os = "windows")]` Windows
-  backend. `check_available` runs
-  `wsl.exe --status` and asserts `Default
-  Version: 2` + `Default Distribution`. `run`
-  spawns `wsl.exe -- bash -lc "..."` to host the
-  actual Firecracker invocation; the project
-  should live in the WSL2 VFS
-  (`~/projects/bicera-rs`), not on DrvFs
-  (`/mnt/c/...`).
 * `tools/build-rootfs.sh` — the maintainer-side
   script that builds the published rootfs.
   Downloads Alpine 3.19, replaces `/sbin/init`
@@ -1117,17 +1096,15 @@ WSL2 bridge) are both shipped.
   `bicera runtime {config,check,emit,run}`.
   `runtime config` prints the resolved config +
   the safety-floor verdict. `runtime check`
-  probes the host for available backends (on
-  Windows, reports the WSL2 bridge status,
-  not the host's PATH — firecracker is never on
-  Windows PATH). `runtime emit --in-path
+  probes the host for the Firecracker binary
+  (`firecracker` on `$PATH` or an explicit-path
+  override). `runtime emit --in-path
   <genome.json> --out-dir <dir>` writes
   `<out_dir>/<genome_id>/<idx>.sh` per command
   plus a `manifest.json`. `runtime run
   --program <prog> [--args <a>...]` invokes
-  the real `run()` — on Linux that boots a
-  Firecracker microVM; on Windows the WSL
-  bridge shells to WSL2 to host it.
+  the real `run()`, which boots a Firecracker
+  microVM. **Windows is not supported.**
 * The server exposes the runtime config and
   auto-detected backend via
   `GET /api/runtime/status`, returning

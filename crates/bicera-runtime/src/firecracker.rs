@@ -607,6 +607,15 @@ impl RuntimeBackend for crate::backend::FirecrackerBackend {
     }
 
     fn check_available(&self, _cfg: &RuntimeConfig) -> Result<(), BackendError> {
+        // Honor an explicit-path override: when the caller
+        // pinned a specific `firecracker` binary, the
+        // override succeeds iff the file exists. Falls
+        // through to the PATH probe otherwise.
+        if let Some(p) = crate::backend::firecracker_explicit_path(self) {
+            if p.is_file() {
+                return Ok(());
+            }
+        }
         match probe_on_path("firecracker") {
             Some(_) => Ok(()),
             None => Err(BackendError::NotInstalled(BackendKind::Firecracker)),

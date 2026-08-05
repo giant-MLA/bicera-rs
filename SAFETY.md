@@ -36,9 +36,8 @@ The system can:
   hand-crafted `CombinationRules`; v2 will swap in
   learned models.
 * **Run real code** in a hardened sandbox
-  (gVisor / Firecracker / containerd + seccomp).
-  See "Sandbox requirements" below for the
-  constraints.
+  (Firecracker microVM). See "Sandbox requirements"
+  below for the constraints.
 * **Pull real CVE / MITRE / ATT&CK feeds** for
   grounding. The vocabulary becomes real; the
   *judgement* stays symbolic.
@@ -91,11 +90,10 @@ but the default must hold.
 | **Wall-clock cap** | 30 seconds | Prevents indefinite hangs. |
 | **Audit log** | every run (per `Command` when `run_plan` is used) | Reconstructable post-mortem; one JSON per `Command` with `genome_id` populated (Phase 3.6+). |
 
-The sandbox tech is **gVisor** (runsc) or **Firecracker**
-depending on deployment. Containerd + seccomp is the
-fallback for environments where neither is available;
-in that case the CPU/memory/wall-clock caps are
-mandatory and the audit log is a hard requirement.
+The sandbox tech is **Firecracker** (microVM,
+Linux + x86_64). The runtime enforces no `setuid`,
+no `CAP_*`, no raw sockets, mandatory audit log,
+and the CPU/memory/wall-clock caps listed above.
 
 ## Closed-loop opt-in
 
