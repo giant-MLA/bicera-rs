@@ -11,22 +11,10 @@
 //!
 //! ## Status
 //!
-//! All three backends have live `run` impls (Phase
-//! 3.7+):
-//! - `FirecrackerBackend::run` boots a real
-//!   microVM on Linux + x86_64 and runs a single
-//!   command; `run_plan` boots once and runs N
-//!   commands, populating the per-`Command` audit
-//!   log with the plan's `genome_id` (Phase 3.6+).
-//! - `ContainerdBackend::run` uses the `ctr run
-//!   --rm` CLI shim on Linux with a vanilla Alpine
-//!   image (Phase 3.4+).
-//! - `GvisorBackend::run` spawns `runsc run
-//!   --bundle <dir> <id>` with the BICERA rootfs
-//!   and a programmatically-generated OCI
-//!   `config.json` (Phase 3.7+). v0.1 is ptrace
-//!   mode; v0.2 will add KVM mode and the
-//!   `runsc exec` fast path.
+//! Linux + x86_64 only. The single concrete backend is
+//! [`FirecrackerBackend`]; the full `run` and `run_plan`
+//! implementations live in [`firecracker`]. Phase 3.6+:
+//! one microVM boot, N commands per `RuntimePlan`.
 //!
 //! ## Safety boundary
 //!
@@ -46,21 +34,13 @@
 //!
 //! ## Sandbox tech
 //!
-//! The integration picks between three backends:
+//! The integration is single-backend:
 //!
-//! * **gVisor** (runsc) — preferred. Strong
-//!   syscall-level isolation; userspace kernel
-//!   intercepts every syscall before the host
-//!   kernel sees it.
-//! * **Firecracker** — microVM; stronger
-//!   isolation than gVisor (separate kernel)
-//!   but heavier and slower to start.
-//! * **containerd + seccomp** — fallback for
-//!   environments where neither gVisor nor
-//!   Firecracker is available. Weaker
-//!   isolation; the runtime enforces
-//!   `seccomp` + `apparmor` profiles to
-//!   compensate.
+//! * **Firecracker** — microVM with the strongest
+//!   isolation (separate kernel). One VM boot per
+//!   `RuntimePlan`; each command runs in a fresh
+//!   shell inside the guest. See `firecracker.rs`
+//!   for the full implementation.
 //!
 //! See `docs/runtime-sandbox.md` for the full
 //! decision matrix.
@@ -75,34 +55,14 @@ pub mod probe;
 pub mod shell;
 pub mod threat;
 
-// Phase 3.3: the Firecracker `run()` implementation is
-// Linux + x86_64 only (the kernel/rootfs the maintainer
-// builds/publishes target that combo). The Windows side
-// is a separate `WslBridge` that shells to WSL2. Both
-// modules are `#[cfg]`-gated so the runtime compiles
-// cleanly on every host.
+// Phase 3.3: the Firecracker `run()` and `run_plan()`
+// implementations are Linux + x86_64 only (the
+// kernel/rootfs the maintainer builds/publishes target
+// that combo). The struct + constructors are exposed
+// cross-platform so the auto-detection walker can run
+// on every host; the actual `run` impl is gated.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod firecracker;
-// Phase 3.4: the containerd `run()` implementation is
-// Linux-only (containerd is a Linux userspace tool) but
-// arch-agnostic — works on x86_64 + aarch64. The
-// `ContainerdBackend` struct + `check_available` are in
-// `backend.rs` (cross-platform, Windows-testable); only
-// the `run` impl is gated to Linux.
-#[cfg(target_os = "linux")]
-pub mod containerd;
-// Phase 3.7: the gVisor `run()` implementation. Like
-// Firecracker, gated to Linux + x86_64 because the
-// BICERA rootfs is x86_64-only (v0.1). The v0.2 path
-// uses the OCI bundle from `tools/make-oci.sh` and
-// lifts the x86_64 restriction (the OCI bundle is
-// arch-portable). The `GvisorBackend` struct +
-// `check_available` are in `backend.rs` (cross-
-// platform, Windows-testable).
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub mod gvisor;
-#[cfg(target_os = "windows")]
-pub mod wsl_bridge;
 
 /// The crate's re-exports. The runtime is configured
 /// via [`RuntimeConfig`]; backends are selected via
@@ -110,8 +70,7 @@ pub mod wsl_bridge;
 /// [`emitter::RuntimeEmitter`] + [`shell::Command`]
 /// pipeline.
 pub use backend::{
-    BackendError, BackendKind, ContainerdBackend, FirecrackerBackend, GvisorBackend,
-    NoopBackend, RunOutcome, RuntimeBackend,
+    BackendError, BackendKind, FirecrackerBackend, NoopBackend, RunOutcome, RuntimeBackend,
 };
 pub use config::{NetworkPolicy, ResourceLimits, RuntimeConfig, StoragePolicy};
 pub use emitter::{RuntimeEmitter, RuntimeError, RuntimeManifest, RuntimePlan};
@@ -119,20 +78,8 @@ pub use probe::probe_on_path;
 pub use shell::{Command, FORBIDDEN_FOR_RUN, is_safe_to_run, refused_tags, shell_for_trait, shell_quote};
 pub use threat::{ThreatModel, ThreatSeverity};
 
-// Phase 3.3: `detect_backend` is overridden on Windows
-// to return the WSL bridge. On every other platform it
-// walks PATH (gVisor → Firecracker → containerd → Noop)
-// exactly as in v0.
-#[cfg(target_os = "windows")]
-/// Auto-detect the best available backend. On Windows
-/// this returns the [`wsl_bridge::WslBridge`] directly:
-/// the Windows binary becomes a transparent shim that
-/// spawns `wsl.exe -- bash -lc "..."` to host the actual
-/// Firecracker invocation. On every other host the
-/// original PATH-walking logic (re-exported below) is
-/// used.
-pub fn detect_backend() -> Box<dyn RuntimeBackend> {
-    Box::new(wsl_bridge::WslBridge::new())
-}
-#[cfg(not(target_os = "windows"))]
+/// Auto-detect the best available backend. Returns a
+/// [`FirecrackerBackend`] when `firecracker` is on
+/// `$PATH` (or an explicit-path override resolves to a
+/// file); otherwise a [`NoopBackend`].
 pub use backend::detect_backend;

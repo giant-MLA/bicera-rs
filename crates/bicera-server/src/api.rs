@@ -879,7 +879,7 @@ pub mod pareto {
 /// show "which sandbox would execute this run".
 pub mod runtime {
     use super::*;
-    use bicera_runtime::{detect_backend, BackendKind, RuntimeConfig};
+    use bicera_runtime::{detect_backend, RuntimeConfig};
     use serde::Serialize;
 
     /// Response body. Field order is the wire order; values
@@ -900,10 +900,11 @@ pub mod runtime {
         /// succeeds; the wire value is the human-readable
         /// `BackendKind::name()`.
         pub detected_backend: String,
-        /// `BackendKind` serialised to its snake_case tag
-        /// (one of `gvisor`, `firecracker`, `containerd`).
-        /// Distinguishes `NoopBackend` (which has
-        /// `Containerd` kind) from a real `ContainerdBackend`.
+        /// `BackendKind` serialised to its snake_case tag.
+        /// After the Linux-only consolidation this is
+        /// always `"firecracker"` (the sole backend).
+        /// Kept on the wire for backwards compatibility
+        /// with UI code that reads this field.
         pub detected_backend_kind: String,
         /// Configured audit log directory.
         pub audit_log_dir: String,
@@ -915,12 +916,14 @@ pub mod runtime {
         pub wall_clock_seconds: u32,
     }
 
-    fn format_kind(k: BackendKind) -> &'static str {
-        match k {
-            BackendKind::Gvisor => "gvisor",
-            BackendKind::Firecracker => "firecracker",
-            BackendKind::Containerd => "containerd",
-        }
+    fn format_kind() -> &'static str {
+        // After the Linux-only consolidation, there is
+        // exactly one BackendKind variant (`Firecracker`),
+        // serialised to its snake_case tag. Kept as a
+        // function (rather than a `const`) so the wire
+        // shape stays stable if a second backend is ever
+        // reintroduced.
+        "firecracker"
     }
 
     fn format_network(c: &RuntimeConfig) -> String {
@@ -952,7 +955,7 @@ pub mod runtime {
             audit_log: cfg.audit_log,
             meets_safety_floor: cfg.meets_safety_floor(),
             detected_backend: backend.kind().name().to_string(),
-            detected_backend_kind: format_kind(backend.kind()).to_string(),
+            detected_backend_kind: format_kind().to_string(),
             audit_log_dir: cfg.audit_log_dir.display().to_string(),
             cpu_millicores: cfg.limits.cpu_millicores,
             memory_mb: cfg.limits.memory_mb,

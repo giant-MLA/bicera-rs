@@ -201,11 +201,10 @@ enum Cmd {
 enum RuntimeCmd {
     /// Print the resolved `RuntimeConfig` and the safety-floor verdict.
     Config,
-    /// Probe the host for available sandbox backends. Prints the
-    /// first available backend (`gVisor` > `Firecracker` >
-    /// `containerd` > `NoopBackend`). On Windows, this
-    /// reports the WSL2 bridge status (the bridge is what
-    /// makes Firecracker reachable on a Windows host).
+    /// Probe the host for the Firecracker backend. Prints
+    /// whether `firecracker` is on `$PATH` (or the
+    /// explicit-path override resolved) and the selected
+    /// backend. The runtime is Linux + x86_64 only.
     Check,
     /// Render a `Genome` to a directory of shell scripts
     /// plus a `manifest.json`. The genome must pass the
@@ -220,11 +219,10 @@ enum RuntimeCmd {
         out_dir: PathBuf,
     },
     /// Execute a single program inside a Firecracker
-    /// microVM. v0.1: Linux + WSL2 only. The Windows
-    /// binary delegates to a Linux build via `wsl.exe`.
-    /// On Linux, the actual `firecracker` process is
-    /// spawned and a microVM boots with the kernel +
-    /// rootfs from `$XDG_CACHE_HOME/bicera/firecracker-assets/`
+    /// microVM. Linux + x86_64 only. The actual
+    /// `firecracker` process is spawned and a microVM
+    /// boots with the kernel + rootfs from
+    /// `$XDG_CACHE_HOME/bicera/firecracker-assets/`
     /// (or `BICERA_FIRECRACKER_ASSETS`).
     Run {
         /// Program to execute inside the microVM.
@@ -235,12 +233,10 @@ enum RuntimeCmd {
         #[arg(long, num_args = 1..)]
         args: Vec<String>,
         /// Override the asset cache directory. Defaults
-        /// to `$XDG_CACHE_HOME/bicera/firecracker-assets/`
-        /// (Linux) or the WSL2 bridge's discovery
-        /// (Windows). Also honoured via the
-        /// `BICERA_FIRECRACKER_ASSETS` env var (the
-        /// handler picks that up if `--assets-dir` is
-        /// not set).
+        /// to `$XDG_CACHE_HOME/bicera/firecracker-assets/`.
+        /// Also honoured via the `BICERA_FIRECRACKER_ASSETS`
+        /// env var (the handler picks that up if
+        /// `--assets-dir` is not set).
         #[arg(long)]
         assets_dir: Option<PathBuf>,
         /// Skip the safety-floor check. DANGEROUS: the
@@ -831,84 +827,17 @@ fn sandbox_train_ml(
 }
 
 fn runtime_check() {
-    let backend = bicera_runtime::detect_backend();
-    println!("runtime backend detection:");
-    for kind in bicera_runtime::BackendKind::all() {
-        // The `FirecrackerBackend` struct exists on every
-        // platform, but its `RuntimeBackend` impl is
-        // `#[cfg(target_os = "linux")]`-gated (in
-        // `firecracker.rs`). On Windows the active
-        // backend is the `WslBridge`; we still probe
-        // gVisor + containerd on Windows for parity,
-        // but skip the FirecrackerBackend constructor
-        // because the trait isn't in scope.
-        let res = match kind {
-            bicera_runtime::BackendKind::Gvisor => {
-                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-                {
-                    let b = bicera_runtime::GvisorBackend::new();
-                    b.check_available(&bicera_runtime::RuntimeConfig::default())
-                }
-                #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-                {
-                    // gVisor is gated to Linux + x86_64
-                    // (the BICERA rootfs is x86_64-only
-                    // for v0.1). On other hosts, the
-                    // WSL bridge handles the active
-                    // transport; mark the local probe
-                    // as "not installed" so the
-                    // per-backend list is honest.
-                    Err(bicera_runtime::backend::BackendError::NotInstalled(
-                        bicera_runtime::BackendKind::Gvisor,
-                    ))
-                }
-            }
-            bicera_runtime::BackendKind::Firecracker => {
-                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-                {
-                    let b = bicera_runtime::FirecrackerBackend::new();
-                    b.check_available(&bicera_runtime::RuntimeConfig::default())
-                }
-                #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-                {
-                    // On non-Linux, the runtime's WSL
-                    // bridge handles Firecracker. Mark
-                    // the local probe as "not installed"
-                    // so the per-backend list is honest
-                    // about the active transport.
-                    Err(bicera_runtime::backend::BackendError::NotInstalled(
-                        bicera_runtime::BackendKind::Firecracker,
-                    ))
-                }
-            }
-            bicera_runtime::BackendKind::Containerd => {
-                #[cfg(target_os = "linux")]
-                {
-                    let b = bicera_runtime::ContainerdBackend::new();
-                    b.check_available(&bicera_runtime::RuntimeConfig::default())
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    // On non-Linux, containerd is gated
-                    // to the WSL bridge (the same
-                    // Windows-detect override). Mark
-                    // the local probe as "not installed"
-                    // so the per-backend list is honest
-                    // about the active transport.
-                    Err(bicera_runtime::backend::BackendError::NotInstalled(
-                        bicera_runtime::BackendKind::Containerd,
-                    ))
-                }
-            }
-        };
-        let status = match &res {
-            Ok(()) => "ok",
-            Err(_) => "not installed",
-        };
-        println!("  {:<16}  {}", kind.name(), status);
-    }
+    println!("runtime backend detection (Linux + x86_64 only):");
+    let b = bicera_runtime::FirecrackerBackend::new();
+    let res = b.check_available(&bicera_runtime::RuntimeConfig::default());
+    let status = match &res {
+        Ok(()) => "ok",
+        Err(_) => "not installed",
+    };
+    println!("  {:<16}  {}", b.kind().name(), status);
     println!("  ---");
-    println!("  selected         : {}", backend.kind().name());
+    let selected = bicera_runtime::detect_backend();
+    println!("  selected         : {}", selected.kind().name());
 }
 
 fn runtime_emit(in_path: PathBuf, out_dir: PathBuf) -> Result<()> {

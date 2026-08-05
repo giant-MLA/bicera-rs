@@ -1,24 +1,15 @@
-//! Sandbox backend selection and concrete backend stubs.
+//! Sandbox backend selection and the concrete backend.
 //!
-//! Phase 3.2+ replaces the per-backend `check_available` and
-//! `run` bodies with real gVisor / Firecracker / containerd
-//! integration. For v0, the three concrete backends exist
-//! with:
+//! As of the Linux-only consolidation, the runtime has a
+//! single concrete backend — `FirecrackerBackend` — which
+//! boots a real microVM on Linux + x86_64. The
+//! [`NoopBackend`] is the test + missing-binary fallback.
 //!
-//! * `GvisorBackend` — probes `$PATH` for `runsc` (the gVisor
-//!   binary). When `runsc` is on `$PATH`, `check_available`
-//!   returns `Ok(())`; otherwise `NotInstalled`. `run()`
-//!   still returns `NotImplemented` per the doc v0 contract.
-//! * `FirecrackerBackend` — same shape, probes for
-//!   `firecracker`. Full integration is Phase 3.3+.
-//! * `ContainerdBackend` — same shape, probes for `ctr`.
-//!   Full integration is Phase 3.4+.
-//!
-//! The free function [`detect_backend`] walks the preference
-//! order (gVisor → Firecracker → containerd → `NoopBackend`)
-//! and returns the first that passes `check_available`. The
-//! coordinator and the CLI use it to choose a backend at
-//! startup.
+//! The free function [`detect_backend`] returns a
+//! `FirecrackerBackend` when `firecracker` is on `$PATH`
+//! (or an explicit-path override resolved), otherwise a
+//! `NoopBackend`. The coordinator and the CLI use it to
+//! choose a backend at startup.
 
 use crate::config::RuntimeConfig;
 use crate::emitter::RuntimePlan;
@@ -28,41 +19,40 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 /// Which sandbox backend the runtime should use.
+///
+/// After the Linux-only consolidation there is a single
+/// real variant: `Firecracker`. The enum is kept (rather
+/// than collapsed to a unit struct) because the wire format
+/// on `/api/runtime/status::detected_backend_kind` still
+/// serialises the snake_case tag.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackendKind {
-    /// gVisor (`runsc`). Syscall-level isolation via a
-    /// userspace kernel. Preferred.
-    Gvisor,
-    /// Firecracker microVM. Strongest isolation; heavier
-    /// and slower.
+    /// Firecracker microVM. Sole execution backend
+    /// (Linux + x86_64).
     Firecracker,
-    /// containerd + seccomp + apparmor. Fallback.
-    Containerd,
 }
 
 impl BackendKind {
     /// Human-readable name for telemetry.
     pub fn name(&self) -> &'static str {
         match self {
-            BackendKind::Gvisor => "gVisor",
             BackendKind::Firecracker => "Firecracker",
-            BackendKind::Containerd => "containerd+seccomp",
         }
     }
 
-    /// All backends, in preference order.
-    pub fn all() -> [BackendKind; 3] {
-        [BackendKind::Gvisor, BackendKind::Firecracker, BackendKind::Containerd]
+    /// Single-element slice; preserves the call sites that
+    /// iterate `BackendKind::all()` for parity with the
+    /// previous multi-arm walker.
+    pub fn all() -> [BackendKind; 1] {
+        [BackendKind::Firecracker]
     }
 
     /// The on-`$PATH` binary name the runtime probes for
     /// this backend.
     pub fn binary_name(&self) -> &'static str {
         match self {
-            BackendKind::Gvisor => "runsc",
             BackendKind::Firecracker => "firecracker",
-            BackendKind::Containerd => "ctr",
         }
     }
 }
@@ -163,14 +153,16 @@ pub enum BackendError {
 }
 
 /// A no-op backend used for tests and as the last-resort
-/// fallback in [`detect_backend`]. The kind is `Containerd`
-/// (the weakest tier) so the auto-detection prefers a real
-/// backend if one is installed.
+/// fallback in [`detect_backend`]. The kind is
+/// `BackendKind::Firecracker` (the only real backend) so
+/// the enum stays single-variant; callers distinguish the
+/// real backend from the fallback via
+/// `check_available(...).is_ok()`.
 pub struct NoopBackend;
 
 impl RuntimeBackend for NoopBackend {
     fn kind(&self) -> BackendKind {
-        BackendKind::Containerd
+        BackendKind::Firecracker
     }
     fn check_available(&self, _config: &RuntimeConfig) -> Result<(), BackendError> {
         Ok(())
@@ -179,60 +171,6 @@ impl RuntimeBackend for NoopBackend {
         Err(BackendError::NotImplemented)
     }
 }
-
-// -- gVisor backend -------------------------------------------------------
-
-/// gVisor (`runsc`) backend. Real Phase 3.2 work lives in
-/// `run()`; v0 only verifies the binary is on `$PATH`.
-pub struct GvisorBackend {
-    explicit_path: Option<PathBuf>,
-}
-
-impl GvisorBackend {
-    /// Construct with the default PATH-probe.
-    pub fn new() -> Self {
-        Self {
-            explicit_path: None,
-        }
-    }
-
-    /// Pin the backend to a specific `runsc` path. When set,
-    /// `check_available` returns `Ok(())` iff the file
-    /// exists; otherwise it falls through to the PATH probe.
-    pub fn with_explicit_path(path: PathBuf) -> Self {
-        Self {
-            explicit_path: Some(path),
-        }
-    }
-}
-
-impl Default for GvisorBackend {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Crate-internal accessor for the `explicit_path`
-/// probe. `gvisor.rs` (Linux + x86_64 gated) reads
-/// this in its `check_available` override; the
-/// field itself stays private so the public
-/// surface doesn't grow a redundant getter.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) fn gvisor_explicit_path(
-    b: &GvisorBackend,
-) -> Option<&std::path::Path> {
-    b.explicit_path.as_deref()
-}
-
-// The `impl RuntimeBackend for GvisorBackend` block
-// (kind + check_available + run) lives in `gvisor.rs`
-// (`#[cfg(all(target_os = "linux", target_arch =
-// "x86_64"))]`). The struct itself and its
-// constructors are cross-platform so the
-// `detect_backend` walker can probe on every host
-// (the trait's `check_available` will return
-// `NotInstalled` on non-Linux + x86_64; the actual
-// `run` impl is gated to Linux + x86_64).
 
 // -- Firecracker backend --------------------------------------------------
 
@@ -269,107 +207,19 @@ impl Default for FirecrackerBackend {
 // — kind + check_available + run). The struct
 // itself is defined here.
 
-// -- containerd backend ---------------------------------------------------
-
-/// containerd + seccomp + apparmor fallback. Real Phase
-/// 3.4+ work.
-pub struct ContainerdBackend {
-    explicit_path: Option<PathBuf>,
-}
-
-impl ContainerdBackend {
-    /// Construct with the default PATH-probe.
-    pub fn new() -> Self {
-        Self {
-            explicit_path: None,
-        }
-    }
-    /// Pin the backend to a specific `ctr` path. See
-    /// [`GvisorBackend::with_explicit_path`].
-    pub fn with_explicit_path(path: PathBuf) -> Self {
-        Self {
-            explicit_path: Some(path),
-        }
-    }
-}
-
-impl Default for ContainerdBackend {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Crate-internal accessor for the `explicit_path`
-/// probe. `containerd.rs` (Linux-gated) reads this
-/// in its `check_available` override; the field
-/// itself stays private so the public surface
-/// doesn't grow a redundant getter. Gated to
-/// Linux because the only caller is the
-/// `containerd` module (which is itself
-/// `#[cfg(target_os = "linux")]`).
-#[cfg(target_os = "linux")]
-pub(crate) fn containerd_explicit_path(
-    b: &ContainerdBackend,
-) -> Option<&std::path::Path> {
-    b.explicit_path.as_deref()
-}
-
-// The `impl RuntimeBackend for ContainerdBackend` block
-// (kind + check_available + run) lives in
-// `containerd.rs`
-// (`#[cfg(target_os = "linux")]`). The struct itself
-// and its constructors are cross-platform so the
-// `detect_backend` walker can probe on every host
-// (the trait's `check_available` will return
-// `NotInstalled` on Windows; the actual
-// `run` impl is Linux-gated).
-
 // -- auto-detection -------------------------------------------------------
 
-/// Walk the preference order (gVisor → Firecracker →
-/// containerd) and return the first backend whose
-/// `check_available` succeeds. Returns a [`NoopBackend`] if
-/// none of the real backends is installed.
-///
-/// On Windows, this function is *not* the public entry
-/// point — `lib.rs` re-exports a Windows override that
-/// returns the `WslBridge` directly. The walker below is
-/// still compiled on Windows (so the workspace can build
-/// a Windows binary that uses gVisor + containerd via
-/// the bridge indirectly) but it skips the
-/// `FirecrackerBackend` arm on Windows because
-/// `firecracker.rs` (and thus the `RuntimeBackend` impl
-/// for `FirecrackerBackend`) is `#[cfg]`-gated to
-/// Linux + x86_64.
-#[cfg(not(target_os = "windows"))]
+/// Auto-detect the best available backend. Returns a
+/// [`FirecrackerBackend`] when `firecracker` is on `$PATH`
+/// (or an explicit-path override resolves to a file);
+/// otherwise a [`NoopBackend`].
 pub fn detect_backend() -> Box<dyn RuntimeBackend> {
-    for kind in BackendKind::all() {
-        let backend: Box<dyn RuntimeBackend> = match kind {
-            BackendKind::Gvisor => Box::new(GvisorBackend::new()),
-            BackendKind::Firecracker => Box::new(FirecrackerBackend::new()),
-            BackendKind::Containerd => Box::new(ContainerdBackend::new()),
-        };
-        if backend.check_available(&RuntimeConfig::default()).is_ok() {
-            return backend;
-        }
+    let backend = FirecrackerBackend::new();
+    if backend.check_available(&RuntimeConfig::default()).is_ok() {
+        Box::new(backend)
+    } else {
+        Box::new(NoopBackend)
     }
-    Box::new(NoopBackend)
-}
-
-/// Windows stub: a body that satisfies the
-/// `pub use backend::detect_backend` re-export on
-/// non-Windows targets. The `lib.rs` Windows override
-/// is what callers actually use.
-#[cfg(target_os = "windows")]
-pub fn detect_backend() -> Box<dyn RuntimeBackend> {
-    // Unreachable in practice: `lib.rs` re-exports a
-    // Windows override for `detect_backend`. This stub
-    // exists so the `pub use` in `lib.rs` resolves
-    // consistently on all targets. The body is
-    // trivial — if it ever *is* called on Windows, it
-    // returns a no-op (the WslBridge override in
-    // `lib.rs` is the real Windows entry point).
-    Box::new(NoopBackend)
 }
 
 #[cfg(test)]
@@ -378,24 +228,21 @@ mod tests {
 
     #[test]
     fn backend_kinds_have_names() {
-        assert_eq!(BackendKind::Gvisor.name(), "gVisor");
         assert_eq!(BackendKind::Firecracker.name(), "Firecracker");
-        assert_eq!(BackendKind::Containerd.name(), "containerd+seccomp");
     }
 
     #[test]
     fn backend_kinds_have_binary_names() {
-        assert_eq!(BackendKind::Gvisor.binary_name(), "runsc");
         assert_eq!(BackendKind::Firecracker.binary_name(), "firecracker");
-        assert_eq!(BackendKind::Containerd.binary_name(), "ctr");
     }
 
     #[test]
-    fn backend_kinds_all_in_preference_order() {
-        let all = BackendKind::all();
-        assert_eq!(all[0], BackendKind::Gvisor);
-        assert_eq!(all[1], BackendKind::Firecracker);
-        assert_eq!(all[2], BackendKind::Containerd);
+    fn backend_kind_has_one_real_variant() {
+        // After the multi-backend cleanup, the only real
+        // BackendKind variant is Firecracker. NoopBackend
+        // piggybacks on Firecracker's kind.
+        assert_eq!(BackendKind::all().len(), 1);
+        assert_eq!(BackendKind::all()[0], BackendKind::Firecracker);
     }
 
     #[test]
@@ -405,24 +252,25 @@ mod tests {
     }
 
     #[test]
+    fn noop_backend_kind_is_firecracker() {
+        // The NoopBackend piggybacks on the Firecracker
+        // variant; the enum stays single-variant. Callers
+        // distinguish the real backend from the fallback
+        // via `check_available(...).is_ok()`.
+        let b = NoopBackend;
+        assert_eq!(b.kind(), BackendKind::Firecracker);
+    }
+
+    #[test]
     fn noop_backend_run_returns_not_implemented() {
         let b = NoopBackend;
         let res = b.run(&RuntimeConfig::default(), "echo", &["hello"]);
         assert!(matches!(res, Err(BackendError::NotImplemented)));
     }
 
-    // The `GvisorBackend` tests (kind / check_available
-    // / run) live in `gvisor.rs`
-    // (`#[cfg(all(target_os = "linux", target_arch =
-    // "x86_64"))]`); the trait impl is gated so these
-    // tests can't live in the cross-platform
-    // `backend.rs` test module.
-
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn firecracker_default_check_returns_installed_or_not() {
-        // The `check_available` impl for `FirecrackerBackend`
-        // is in `firecracker.rs` (Linux-only).
         let b = FirecrackerBackend::new();
         let res = b.check_available(&RuntimeConfig::default());
         match res {
@@ -435,36 +283,18 @@ mod tests {
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn firecracker_with_explicit_path() {
-        // The `check_available` impl for `FirecrackerBackend`
-        // is in `firecracker.rs` (Linux-only). On Windows
-        // the `WslBridge` is the active backend; this
-        // test wouldn't compile there.
         let exe = std::env::current_exe().expect("current_exe");
         let b = FirecrackerBackend::with_explicit_path(exe);
         assert!(b.check_available(&RuntimeConfig::default()).is_ok());
     }
 
     #[test]
-    fn detect_backend_returns_some_backend() {
-        // detect_backend is total: it always returns
-        // *something* (NoopBackend is the fallback). We
-        // only assert the returned backend's kind is one
-        // of the four known kinds.
+    fn detect_backend_always_returns_firecracker_kind_or_noop() {
+        // After the Linux-only consolidation, detect_backend
+        // returns either a FirecrackerBackend or a
+        // NoopBackend; both report BackendKind::Firecracker.
         let backend = detect_backend();
-        let _ = backend.kind();
-    }
-
-    #[test]
-    fn detect_backend_prefers_gvisor_when_explicitly_pinned() {
-        // When we pin gVisor to a real file, detect_backend
-        // *should* return gVisor — but it currently only
-        // tries the default PATH probe, so this test
-        // verifies the simpler invariant: the explicit-path
-        // API doesn't crash when called. (The actual
-        // `check_available` impl lives in `gvisor.rs`; we
-        // only call the cross-platform constructor here.)
-        let exe = std::env::current_exe().expect("current_exe");
-        let _ = GvisorBackend::with_explicit_path(exe);
+        assert_eq!(backend.kind(), BackendKind::Firecracker);
     }
 
     // -- run_plan tests (Phase 3.6) ---------------------------------------
@@ -475,14 +305,14 @@ mod tests {
 
     /// Test backend that counts how many times `run` is
     /// called. Used to verify the default `run_plan` impl
-    /// iterates `run` × N.
+    /// iterates `run` × N when `run_plan` is not overridden.
     struct CountingBackend {
         count: AtomicUsize,
     }
 
     impl RuntimeBackend for CountingBackend {
         fn kind(&self) -> BackendKind {
-            BackendKind::Containerd
+            BackendKind::Firecracker
         }
         fn check_available(&self, _config: &RuntimeConfig) -> Result<(), BackendError> {
             Ok(())
@@ -553,9 +383,8 @@ mod tests {
     #[test]
     fn runtime_plan_default_propagates_not_implemented() {
         // A backend whose `run` returns `NotImplemented`
-        // (e.g. gVisor / containerd / NoopBackend) must
-        // surface that error from `run_plan` on the first
-        // command — the v0.1 baseline.
+        // (the NoopBackend) must surface that error from
+        // `run_plan` on the first command.
         let plan = RuntimeEmitter::new()
             .emit(&two_trait_clean_genome())
             .expect("emit");
