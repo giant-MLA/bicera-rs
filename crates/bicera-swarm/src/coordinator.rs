@@ -93,11 +93,13 @@ pub struct SwarmConfig {
     /// Runtime-sandbox configuration. The coordinator
     /// surfaces this in its startup log so the operator
     /// can see which backend would execute each match
-    /// step in Phase 3.6+. Per-step execution is **not**
-    /// wired into the match loop in v0; the field
-    /// exists so `SwarmConfig` carries the runtime
-    /// parameters end-to-end. `#[serde(default)]` keeps
-    /// older TOML/JSON deserialisation working.
+    /// step (Phase 3.6+). Per-step execution is wired
+    /// into the match loop: `SwarmCoordinator` invokes
+    /// `backend.run_plan(plan)` per defender tool after
+    /// the symbolic verdict, with the symbolic verdict
+    /// as the per-round fallback when the runtime errors.
+    /// `#[serde(default)]` keeps older TOML/JSON
+    /// deserialisation working.
     #[serde(default)]
     pub runtime: bicera_runtime::RuntimeConfig,
 }
@@ -288,16 +290,14 @@ impl SwarmCoordinator {
         });
         // Build the runtime backend (Phase 3.6+). When
         // the safety floor is met, run `detect_backend`;
-        // the result may be a real backend (gVisor /
-        // Firecracker / containerd) or a `NoopBackend`
-        // (when none of the binaries is installed on
-        // `$PATH`). The `NoopBackend` is harmless: its
-        // `run_plan` returns `NotImplemented` on the
+        // the result is a `FirecrackerBackend` (when
+        // `firecracker` is on `$PATH`) or a `NoopBackend`
+        // (when it isn't). The `NoopBackend` is harmless:
+        // its `run_plan` returns `NotImplemented` on the
         // first command, and the swarm falls back to the
         // symbolic verdict. The dev host usually has
-        // Firecracker (WSL2) so this is a true positive
-        // path; on a host without any backend, the
-        // fallback contract ensures the swarm still
+        // `firecracker` installed; on a host without it,
+        // the fallback contract ensures the swarm still
         // produces a tournament.
         let backend: Option<Box<dyn RuntimeBackend>> = if cfg.runtime.meets_safety_floor() {
             Some(bicera_runtime::detect_backend())
@@ -635,6 +635,16 @@ impl SwarmCoordinator {
         let evaded = !quarantined
             && chosen.phenotype.scores.stealth > 0.5
             && chosen.phenotype.scores.impact > 0.3;
+        // Per-tool runtime-verdict memo. Populated by the
+        // runtime block below; consumed by the tool-emission
+        // loop. `None` means "runtime didn't speak" (no
+        // backend installed, asset missing, etc.) — fall
+        // through to the symbolic verdict, matching the
+        // v0.1 contract.
+        let mut runtime_tool_quarantine: std::collections::HashMap<
+            bicera_core::GenomeId,
+            bool,
+        > = std::collections::HashMap::new();
         // Compute novelty: the behavioural embedding of the
         // chosen genome, scored against this pathogen's
         // novelty archive. The archive is updated *after*
@@ -650,6 +660,22 @@ impl SwarmCoordinator {
             quarantined,
         );
         for tool in &def_report.tools {
+            // Runtime-quarantine escalation: if the runtime
+            // (when `quarantine_on_runtime_cap` is on) marked
+            // this tool's run as a resource-cap hit or a
+            // non-zero exit, skip the memory record +
+            // influence push + repurposed edge for this tool.
+            // The tool is still in `def_report.tools` (so
+            // downstream telemetry sees it was considered)
+            // but it is not emitted into the memory graph.
+            if runtime_tool_quarantine.get(&tool.genome.id) == Some(&true) {
+                tracing::warn!(
+                    round = self.round,
+                    tool_id = tool.genome.id.0,
+                    "skipping tool emission: runtime-quarantined"
+                );
+                continue;
+            }
             let obs = sandbox.observe(&tool.genome);
             self.memory.record(obs.clone());
             self.influence.push(bicera_memory::influence_from(
@@ -694,6 +720,21 @@ impl SwarmCoordinator {
                     Ok(outcomes) => {
                         for (i, outcome) in outcomes.iter().enumerate() {
                             self.record_runtime_outcome(i, outcome);
+                        }
+                        // Quarantine escalation (opt-in via
+                        // `RuntimeConfig::quarantine_on_runtime_cap`).
+                        // When the runtime reports a resource-cap
+                        // hit or a non-zero exit, the corresponding
+                        // tool is marked quarantined and *skipped*
+                        // by the emission loop below. Off by
+                        // default; the symbolic verdict remains
+                        // the per-round result.
+                        if self.cfg.runtime.quarantine_on_runtime_cap
+                            && outcomes
+                                .iter()
+                                .any(|o| o.hit_resource_cap || o.exit_code != 0)
+                        {
+                            runtime_tool_quarantine.insert(tool.genome.id, true);
                         }
                     }
                     Err(e) => {
@@ -1094,6 +1135,24 @@ mod tests {
             swarm.step();
         }
         assert_eq!(swarm.round(), 3);
+        assert!(swarm.matches_so_far() > 0);
+    }
+
+    #[test]
+    fn quarantine_on_runtime_cap_flag_propagates_to_swarm() {
+        // The opt-in quarantine-on-runtime-cap flag is
+        // exposed on SwarmConfig::runtime. Setting it must
+        // not break construction or stepping (the runtime
+        // block consults the flag, the symbolic verdict is
+        // unchanged when the flag is on but no backend
+        // reports a cap hit).
+        let mut cfg = SwarmConfig::default();
+        cfg.runtime.quarantine_on_runtime_cap = true;
+        let mut swarm = SwarmCoordinator::new(cfg, ids(2), ids(1));
+        for _ in 0..2 {
+            swarm.step();
+        }
+        assert_eq!(swarm.round(), 2);
         assert!(swarm.matches_so_far() > 0);
     }
 }

@@ -84,15 +84,23 @@ pub struct RuntimeConfig {
     /// `bicera-runtime/audit/`.
     pub audit_log_dir: PathBuf,
     /// Optional override for the directory where the
-    /// runtime finds (or downloads) the Firecracker
-    /// kernel + rootfs assets. When `None`, the
-    /// runtime uses `$XDG_CACHE_HOME/bicera/firecracker-assets/`
-    /// (Linux) or the WSL bridge path (Windows).
-    /// Phase 3.3. Has no effect on the safety floor
-    /// (assets are a runtime concern, not a security
-    /// boundary).
+    /// runtime finds the Firecracker kernel + rootfs
+    /// assets. When `None`, the runtime uses
+    /// `$XDG_CACHE_HOME/bicera/firecracker-assets/`.
+    /// Has no effect on the safety floor (assets are a
+    /// runtime concern, not a security boundary).
     #[serde(default)]
     pub assets_dir: Option<PathBuf>,
+    /// When `true`, the swarm coordinator marks a
+    /// defender tool as **quarantined** (and skips the
+    /// `Tool` emission) if the runtime reports
+    /// `hit_resource_cap = true` or `exit_code != 0`
+    /// for any command in the plan. Default `false` —
+    /// the symbolic verdict is the per-round result,
+    /// matching the v0.1 contract. Opt-in policy; not
+    /// part of `meets_safety_floor()`.
+    #[serde(default)]
+    pub quarantine_on_runtime_cap: bool,
 }
 
 impl Default for RuntimeConfig {
@@ -105,6 +113,7 @@ impl Default for RuntimeConfig {
             audit_log: true,
             audit_log_dir: PathBuf::from("bicera-runtime/audit"),
             assets_dir: None,
+            quarantine_on_runtime_cap: false,
         }
     }
 }
@@ -171,5 +180,24 @@ mod tests {
         c.limits.memory_mb = 512;
         c.limits.wall_clock_seconds = 0;
         assert!(!c.meets_safety_floor());
+    }
+
+    #[test]
+    fn quarantine_on_runtime_cap_off_by_default() {
+        // The opt-in quarantine flag defaults to false —
+        // the symbolic verdict remains the per-round
+        // result, matching the v0.1 contract.
+        assert!(!RuntimeConfig::default().quarantine_on_runtime_cap);
+    }
+
+    #[test]
+    fn quarantine_on_runtime_cap_does_not_violate_safety_floor() {
+        // The flag is *policy*, not safety: toggling it
+        // (either way) must not affect meets_safety_floor().
+        let mut c = RuntimeConfig::default();
+        c.quarantine_on_runtime_cap = true;
+        assert!(c.meets_safety_floor());
+        c.quarantine_on_runtime_cap = false;
+        assert!(c.meets_safety_floor());
     }
 }
