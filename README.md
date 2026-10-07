@@ -304,30 +304,35 @@ per-command audit trail from the real sandbox.
   run up to `N` plans in parallel.
 * ✅ **`worker_pool_size: Option<usize>`** on `RuntimeConfig` and
   `AppState`. `None` keeps the v0.2
-  oneshot path; `Some(n)` activates
-  the v0.3 worker pool. The safety
-  floor rejects `0` at startup.
+  oneshot path; `Some(n)` builds a
+  v0.3 `WorkerPool` of `n` long-lived
+  VMs. The safety floor rejects `0`
+  at startup.
 * ✅ **CLI flag** (`--worker-pool-size <N>`,
   env `BICERA_WORKER_POOL_SIZE`):
   clap `env =` fallback; the server
   injects the env var on its own
-  process before the swarm coordinator
-  constructs the pool, and the value is
-  stored on `AppState`.
-* **v0.3.1 caveat:** dispatch is now
-  genuinely concurrent (per-worker
-  threads + a work-stealing cursor) and
-  `peak_concurrency` is real. The
-  remaining gap is **wiring**: the swarm
-  coordinator still builds only the v0.2
-  `RuntimePool`. `worker_pool_size` is
-  threaded through the CLI / server and
-  the safety floor checks it, but nothing
-  constructs a `WorkerPool` yet, so
-  `Some(n)` currently has no effect on
-  execution. Composing the `WorkerPool`
-  with the v0.4 `run_plans_parallel`
-  fan-out is still open work.
+  process, stores the value on
+  `AppState`, and merges it into the
+  runtime config it hands the swarm
+  coordinator (a per-request runtime
+  override still wins).
+* **v0.3.1 wiring:** dispatch is genuinely
+  concurrent (per-worker threads + a
+  work-stealing cursor) and
+  `peak_concurrency` is real. The swarm
+  coordinator builds a `WorkerPool` of
+  `worker_pool_size` workers (each with its
+  own VM), routes each round's collected
+  plans through it, and replaces dead
+  workers between rounds; the server merges
+  `--worker-pool-size` into the runtime
+  config it hands the coordinator. The
+  `WorkerPool` owns its own dispatch, so it
+  is independent of the v0.4
+  `run_plans_parallel` fan-out — composing
+  the two (N long-lived VMs each fanning out
+  a batch) remains open work.
 
 ## Project status (Chapter 10 — "v0.4 concurrent microVM boots")
 
