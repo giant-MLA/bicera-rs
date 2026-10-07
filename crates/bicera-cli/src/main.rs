@@ -77,24 +77,6 @@ enum Cmd {
         /// Directory containing the Yew SPA bundle.
         #[arg(long)]
         ui_dir: Option<PathBuf>,
-        /// v0.2.1: WSL2-side project path. On Windows,
-        /// the WslBridge uses this as the inner `cd`
-        /// target for every spawned `wsl.exe` process.
-        /// Maps to the server's `BICERA_WSL_PROJECT_PATH`
-        /// env var (which the bridge reads at priority 2
-        /// in its `project_path()` resolution). When
-        /// omitted, the bridge falls back to `wslpath -a
-        /// <cwd>` and finally the cwd verbatim.
-        #[arg(long, env = "BICERA_WSL_PROJECT_PATH")]
-        wsl_project_path: Option<PathBuf>,
-        /// v0.2.1: per-WslBridge inner concurrency cap
-        /// (the number of concurrent `wsl.exe` processes
-        /// per `run_plan` call). Maps to the server's
-        /// `BICERA_WSL_MAX_CONCURRENT` env var (the
-        /// bridge reads it at construction time). The
-        /// WslBridge's default is `4`.
-        #[arg(long, env = "BICERA_WSL_MAX_CONCURRENT")]
-        wsl_max_concurrent: Option<usize>,
         /// v0.3: number of long-lived
         /// `ReusableBackend` workers the
         /// swarm's pool should hold. `None`
@@ -233,11 +215,8 @@ enum Cmd {
 enum RuntimeCmd {
     /// Print the resolved `RuntimeConfig` and the safety-floor verdict.
     Config,
-    /// Probe the host for available sandbox backends. Prints the
-    /// first available backend (`gVisor` > `Firecracker` >
-    /// `containerd` > `NoopBackend`). On Windows, this
-    /// reports the WSL2 bridge status (the bridge is what
-    /// makes Firecracker reachable on a Windows host).
+    /// Probe the host for available sandbox backends. Prints whether
+    /// the Firecracker binary is available on `$PATH`.
     Check,
     /// Render a `Genome` to a directory of shell scripts
     /// plus a `manifest.json`. The genome must pass the
@@ -633,7 +612,7 @@ fn main() -> Result<()> {
             println!("  checkpoint      : {}", out.checkpoint_path.display());
             println!("  mean return (last): {:.3}", out.stats.last().map(|s| s.mean_return).unwrap_or(0.0));
         }
-        Cmd::Serve { bind, model_dir, ui_dir, wsl_project_path, wsl_max_concurrent, worker_pool_size } => {
+        Cmd::Serve { bind, model_dir, ui_dir, worker_pool_size } => {
             // bicera-server has its own binary too; this is a
             // convenience subcommand that re-exports it.
             println!("starting bicera-server on {bind}");
@@ -643,38 +622,17 @@ fn main() -> Result<()> {
             } else {
                 println!("ui dir   : (none — API only)");
             }
-            if let Some(p) = &wsl_project_path {
-                println!("wsl project path: {}", p.display());
-            }
-            if let Some(n) = wsl_max_concurrent {
-                println!("wsl max concurrent: {n}");
-            }
             if let Some(n) = worker_pool_size {
                 println!("worker pool size: {n}");
             }
             let _addr: std::net::SocketAddr = bind.parse()?;
             let model_dir = model_dir.canonicalize().unwrap_or(model_dir);
             std::fs::create_dir_all(&model_dir)?;
-            // Spawn the server. The server binary is in
-            // bicera-server; we re-enter through a child process
-            // so the cli and the server stay independently
-            // versioned. If you want the server in-process, use
-            // `bicera-server` directly. The WSL flags use clap's
-            // `env =` attribute, so the child process inherits
-            // them via the parent env (no need to forward
-            // explicitly — but we forward anyway so the child
-            // log lines are self-describing).
             let mut cmd = std::process::Command::new(env!("CARGO"));
             cmd.arg("run").arg("-q").arg("-p").arg("bicera-server").arg("--bin").arg("bicera-server")
                 .arg("--").arg("--bind").arg(&bind).arg("--model-dir").arg(&model_dir);
             if let Some(ui) = &ui_dir {
                 cmd.arg("--ui-dir").arg(ui);
-            }
-            if let Some(p) = &wsl_project_path {
-                cmd.arg("--wsl-project-path").arg(p);
-            }
-            if let Some(n) = wsl_max_concurrent {
-                cmd.arg("--wsl-max-concurrent").arg(n.to_string());
             }
             if let Some(n) = worker_pool_size {
                 cmd.arg("--worker-pool-size").arg(n.to_string());
@@ -950,84 +908,16 @@ fn sandbox_train_ml(
 }
 
 fn runtime_check() {
-    let backend = bicera_runtime::detect_backend();
-    println!("runtime backend detection:");
-    for kind in bicera_runtime::BackendKind::all() {
-        // The `FirecrackerBackend` struct exists on every
-        // platform, but its `RuntimeBackend` impl is
-        // `#[cfg(target_os = "linux")]`-gated (in
-        // `firecracker.rs`). On Windows the active
-        // backend is the `WslBridge`; we still probe
-        // gVisor + containerd on Windows for parity,
-        // but skip the FirecrackerBackend constructor
-        // because the trait isn't in scope.
-        let res = match kind {
-            bicera_runtime::BackendKind::Gvisor => {
-                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-                {
-                    let b = bicera_runtime::GvisorBackend::new();
-                    b.check_available(&bicera_runtime::RuntimeConfig::default())
-                }
-                #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-                {
-                    // gVisor is gated to Linux + x86_64
-                    // (the BICERA rootfs is x86_64-only
-                    // for v0.1). On other hosts, the
-                    // WSL bridge handles the active
-                    // transport; mark the local probe
-                    // as "not installed" so the
-                    // per-backend list is honest.
-                    Err(bicera_runtime::backend::BackendError::NotInstalled(
-                        bicera_runtime::BackendKind::Gvisor,
-                    ))
-                }
-            }
-            bicera_runtime::BackendKind::Firecracker => {
-                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-                {
-                    let b = bicera_runtime::FirecrackerBackend::new();
-                    b.check_available(&bicera_runtime::RuntimeConfig::default())
-                }
-                #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-                {
-                    // On non-Linux, the runtime's WSL
-                    // bridge handles Firecracker. Mark
-                    // the local probe as "not installed"
-                    // so the per-backend list is honest
-                    // about the active transport.
-                    Err(bicera_runtime::backend::BackendError::NotInstalled(
-                        bicera_runtime::BackendKind::Firecracker,
-                    ))
-                }
-            }
-            bicera_runtime::BackendKind::Containerd => {
-                #[cfg(target_os = "linux")]
-                {
-                    let b = bicera_runtime::ContainerdBackend::new();
-                    b.check_available(&bicera_runtime::RuntimeConfig::default())
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    // On non-Linux, containerd is gated
-                    // to the WSL bridge (the same
-                    // Windows-detect override). Mark
-                    // the local probe as "not installed"
-                    // so the per-backend list is honest
-                    // about the active transport.
-                    Err(bicera_runtime::backend::BackendError::NotInstalled(
-                        bicera_runtime::BackendKind::Containerd,
-                    ))
-                }
-            }
-        };
-        let status = match &res {
-            Ok(()) => "ok",
-            Err(_) => "not installed",
-        };
-        println!("  {:<16}  {}", kind.name(), status);
+    match bicera_runtime::detect_backend() {
+        Ok(backend) => {
+            println!("runtime backend: {} (ok)", backend.kind().name());
+            println!("  firecracker    : ok");
+        }
+        Err(e) => {
+            println!("runtime backend: not available");
+            println!("  firecracker    : {e}");
+        }
     }
-    println!("  ---");
-    println!("  selected         : {}", backend.kind().name());
 }
 
 fn runtime_emit(in_path: PathBuf, out_dir: PathBuf) -> Result<()> {
@@ -1096,10 +986,10 @@ fn runtime_run(
     // Args are `Vec<String>`; the trait wants `&[&str]`.
     // Borrow them in place.
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let backend = bicera_runtime::detect_backend();
-    let kind = backend.kind();
+    let backend = bicera_runtime::detect_backend()
+        .map_err(|e| anyhow::anyhow!("detect_backend: {e}"))?;
     println!("runtime run (Phase 3.3 v0.1):");
-    println!("  backend          : {} ({:?})", kind.name(), kind);
+    println!("  backend          : {}", backend.kind().name());
     println!("  program          : {}", program);
     println!("  args             : {:?}", args);
     println!("  safety_floor     : {}", cfg.meets_safety_floor());
@@ -1807,99 +1697,24 @@ mod tests {
     }
 
     #[test]
-    fn runtime_run_handler_refuses_default_when_firecracker_absent() {
-        // With no firecracker binary on PATH (the test
-        // environment has none in scope) and no WSL
-        // bridge (Linux/WSL), `detect_backend()`
-        // returns the NoopBackend. The handler will
-        // then fail because NoopBackend::run returns
-        // `NotImplemented`. We don't run the handler
-        // directly here (it's wrapped in Result-handling
-        // I/O); we just assert the building blocks.
-        let backend = bicera_runtime::detect_backend();
-        let cfg = bicera_runtime::RuntimeConfig::default();
-        // Calling run on whatever we got should not
-        // panic and should return some BackendError.
-        let _ = backend.run(&cfg, "true", &[]);
+    fn runtime_run_handler_handles_firecracker_absence() {
+        // Without firecracker on PATH, detect_backend
+        // returns an error. We assert the error type.
+        match bicera_runtime::detect_backend() {
+            Ok(backend) => {
+                let cfg = bicera_runtime::RuntimeConfig::default();
+                let _ = backend.run(&cfg, "true", &[]);
+            }
+            Err(e) => {
+                assert!(format!("{e:?}").contains("NotInstalled"));
+            }
+        }
     }
 
-    // -- v0.2.1: CLI flag parsing for `serve` ------------
+    // -- CLI flag parsing for `serve` ------------
 
     use crate::{Cli, Cmd};
     use clap::Parser;
-
-    #[test]
-    fn serve_subcommand_parses_wsl_flags() {
-        // The `serve` subcommand accepts
-        // `--wsl-project-path` and
-        // `--wsl-max-concurrent`. We don't spawn
-        // the child (that would require `cargo`
-        // on PATH and a long build), we just
-        // verify clap parsed the flags into the
-        // expected struct shape.
-        let cli = Cli::parse_from([
-            "bicera",
-            "serve",
-            "--bind", "127.0.0.1:9999",
-            "--wsl-project-path", "/home/makubi/projects/bicera-rs",
-            "--wsl-max-concurrent", "8",
-        ]);
-        match cli.cmd {
-            Cmd::Serve { bind, wsl_project_path, wsl_max_concurrent, .. } => {
-                assert_eq!(bind, "127.0.0.1:9999");
-                assert_eq!(
-                    wsl_project_path,
-                    Some(std::path::PathBuf::from("/home/makubi/projects/bicera-rs"))
-                );
-                assert_eq!(wsl_max_concurrent, Some(8));
-            }
-            other => panic!("expected Serve subcommand, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn serve_subcommand_wsl_flags_default_to_none() {
-        // When the operator omits the WSL flags,
-        // the `Option<usize>` / `Option<PathBuf>`
-        // fields default to `None` so the
-        // downstream server can fall back to env
-        // vars and the WslBridge's own defaults.
-        // Hold ENV_LOCK + explicitly clear the
-        // env vars so a sibling test that just
-        // finished setting them can't race us.
-        let _g = ENV_LOCK.lock().unwrap();
-        std::env::remove_var("BICERA_WSL_PROJECT_PATH");
-        std::env::remove_var("BICERA_WSL_MAX_CONCURRENT");
-        let cli = Cli::parse_from(["bicera", "serve"]);
-        match cli.cmd {
-            Cmd::Serve { wsl_project_path, wsl_max_concurrent, .. } => {
-                assert_eq!(wsl_project_path, None);
-                assert_eq!(wsl_max_concurrent, None);
-            }
-            other => panic!("expected Serve subcommand, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn serve_subcommand_wsl_flags_have_env_fallbacks() {
-        // clap's `env = "..."` attribute makes
-        // the env var an automatic fallback when
-        // the flag is omitted. We exercise the
-        // fallback path (no flag, env var set).
-        let _g = ENV_LOCK.lock().unwrap();
-        std::env::set_var("BICERA_WSL_PROJECT_PATH", "/from/env");
-        std::env::set_var("BICERA_WSL_MAX_CONCURRENT", "16");
-        let cli = Cli::parse_from(["bicera", "serve"]);
-        std::env::remove_var("BICERA_WSL_PROJECT_PATH");
-        std::env::remove_var("BICERA_WSL_MAX_CONCURRENT");
-        match cli.cmd {
-            Cmd::Serve { wsl_project_path, wsl_max_concurrent, .. } => {
-                assert_eq!(wsl_project_path, Some(std::path::PathBuf::from("/from/env")));
-                assert_eq!(wsl_max_concurrent, Some(16));
-            }
-            other => panic!("expected Serve subcommand, got {other:?}"),
-        }
-    }
 
     #[test]
     fn serve_subcommand_parses_worker_pool_size_flag() {
@@ -1925,10 +1740,6 @@ mod tests {
 
     #[test]
     fn serve_subcommand_worker_pool_size_has_env_fallback() {
-        // clap's `env = "..."` attribute
-        // gives the env var an
-        // automatic fallback when the
-        // flag is omitted.
         let _g = ENV_LOCK.lock().unwrap();
         std::env::remove_var("BICERA_WORKER_POOL_SIZE");
         let cli = Cli::parse_from(["bicera", "serve"]);

@@ -54,12 +54,6 @@ pub fn router(state: state::AppState) -> Router {
         .with_state(state.clone());
     let mut app = Router::new().merge(api);
     if let Some(ui_dir) = state.ui_dir.clone() {
-        // `ServeDir` serves any file in the bundle directory.
-        // For unknown paths, fall back to `index.html` so the
-        // SPA's client-side router (yew-router / hash routing)
-        // can take over without the server needing to know
-        // every route. The `GET /` case resolves to
-        // `ui_dir/index.html` directly.
         let index = ui_dir.join("index.html");
         let serve = ServeDir::new(&ui_dir)
             .fallback(ServeFile::new(&index));
@@ -75,40 +69,9 @@ pub async fn run(
     model_dir: PathBuf,
     ui_dir: Option<PathBuf>,
     storage: Option<std::sync::Arc<bicera_storage::Storage>>,
-    wsl_project_path: Option<std::path::PathBuf>,
-    wsl_max_concurrent: Option<usize>,
     worker_pool_size: Option<usize>,
 ) -> anyhow::Result<()> {
-    // v0.2.1: when the operator supplied a WSL
-    // project path, set the env var on this
-    // process before constructing `AppState`. The
-    // `WslBridge` reads `BICERA_WSL_PROJECT_PATH`
-    // at priority 2 in its `project_path()`
-    // resolution (after an explicit pin, before
-    // `wslpath -a`). Process-global is fine here
-    // — the server is single-tenant and the
-    // bridge is only constructed when the swarm
-    // coordinator runs `detect_backend()` later
-    // in the lifetime of the same process.
-    if let Some(p) = wsl_project_path.as_ref() {
-        std::env::set_var("BICERA_WSL_PROJECT_PATH", p);
-    }
-    if let Some(n) = wsl_max_concurrent {
-        // Same rationale as the project path:
-        // process-global env var that the WslBridge
-        // reads at construction time (after an
-        // explicit `with_max_concurrent(n)` pin, if
-        // any caller added one).
-        std::env::set_var("BICERA_WSL_MAX_CONCURRENT", n.to_string());
-    }
     if let Some(n) = worker_pool_size {
-        // v0.3: process-global env var
-        // that the swarm coordinator
-        // reads when constructing the
-        // pool. `None` is the v0.2
-        // oneshot default; `Some(n)`
-        // activates the long-lived
-        // `WorkerPool`.
         std::env::set_var("BICERA_WORKER_POOL_SIZE", n.to_string());
     }
     let state = state::AppState::with_runtime_and_storage(
@@ -116,7 +79,6 @@ pub async fn run(
         ui_dir,
         bicera_runtime::RuntimeConfig::default(),
         storage,
-        wsl_max_concurrent,
         worker_pool_size,
     );
     let app = router(state);
@@ -126,31 +88,14 @@ pub async fn run(
     Ok(())
 }
 
-/// Server entry point with an explicit runtime config. v0
-/// only plumbs the config into `AppState`; the CLI/server
-/// flag surface for per-flag overrides is Phase 3.5+.
-///
-/// v0.2.1: `wsl_project_path` and `wsl_max_concurrent`
-/// are still honoured (same semantics as [`run`]).
-///
-/// v0.3: `worker_pool_size` activates the long-lived
-/// `WorkerPool` when `Some`; `None` keeps the v0.2
-/// oneshot path.
+/// Server entry point with an explicit runtime config.
 pub async fn run_with_runtime(
     bind: SocketAddr,
     model_dir: PathBuf,
     ui_dir: Option<PathBuf>,
     runtime_config: bicera_runtime::RuntimeConfig,
-    wsl_project_path: Option<std::path::PathBuf>,
-    wsl_max_concurrent: Option<usize>,
     worker_pool_size: Option<usize>,
 ) -> anyhow::Result<()> {
-    if let Some(p) = wsl_project_path.as_ref() {
-        std::env::set_var("BICERA_WSL_PROJECT_PATH", p);
-    }
-    if let Some(n) = wsl_max_concurrent {
-        std::env::set_var("BICERA_WSL_MAX_CONCURRENT", n.to_string());
-    }
     if let Some(n) = worker_pool_size {
         std::env::set_var("BICERA_WORKER_POOL_SIZE", n.to_string());
     }
@@ -159,7 +104,6 @@ pub async fn run_with_runtime(
         ui_dir,
         runtime_config,
         None,
-        wsl_max_concurrent,
         worker_pool_size,
     );
     let app = router(state);

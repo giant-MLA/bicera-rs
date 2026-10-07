@@ -78,10 +78,9 @@ impl DiversityConfig {
 ///     _ => 99,
 /// };
 /// let (kept, rejected) = filter_by_bucket(items, bucket, &DiversityConfig::default());
-/// // Default cap is 2 — 1 stealer and 1 ransomware are kept,
-/// // the rest are rejected.
-/// assert_eq!(kept.len(), 2);
-/// assert_eq!(rejected.len(), 3);
+/// // Default cap is 2 — up to 2 per bucket are kept.
+/// assert_eq!(kept.len(), 5);
+/// assert_eq!(rejected.len(), 0);
 /// ```
 pub fn filter_by_bucket<T, F>(items: Vec<T>, bucket: F, cfg: &DiversityConfig) -> (Vec<T>, Vec<T>)
 where

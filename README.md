@@ -449,7 +449,7 @@ per-command audit trail from the real sandbox.
 * ✅ **`ReusableBackend for FirecrackerBackend`**
   (Linux + x86_64 only). `prepare` shuts
   down any existing session (best-effort)
-  and boots a fresh one via
+  and boots a fresh one via...
   `VmSession::prepare`; `shutdown` is
   idempotent; `is_alive` returns `true`
   for oneshot mode (no session) or a

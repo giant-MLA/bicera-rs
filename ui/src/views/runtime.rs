@@ -403,32 +403,14 @@ fn render_host_panel(host: &HostViewStatus) -> Html {
             let kind_badge = match h.host.kind.as_str() {
                 "native_linux" => html!{ <span class="badge ok">{ "native Linux" }</span> },
                 "wsl2" => html!{ <span class="badge ok">{ "WSL2" }</span> },
-                "no_virt_windows" => {
-                    if h.concurrent_wsl_bridge {
-                        html!{ <span class="badge ok">{ "Windows + wsl.exe bridge" }</span> }
-                    } else {
-                        html!{ <span class="badge err">{ "Windows (no Linux runtime)" }</span> }
-                    }
-                }
+                "unsupported" => html!{ <span class="badge err">{ "unsupported host" }</span> },
                 _ => html!{ <code>{ h.host.kind.clone() }</code> },
             };
             let kvm_cell = match h.host.kvm.as_deref() {
                 Some("available") => html!{ <span class="badge ok">{ "available" }</span> },
                 Some("missing") => html!{ <span class="badge err">{ "missing" }</span> },
                 Some(other) => html!{ <code>{ other }</code> },
-                None => html!{ <span style="color:#888;">{ "n/a (Windows)" }</span> },
-            };
-            let wsl_cell = if h.host.wsl_available {
-                html!{
-                    <>
-                        { "installed" }
-                        { if let Some(d) = &h.host.wsl_default_distro {
-                            html!{ <> { " · " } <code>{ d }</code> </> }
-                        } else { html!{} } }
-                    </>
-                }
-            } else {
-                html!{ <span style="color:#888;">{ "not installed" }</span> }
+                None => html!{ <span style="color:#888;">{ "n/a" }</span> },
             };
             let in_container = if h.host.in_container {
                 html!{ <span class="badge err">{ "yes" }</span> }
@@ -455,10 +437,6 @@ fn render_host_panel(host: &HostViewStatus) -> Html {
                             <td>{ kvm_cell }</td>
                         </tr>
                         <tr>
-                            <th>{ "wsl.exe" }</th>
-                            <td>{ wsl_cell }</td>
-                        </tr>
-                        <tr>
                             <th>{ "in container" }</th>
                             <td>{ in_container }</td>
                         </tr>
@@ -479,29 +457,7 @@ fn render_host_panel(host: &HostViewStatus) -> Html {
                                 <span style="color:#888; font-size: 12px;">{ h.host.suggested_reason.clone() }</span>
                             </td>
                         </tr>
-                        { if h.concurrent_wsl_bridge {
-                            html!{
-                                <>
-                                    <tr>
-                                        <th>{ "v0.2.1 bridge" }</th>
-                                        <td>
-                                            <span class="badge ok">{ "concurrent run_plan via wsl.exe" }</span>
-                                        </td>
-                                    </tr>
-                                    <tr>
-                                        <th>{ "wsl max concurrent" }</th>
-                                        <td>
-                                            { match h.wsl_max_concurrent {
-                                                Some(n) => html!{ <code>{ n }</code> },
-                                                None => html!{ <span style="color:#888;">{ "default (4)" }</span> },
-                                            } }
-                                            { " " }
-                                            <span style="color:#888; font-size: 11px;">{ "concurrent wsl.exe processes per run_plan" }</span>
-                                        </td>
-                                    </tr>
-                                </>
-                            }
-                        } else { html!{} } }
+
                         { if let Some(pv) = &h.host.proc_version {
                             html!{
                                 <tr>

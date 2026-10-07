@@ -152,53 +152,32 @@ pub struct SwarmOutcome {
 /// v0.2.1: the per-round payload passed to the
 /// [`RoundCallback`]. Bundles the 1-indexed round
 /// number, the current leaderboard, and any
-/// audit records the active backend's
-/// [`RuntimeBackend::take_audit_records`] drained
-/// during the round. The server's per-round
-/// callback converts the audit records to
-/// `bicera_storage::AuditEntry` and bulk-inserts
-/// them into the `audit_log` Postgres table.
+/// Round completion summary passed to the per-round callback.
 #[derive(Clone, Debug)]
 pub struct RoundSummary {
-    /// 1-indexed round number (the callback
-    /// fires after the round counter has
-    /// been bumped, so this is always ≥ 1).
+    /// 1-indexed round number.
     pub round: u32,
     /// The leaderboard snapshot *after* this
     /// round's matches completed.
     pub leaderboard: Arc<Leaderboard>,
-    /// Per-`Command` audit records the active
-    /// backend buffered during the round.
-    /// Empty for backends that don't buffer
-    /// (the Linux `FirecrackerBackend`,
-    /// `GvisorBackend`, `ContainerdBackend`
-    /// all inherit the no-op default).
-    pub audit_records: Vec<bicera_runtime::WslAuditRecord>,
 }
 
 impl RoundSummary {
     /// Construct a summary with the given
-    /// round + leaderboard and no audit
-    /// records. The swarm calls this in
-    /// `step()` and then drains the backend
-    /// to populate `audit_records` before
-    /// firing the callback.
+    /// round + leaderboard.
     pub fn new(round: u32, leaderboard: Arc<Leaderboard>) -> Self {
         Self {
             round,
             leaderboard,
-            audit_records: Vec::new(),
         }
     }
 }
 
 /// Callback fired after each round completes.
 /// Receives a [`RoundSummary`] bundling the round
-/// number, the current leaderboard, and the
-/// backend's drained audit records. The server
+/// number and the current leaderboard. The server
 /// uses this to push `LeaderboardUpdate` events
-/// to the UI and to bulk-insert audit records
-/// into Postgres. The closure is `None` for
+/// to the UI. The closure is `None` for
 /// headless / test runs.
 pub type RoundCallback = Box<dyn Fn(&RoundSummary) + Send + Sync>;
 
@@ -361,22 +340,13 @@ impl SwarmCoordinator {
         });
         // Build the runtime backend (Phase 3.6+). When
         // the safety floor is met, run `detect_backend`;
-        // the result may be a real backend (gVisor /
-        // Firecracker / containerd) or a `NoopBackend`
-        // (when none of the binaries is installed on
-        // `$PATH`). The `NoopBackend` is harmless: its
-        // `run_plan` returns `NotImplemented` on the
-        // first command, and the swarm falls back to the
-        // symbolic verdict. The dev host usually has
-        // Firecracker (WSL2) so this is a true positive
-        // path; on a host without any backend, the
-        // fallback contract ensures the swarm still
-        // produces a tournament.
+        // this returns the Firecracker backend if
+        // `firecracker` is on `$PATH`.
         let backend: Option<std::sync::Arc<dyn RuntimeBackend>> =
             if cfg.runtime.meets_safety_floor() {
-                Some(std::sync::Arc::from(
-                    bicera_runtime::detect_backend(),
-                ))
+                bicera_runtime::detect_backend().ok().map(|b| {
+                    std::sync::Arc::from(b)
+                })
             } else {
                 None
             };
@@ -684,18 +654,6 @@ impl SwarmCoordinator {
         //
         // The drain is *opportunistic*: it's a
         // default-no-op method on `RuntimeBackend`,
-        // so the Linux backends (which write one
-        // JSON file per `Command` and don't keep a
-        // parallel in-memory copy) just return
-        // `vec![]`. The WslBridge is the only
-        // backend that buffers records, and only
-        // when the safety floor is met (so a
-        // `None` backend also yields `vec![]`).
-        let audit_records = self
-            .backend
-            .as_deref()
-            .map(|b| b.take_audit_records())
-            .unwrap_or_default();
         // Fire the per-round observer after the
         // round counter has been bumped so the
         // callback sees 1-indexed rounds.
@@ -703,7 +661,6 @@ impl SwarmCoordinator {
             let summary = RoundSummary {
                 round: self.round,
                 leaderboard: Arc::new(self.leaderboard.clone()),
-                audit_records,
             };
             cb(&summary);
         }
@@ -1100,24 +1057,10 @@ mod tests {
     }
 
     #[test]
-    fn round_summary_new_has_empty_audit_records() {
-        // v0.2.1: `RoundSummary::new` produces
-        // a summary with an empty
-        // `audit_records` vec. The swarm's
-        // `step()` populates it by calling
-        // `backend.take_audit_records()` on
-        // the active backend before firing
-        // the callback. The default
-        // constructor's empty vec is the
-        // correct starting state for backends
-        // that don't buffer (the Linux
-        // `FirecrackerBackend` /
-        // `GvisorBackend` / `ContainerdBackend`
-        // all inherit the no-op default).
+    fn round_summary_new_sets_round_and_leaderboard() {
         let leaderboard = Arc::new(crate::leaderboard::Leaderboard::new());
         let summary = RoundSummary::new(7, leaderboard.clone());
         assert_eq!(summary.round, 7);
-        assert!(summary.audit_records.is_empty());
         assert!(Arc::ptr_eq(&summary.leaderboard, &leaderboard));
     }
 
@@ -1300,11 +1243,15 @@ mod tests {
     #[test]
     fn runtime_backend_accessor_returns_some_on_default() {
         // The default SwarmConfig meets the safety floor,
-        // so `detect_backend()` should return a backend
-        // (a real one on a host with firecracker, otherwise
-        // `NoopBackend`). The field is `Some(_)` either way.
+        // so `detect_backend()` should attempt to find a
+        // backend. On Linux with firecracker installed
+        // this returns `Some`; on other hosts it returns
+        // `None` (firecracker not available).
         let swarm = SwarmCoordinator::new(SwarmConfig::default(), ids(2), ids(1));
-        assert!(swarm.runtime_backend().is_some());
+        let backend = swarm.runtime_backend();
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            assert!(backend.is_some(), "expected Some on Linux");
+        }
     }
 
     #[test]

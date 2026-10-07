@@ -560,52 +560,7 @@ pub mod swarm {
                         }
                     }
                 }
-                // 4. v0.2.1: bulk-insert any per-`Command`
-                //    audit records the WslBridge
-                //    buffered during this round.
-                //    Each record is converted to a
-                //    `bicera_storage::AuditEntry` and
-                //    inserted via
-                //    `Storage::audit().insert()`. The
-                //    v0.1 contract is best-effort
-                //    (errors are logged but don't
-                //    fail the round).
-                if let Some(storage) = storage_for_cb.as_ref() {
-                    if !summary.audit_records.is_empty() {
-                        let storage = storage.clone();
-                        let records = summary.audit_records.clone();
-                        let round = summary.round;
-                        let write_result = tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                            .map_err(|e| bicera_storage::StorageError::Schema(e.to_string()))
-                            .and_then(|rt| {
-                                rt.block_on(async {
-                                    let audit = storage.audit();
-                                    for rec in &records {
-                                        let entry = wsl_audit_to_audit_entry(rec);
-                                        audit.insert(&entry).await?;
-                                    }
-                                    Ok::<(), bicera_storage::StorageError>(())
-                                })
-                            });
-                        match write_result {
-                            Ok(()) => {
-                                tracing::debug!(
-                                    "audit: wrote {} wsl_bridge rows to Postgres (round {})",
-                                    records.len(),
-                                    round
-                                );
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    "audit: Postgres write failed at round {}: {e}",
-                                    round
-                                );
-                            }
-                        }
-                    }
-                }
+
             })));
             for _ in 0..req_clone.max_rounds {
                 swarm.step();
@@ -885,32 +840,7 @@ pub fn agent_leaderboard_entries(
         .collect()
 }
 
-/// v0.2.1: convert a `WslAuditRecord` to a
-/// `bicera_storage::AuditEntry` for
-/// `PostgresAuditLog::insert`. The two shapes
-/// are intentionally close (the WslBridge's
-/// JSONL is a subset/superset of the v0.1
-/// `RunAuditEntry` that the storage layer's
-/// `AuditEntry` mirrors). The three fields
-/// the WslBridge doesn't have (kernel /
-/// rootfs SHA-256, `firecracker_pid`) map to
-/// `None` — the WslBridge is a shell-level
-/// transport, not a VM.
-fn wsl_audit_to_audit_entry(rec: &bicera_runtime::WslAuditRecord) -> bicera_storage::AuditEntry {
-    bicera_storage::AuditEntry {
-        ts: rec.timestamp,
-        genome_id: rec.genome_id,
-        program: rec.program.clone(),
-        args: rec.args.clone(),
-        exit_code: rec.exit_code.unwrap_or(-1),
-        duration_ms: rec.duration_ms.map(|n| n as i64).unwrap_or(0),
-        sha256_kernel: None,
-        sha256_rootfs: None,
-        stdout: rec.stdout.clone(),
-        stderr: rec.stderr.clone(),
-        firecracker_pid: None,
-    }
-}
+
 
 pub mod leaderboard {
     //! `GET /api/swarm/:job_id/leaderboard` — current
@@ -1187,68 +1117,35 @@ pub mod runtime_plan {
 /// Runtime view + the CLI's `bicera runtime check`.
 pub mod host {
     use super::*;
-    use bicera_runtime::{detect_backend_with_kind, HostInfo, HostKind};
+    use bicera_runtime::detect_backend_with_kind;
     use serde::Serialize;
 
     /// Response body.
     #[derive(Clone, Debug, Serialize)]
     pub struct Response {
         /// Full [`HostInfo`] from `host::detect()`.
-        pub host: HostInfo,
+        pub host: bicera_runtime::HostInfo,
         /// Backend `kind` the runtime's
-        /// `detect_backend()` actually selected.
-        /// `gvisor` / `firecracker` /
-        /// `containerd` / `containerd` (the
-        /// `NoopBackend`'s kind, when nothing
-        /// real is installed).
+        /// `detect_backend()` selected.
         pub detected_backend_kind: String,
         /// `BackendKind::name()` for the
         /// selected backend.
         pub detected_backend_name: String,
-        /// `true` iff the runtime's pool has a
-        /// concurrent-dispatch override (the
-        /// v0.2.1 `WslBridge::run_plan` path).
-        /// `false` on Linux + WSL2 (where the
-        /// standard v0.2 pool applies).
-        pub concurrent_wsl_bridge: bool,
-        /// v0.2.1: the per-WslBridge inner
-        /// concurrency cap the operator set
-        /// (via `--wsl-max-concurrent` /
-        /// `BICERA_WSL_MAX_CONCURRENT`). `None`
-        /// when no override was supplied; the
-        /// UI can fall back to the bridge's
-        /// default (`4`). Surfaced here so the
-        /// operator can confirm the flag took
-        /// effect without reading the server
-        /// log.
-        pub wsl_max_concurrent: Option<usize>,
     }
 
     /// The handler.
     pub async fn get(State(state): State<AppState>) -> Json<Response> {
         let host = state.host_info.clone();
-        let (backend, kind) = detect_backend_with_kind();
-        let name = backend.kind().name().to_string();
+        let (res_backend, kind) = detect_backend_with_kind();
+        let name = res_backend.as_ref().map(|b| b.kind().name().to_string())
+            .unwrap_or_else(|_| "not available".to_string());
         let kind_str = match kind {
-            bicera_runtime::BackendKind::Gvisor => "gvisor".to_string(),
             bicera_runtime::BackendKind::Firecracker => "firecracker".to_string(),
-            bicera_runtime::BackendKind::Containerd => "containerd".to_string(),
         };
-        // The v0.2.1 layer is the WslBridge's
-        // concurrent `run_plan` override. We
-        // surface this flag so the UI can show
-        // "concurrent dispatch via the bridge"
-        // when applicable (and not the Linux
-        // v0.2 pool's thread scope).
-        let concurrent_wsl_bridge = cfg!(target_os = "windows")
-            && host.kind == HostKind::NoVirtWindows
-            && host.wsl_available;
         Json(Response {
             host,
             detected_backend_kind: kind_str,
             detected_backend_name: name,
-            concurrent_wsl_bridge,
-            wsl_max_concurrent: state.wsl_max_concurrent,
         })
     }
 }
@@ -1282,9 +1179,7 @@ pub mod runtime {
         /// `BackendKind::name()`.
         pub detected_backend: String,
         /// `BackendKind` serialised to its snake_case tag
-        /// (one of `gvisor`, `firecracker`, `containerd`).
-        /// Distinguishes `NoopBackend` (which has
-        /// `Containerd` kind) from a real `ContainerdBackend`.
+        /// (one of `firecracker`).
         pub detected_backend_kind: String,
         /// Configured audit log directory.
         pub audit_log_dir: String,
@@ -1298,9 +1193,7 @@ pub mod runtime {
 
     fn format_kind(k: BackendKind) -> &'static str {
         match k {
-            BackendKind::Gvisor => "gvisor",
             BackendKind::Firecracker => "firecracker",
-            BackendKind::Containerd => "containerd",
         }
     }
 
@@ -1326,14 +1219,17 @@ pub mod runtime {
         State(state): State<AppState>,
     ) -> Result<Json<StatusResponse>, ApiError> {
         let cfg: &RuntimeConfig = &state.runtime_config;
-        let backend = detect_backend();
+        let (backend_name, backend_kind) = match detect_backend() {
+            Ok(ref b) => (b.kind().name().to_string(), format_kind(b.kind()).to_string()),
+            Err(_) => ("not available".to_string(), "none".to_string()),
+        };
         Ok(Json(StatusResponse {
             network: format_network(cfg),
             storage: format_storage(cfg),
             audit_log: cfg.audit_log,
             meets_safety_floor: cfg.meets_safety_floor(),
-            detected_backend: backend.kind().name().to_string(),
-            detected_backend_kind: format_kind(backend.kind()).to_string(),
+            detected_backend: backend_name,
+            detected_backend_kind: backend_kind,
             audit_log_dir: cfg.audit_log_dir.display().to_string(),
             cpu_millicores: cfg.limits.cpu_millicores,
             memory_mb: cfg.limits.memory_mb,
@@ -1582,7 +1478,7 @@ mod tests {
             .as_str()
             .expect("kind string");
         assert!(
-            matches!(kind, "gvisor" | "firecracker" | "containerd"),
+            matches!(kind, "firecracker" | "none"),
             "unexpected backend kind: {kind}"
         );
     }
@@ -1702,7 +1598,7 @@ mod tests {
         // v0.2.1: the host detection payload. The
         // shape is stable; the *values* depend on
         // the build target (Windows → kind =
-        // NoVirtWindows, Linux → kind = NativeLinux
+        // Linux → kind = NativeLinux
         // or Wsl2).
         let state = crate::state::AppState::new(
             std::path::PathBuf::from("/tmp/bicera-test-models"),
@@ -1728,7 +1624,7 @@ mod tests {
         // values, regardless of build target.
         let kind = parsed["host"]["kind"].as_str().expect("kind");
         assert!(
-            matches!(kind, "native_linux" | "wsl2" | "no_virt_windows"),
+            matches!(kind, "native_linux" | "wsl2" | "unsupported"),
             "unexpected host.kind: {kind}"
         );
         // `detected_backend_kind` is one of the
@@ -1737,157 +1633,14 @@ mod tests {
             .as_str()
             .expect("detected_backend_kind");
         assert!(
-            matches!(bk, "gvisor" | "firecracker" | "containerd"),
+            matches!(bk, "firecracker" | "none"),
             "unexpected detected_backend_kind: {bk}"
         );
         // `ncpu` and `mem_mib` are populated.
         assert!(parsed["host"]["ncpu"].as_u64().unwrap() >= 1);
     }
 
-    #[tokio::test]
-    async fn host_status_endpoint_surfaces_wsl_max_concurrent() {
-        // v0.2.1: when the server was started
-        // with a `wsl_max_concurrent` (via
-        // `--wsl-max-concurrent` or the env
-        // var), the `/api/host/status` payload
-        // carries that value so the operator
-        // can confirm the flag took effect
-        // without reading the server log.
-        let state = crate::state::AppState::with_runtime_and_storage(
-            std::path::PathBuf::from("/tmp/bicera-test-models"),
-            None,
-            bicera_runtime::RuntimeConfig::default(),
-            None,
-            Some(8),
-            None,
-        );
-        let app = crate::router(state);
-        let resp = app
-            .oneshot(
-                Request::builder()
-                    .uri("/api/host/status")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body_bytes = axum::body::to_bytes(resp.into_body(), 8192)
-            .await
-            .expect("body");
-        let parsed: serde_json::Value =
-            serde_json::from_slice(&body_bytes).expect("json");
-        // The `wsl_max_concurrent` field is
-        // present and matches what was passed
-        // to the constructor.
-        let n = parsed["wsl_max_concurrent"]
-            .as_u64()
-            .expect("wsl_max_concurrent must be a number when Some");
-        assert_eq!(n, 8);
-    }
-
-    #[tokio::test]
-    async fn host_status_endpoint_wsl_max_concurrent_is_null_when_unset() {
-        // When the server was started without
-        // a `wsl_max_concurrent` override, the
-        // field is `null` (not `0` — the
-        // WslBridge's default of 4 lives on
-        // the runtime side, not in the
-        // server's `AppState`). The UI uses
-        // this to fall back to the bridge's
-        // own default.
-        let state = crate::state::AppState::new(
-            std::path::PathBuf::from("/tmp/bicera-test-models"),
-            None,
-        );
-        let app = crate::router(state);
-        let resp = app
-            .oneshot(
-                Request::builder()
-                    .uri("/api/host/status")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body_bytes = axum::body::to_bytes(resp.into_body(), 8192)
-            .await
-            .expect("body");
-        let parsed: serde_json::Value =
-            serde_json::from_slice(&body_bytes).expect("json");
-        assert!(
-            parsed["wsl_max_concurrent"].is_null(),
-            "wsl_max_concurrent must be null when no override was set, got {}",
-            parsed["wsl_max_concurrent"]
-        );
-    }
-
-    // -- v0.2.1: audit log → Postgres conversion ---
-
-    #[test]
-    fn wsl_audit_to_audit_entry_maps_fields() {
-        // The conversion is mechanical; this
-        // test guards the four "shape" rules:
-        //   - exit_code: Option<i32> → i32 (defaulting to -1 on failure)
-        //   - duration_ms: Option<u64> → i64 (defaulting to 0)
-        //   - sha256_kernel/rootfs/firecracker_pid → None (WslBridge doesn't have them)
-        //   - stdout/stderr: Option<String> → Option<String> (no transformation)
-        let rec = bicera_runtime::WslAuditRecord {
-            timestamp: chrono::Utc::now(),
-            genome_id: 42,
-            command_index: 3,
-            program: "echo".into(),
-            args: vec!["hi".into()],
-            ok: true,
-            error: None,
-            exit_code: Some(0),
-            duration_ms: Some(7),
-            stdout: Some("hi\n".into()),
-            stderr: Some(String::new()),
-        };
-        let entry = wsl_audit_to_audit_entry(&rec);
-        assert_eq!(entry.genome_id, 42);
-        assert_eq!(entry.program, "echo");
-        assert_eq!(entry.args, vec!["hi".to_string()]);
-        assert_eq!(entry.exit_code, 0);
-        assert_eq!(entry.duration_ms, 7);
-        assert_eq!(entry.stdout.as_deref(), Some("hi\n"));
-        assert!(entry.sha256_kernel.is_none());
-        assert!(entry.sha256_rootfs.is_none());
-        assert!(entry.firecracker_pid.is_none());
-    }
-
-    #[test]
-    fn wsl_audit_to_audit_entry_handles_missing_outcome() {
-        // When the bridge returns an
-        // `Err(BackendError)`, the
-        // `WslAuditRecord` has
-        // `exit_code: None` and
-        // `duration_ms: None`. The
-        // conversion must default these
-        // to `-1` and `0` respectively
-        // (the `audit_log` Postgres columns
-        // are NOT NULL).
-        let rec = bicera_runtime::WslAuditRecord {
-            timestamp: chrono::Utc::now(),
-            genome_id: 1,
-            command_index: 0,
-            program: "wsl.exe".into(),
-            args: vec!["--bogus".into()],
-            ok: false,
-            error: Some("spawn failed".into()),
-            exit_code: None,
-            duration_ms: None,
-            stdout: None,
-            stderr: None,
-        };
-        let entry = wsl_audit_to_audit_entry(&rec);
-        assert_eq!(entry.exit_code, -1);
-        assert_eq!(entry.duration_ms, 0);
-        assert!(entry.stdout.is_none());
-        assert!(entry.stderr.is_none());
-    }
+    // WSL-related tests removed — BICERA is Linux-only with Firecracker.
 }
 
 /// API error type. Maps to a status code + JSON body.

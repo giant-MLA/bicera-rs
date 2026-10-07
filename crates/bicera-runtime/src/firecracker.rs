@@ -1507,13 +1507,7 @@ impl RuntimeBackend for crate::backend::FirecrackerBackend {
 /// v0.5 override actually boots a microVM and
 /// keeps it alive across many `run_plan` calls.
 ///
-/// **Why a Linux + x86_64 only impl.** The struct
-/// is `#[cfg]`-gated on every backend file, so
-/// the `ReusableBackend` impl is too. On Windows,
-/// `WslBridge` is the active backend; the
-/// `FirecrackerBackend` struct exists only for
-/// the `detect_backend` PATH probe (which doesn't
-/// `prepare`).
+/// **Linux-only.** Firecracker is the only backend.
 impl ReusableBackend for crate::backend::FirecrackerBackend {
     /// Boot a microVM and store the session in
     /// the backend. Subsequent `run_plan` calls
@@ -2164,7 +2158,7 @@ mod tests {
         // Sanity check on the trait design: a
         // backend that does *not* override
         // `run_plans_parallel` gets the sequential
-        // default. We use `NoopBackend` here (it
+        // default. We use `NotImplementedBackend` here (it
         // doesn't override) and verify it iterates
         // the input plans in order — i.e. the
         // default is a `for` over `run_plan`, not
@@ -2172,23 +2166,22 @@ mod tests {
         // `peak_concurrency = 1` because each plan
         // runs sequentially in the calling thread.
         //
-        // This guards against a future contributor
-        // accidentally making the default impl
-        // parallel (which would silently break
-        // backends that depend on serial execution,
-        // e.g. ones that share an underlying
-        // resource like the WslBridge's persistent
-        // wsl.exe process).
-        let backend: Box<dyn RuntimeBackend> = Box::new(crate::backend::NoopBackend);
+        // Test that the default impl is sequential.
+        // Use a simple backend whose `run` returns `NotImplemented`.
+        struct NotImplementedBackend;
+        impl RuntimeBackend for NotImplementedBackend {
+            fn kind(&self) -> BackendKind { BackendKind::Firecracker }
+            fn check_available(&self, _cfg: &RuntimeConfig) -> Result<(), BackendError> { Ok(()) }
+            fn run(&self, _cfg: &RuntimeConfig, _cmd: &str, _args: &[&str]) -> Result<RunOutcome, BackendError> {
+                Err(BackendError::NotImplemented)
+            }
+        }
+        let backend: Box<dyn RuntimeBackend> = Box::new(NotImplementedBackend);
         let plans = two_plan_batch();
         let res = backend.run_plans_parallel(&RuntimeConfig::default(), &plans);
         assert_eq!(res.results.len(), 2);
         assert_eq!(res.peak_concurrency, 1);
         for r in &res.results {
-            // `NoopBackend::run` returns
-            // `NotImplemented`, so the default
-            // `run_plans_parallel` surfaces that on
-            // the first command of each plan.
             assert!(matches!(r, Err(BackendError::NotImplemented)));
         }
     }
@@ -2485,7 +2478,5 @@ mod tests {
             speedup >= MIN_SPEEDUP,
             "reuse wall-clock {reuse_ms}ms is not significantly faster than oneshot {oneshot_ms}ms (speedup={speedup:.2}x, min={MIN_SPEEDUP}x) — reuse path didn't amortise the boot cost"
         );
-    }
-}
     }
 }

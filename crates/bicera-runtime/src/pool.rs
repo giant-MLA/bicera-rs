@@ -783,7 +783,7 @@ mod tests {
 
     impl RuntimeBackend for CountingBackend {
         fn kind(&self) -> BackendKind {
-            BackendKind::Containerd
+            BackendKind::Firecracker
         }
         fn check_available(&self, _config: &RuntimeConfig) -> Result<(), BackendError> {
             Ok(())

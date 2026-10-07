@@ -186,9 +186,7 @@ pub struct RuntimeStatus {
     /// `BackendKind::name()`.
     pub detected_backend: String,
     /// `BackendKind` serialised to its snake_case tag
-    /// (one of `gvisor`, `firecracker`, `containerd`).
-    /// Distinguishes `NoopBackend` (which has `Containerd`
-    /// kind) from a real `ContainerdBackend`.
+    /// (one of `firecracker`).
     pub detected_backend_kind: String,
     /// Configured audit log directory.
     pub audit_log_dir: String,
@@ -225,18 +223,7 @@ pub struct HostStatusResponse {
     pub detected_backend_kind: String,
     /// `BackendKind::name()` (human-readable).
     pub detected_backend_name: String,
-    /// `true` iff the v0.2.1 WslBridge's
-    /// concurrent `run_plan` override is
-    /// active (Windows + WSL installed).
-    pub concurrent_wsl_bridge: bool,
-    /// v0.2.1: the per-WslBridge inner
-    /// concurrency cap the operator set
-    /// (via `--wsl-max-concurrent` /
-    /// `BICERA_WSL_MAX_CONCURRENT`). `None`
-    /// when no override was supplied; the
-    /// runtime view falls back to the
-    /// bridge's own default (`4`).
-    pub wsl_max_concurrent: Option<usize>,
+
 }
 
 /// v0.2.1 sub-shape: the bits of `HostInfo` the

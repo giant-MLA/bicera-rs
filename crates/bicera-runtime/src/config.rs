@@ -86,8 +86,7 @@ pub struct RuntimeConfig {
     /// Optional override for the directory where the
     /// runtime finds (or downloads) the Firecracker
     /// kernel + rootfs assets. When `None`, the
-    /// runtime uses `$XDG_CACHE_HOME/bicera/firecracker-assets/`
-    /// (Linux) or the WSL bridge path (Windows).
+    /// runtime uses `$XDG_CACHE_HOME/bicera/firecracker-assets/`.
     /// Phase 3.3. Has no effect on the safety floor
     /// (assets are a runtime concern, not a security
     /// boundary).
@@ -119,17 +118,9 @@ pub struct RuntimeConfig {
     /// pool: `n` workers are
     /// `prepare`d once at construction
     /// and reused across many calls.
-    /// The WslBridge's
-    /// `with_max_concurrent(n)` is
-    /// orthogonal to this — it's the
-    /// per-`run_plan` inner
-    /// concurrency cap. A typical
-    /// production setup on Windows
-    /// is `worker_pool_size = 4` ×
-    /// `wsl_max_concurrent = 2` = 8
-    /// concurrent wsl.exe processes
-    /// (4 long-lived workers, each
-    /// fanning 2 calls).
+    /// The Firecracker backend's
+    /// `run_plan` inner concurrency cap is configured
+    /// via `max_concurrent`.
     #[serde(default)]
     pub worker_pool_size: Option<usize>,
 }
