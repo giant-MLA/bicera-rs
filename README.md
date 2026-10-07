@@ -939,8 +939,7 @@ What this build is *not*:
   v0.5.1 with the bridge — nothing writes
   per-Command runtime records to Postgres today.
   Future work: batched bulk-insert + read-through
-  caching + TLS. See `docs/persistence.md` and
-  `docs/plan-persistence.md`.
+  caching + TLS. See `docs/persistence.md`.
 * **Distributed** — training and swarm runs are in
   a single process. Use a real queue + worker pool.
 * **GPU-backed** — the trainer is CPU. Swap in a

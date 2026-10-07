@@ -84,7 +84,7 @@ abstract, layer by layer:
 2. **Real ML scoring** — planned
 3. **Real execution sandbox** — *this document*
 4. **Real CVE / MITRE feeds** — `bicera-cve-feeds`
-   (shipped; see `docs/next-phase-roadmap.md` Phase 4)
+   (shipped)
 
 Phase 3 is the architectural shift: the safety
 boundary moves from the `Trait` enum to the
@@ -746,7 +746,8 @@ backends — gVisor, containerd, and the Windows
 `WslBridge` — were removed in the Linux-only
 consolidation, so `FirecrackerBackend` is the
 only `run_plans_parallel` override today and
-the shared helper is now unused dead code.
+the shared fan-out helper was deleted along
+with them.
 
 ### `peak_concurrency` semantics (v0.4.1)
 

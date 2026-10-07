@@ -1,13 +1,7 @@
 # Persistence (Postgres backend)
 
 > **Status.** Operator guide for v0.1 of the
-> `bicera-storage` crate. The design
-> rationale lives in
-> `docs/plan-persistence.md`; the design
-> record (in `docs/next-phase-roadmap.md`
-> "Persistence (Postgres backend)") is the
-> upstream plan this implementation is
-> built on.
+> `bicera-storage` crate.
 
 ## What this is
 
@@ -328,8 +322,6 @@ existing four tables and re-run.
 
 ## See also
 
-* `docs/plan-persistence.md` — the
-  design plan
 * `crates/bicera-storage/src/schema.rs`
   — the `SCHEMA_SQL` constant
 * `crates/bicera-storage/src/pool.rs`
@@ -339,6 +331,3 @@ existing four tables and re-run.
   backends
 * `tools/init-db.sql` — the hand-written
   schema file
-* `docs/next-phase-roadmap.md` "Persistence
-  (Postgres backend)" — the upstream
-  design record

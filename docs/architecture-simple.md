@@ -6,6 +6,13 @@ This is the **structural** view of the codebase, in contrast to:
   tour (12 crates, dependency edges, data flow arrows).
 * `logic-flow.mmd` — the per-round control flow.
 
+> **Note on `architecture.svg`.** The rendered SVG is a snapshot
+> from before the Linux-only consolidation — it still shows
+> gVisor / containerd / WSL2. `architecture.mmd` is the current
+> source of truth; re-render the SVG with a Mermaid renderer
+> (`mmdc -i docs/architecture.mmd -o docs/architecture.svg`) if
+> you need the image.
+
 Here we lay the crates out in **role-based layers** with no
 flow arrows. Each box is a crate or crate-group; the layered
 shape shows *what depends on what* (compile-time), not the
