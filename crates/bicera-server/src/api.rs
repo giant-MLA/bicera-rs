@@ -439,11 +439,22 @@ pub mod swarm {
         // happens inside `SwarmCoordinator::new` so a
         // `max_concurrent = 0` request is rejected
         // there.
-        let runtime_cfg = req
-            .runtime
-            .clone()
-            .map(|o| o.apply())
-            .unwrap_or_else(bicera_runtime::RuntimeConfig::default);
+        let runtime_cfg = {
+            let mut cfg = req
+                .runtime
+                .clone()
+                .map(|o| o.apply())
+                .unwrap_or_else(bicera_runtime::RuntimeConfig::default);
+            // v0.3.1: the server-level `--worker-pool-size` flag
+            // selects the long-lived worker pool. Apply it when
+            // the request didn't set one, so the operator flag
+            // actually reaches the coordinator — without this the
+            // flag reached `AppState` and stopped there.
+            if cfg.worker_pool_size.is_none() {
+                cfg.worker_pool_size = state.worker_pool_size;
+            }
+            cfg
+        };
         let job_id = state.insert_job(Job::Swarm(SwarmJob {
             id: id.clone(),
             n_attackers: req.n_attackers,
