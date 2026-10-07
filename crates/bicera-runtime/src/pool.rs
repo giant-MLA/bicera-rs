@@ -728,28 +728,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
-    /// A clean two-trait genome. Same shape as
-    /// `backend.rs`'s `two_trait_clean_genome`.
-    fn two_trait_clean_genome() -> Genome {
-        Genome::new(
-            bicera_core::GenomeId(99),
-            vec![
-                Trait::ScanFile {
-                    path_pattern: "/var/log".into(),
-                    recursive: true,
-                },
-                Trait::LogAlert {
-                    severity: 3,
-                    channel: "ops".into(),
-                },
-            ],
-            Generation(0),
-            Lineage::seed(),
-            "test",
-        )
-        .expect("non-empty")
-    }
-
     /// A backend that counts `run_plan` calls, sleeps
     /// for `delay` per call, and returns a synthetic
     /// `Vec<RunOutcome>` of length = `plan.commands.len()`.

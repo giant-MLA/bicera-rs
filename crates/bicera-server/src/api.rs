@@ -22,7 +22,6 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use bicera_core::agent::AgentRole;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 use uuid::Uuid;
 
 /// `GET /api/health` — minimal liveness probe.
@@ -32,6 +31,7 @@ pub async fn health() -> &'static str {
 
 // -- Models ---------------------------------------------------------------
 
+/// Model-checkpoint endpoints (`/api/models`).
 pub mod models {
     use super::*;
 
@@ -98,6 +98,7 @@ pub mod models {
 
 // -- Train ----------------------------------------------------------------
 
+/// Training endpoints (`/api/train`).
 pub mod train {
     use super::*;
 
@@ -285,6 +286,7 @@ pub mod train {
 
 // -- Swarm ---------------------------------------------------------------
 
+/// Swarm endpoints (`/api/swarm`).
 pub mod swarm {
     use super::*;
 
@@ -685,6 +687,7 @@ pub mod swarm {
 
 // -- Jobs (list) ---------------------------------------------------------
 
+/// Job-list endpoint (`/api/jobs`).
 pub mod jobs {
     use super::*;
 
@@ -731,6 +734,7 @@ pub mod jobs {
 
 // -- WebSocket -----------------------------------------------------------
 
+/// WebSocket endpoint (`/api/ws`) streaming live round updates.
 pub mod ws {
     use super::*;
     use futures_util::{SinkExt, StreamExt};

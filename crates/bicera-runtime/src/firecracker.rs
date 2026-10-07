@@ -49,7 +49,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -249,33 +249,54 @@ fn hex_lower(bytes: &[u8]) -> String {
 /// schema — we only set what we need.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VmSpec {
+    /// vCPU count for the microVM.
     pub vcpu_count: u8,
+    /// Guest RAM in MiB.
     pub mem_size_mib: u32,
+    /// Ask the kernel to track dirty pages so the guest's
+    /// writes stay observable.
     pub track_dirty_pages: bool,
+    /// Kernel image + boot args.
     pub kernel: BootSource,
+    /// Root block device.
     pub rootfs: Drive,
+    /// The 9p share used for host↔guest IPC.
     pub share: Fs,
 }
 
+/// Firecracker `boot-source`: the kernel image and its
+/// command line.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BootSource {
+    /// Host path to the kernel image (e.g. `vmlinux`).
     pub kernel_image_path: PathBuf,
+    /// Kernel command line.
     pub boot_args: String,
+    /// Optional initrd image.
     pub initrd_path: Option<PathBuf>,
 }
 
+/// Firecracker `drive`: a block device backed by a host file.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Drive {
+    /// Device id reported to the guest.
     pub drive_id: String,
+    /// Host path backing the device.
     pub path_on_host: PathBuf,
+    /// Whether the guest boots from this device.
     pub is_root_device: bool,
+    /// Mount the device read-only.
     pub is_read_only: bool,
 }
 
+/// Firecracker `fs`: a virtio-9p share of a host directory.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Fs {
+    /// Share id (the guest mounts by this tag).
     pub fs_id: String,
+    /// Host directory to share.
     pub path: PathBuf,
+    /// Export the share read-only.
     pub readonly: bool,
 }
 
@@ -315,10 +336,13 @@ impl VmSpec {
 /// Errors raised by the HTTP/1.1 PUT helper.
 #[derive(Debug, thiserror::Error)]
 pub enum WireError {
+    /// I/O error talking to the API socket.
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+    /// The server answered with a non-2xx status.
     #[error("server returned {0}: {1}")]
     Status(u16, String),
+    /// The HTTP response could not be framed.
     #[error("framing: {0}")]
     Framing(String),
 }
@@ -535,13 +559,20 @@ pub fn write_cmd_share(share_dir: &Path, program: &str, args: &[&str]) -> std::i
     Ok(())
 }
 
+/// The guest's result for one command, read back from the
+/// share directory.
 #[derive(Clone, Debug, Default)]
 pub struct ShareResult {
+    /// Captured stdout.
     pub stdout: String,
+    /// Captured stderr.
     pub stderr: String,
+    /// Guest exit code (`-1` if the share was unreadable).
     pub exit_code: i32,
 }
 
+/// Read the `stdout` / `stderr` / `exit_code` files the
+/// guest's init loop wrote into `share_dir`.
 pub fn read_share_result(share_dir: &Path) -> std::io::Result<ShareResult> {
     let stdout = fs::read_to_string(share_dir.join(STDOUT_FILE_NAME))?;
     let stderr = fs::read_to_string(share_dir.join(STDERR_FILE_NAME))?;
@@ -561,22 +592,41 @@ pub fn read_share_result(share_dir: &Path) -> std::io::Result<ShareResult> {
 /// `SAFETY.md:82` "Mandatory audit log" property.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RunAuditEntry {
+    /// RFC-3339 timestamp of the run.
     pub ts: String,
+    /// The genome the plan came from, if known.
     pub genome_id: Option<String>,
+    /// The command's program.
     pub program: String,
+    /// The command's arguments.
     pub args: Vec<String>,
+    /// SHA-256 of the kernel image.
     pub kernel_sha256: String,
+    /// SHA-256 of the rootfs image.
     pub rootfs_sha256: String,
+    /// Wall-clock duration in milliseconds.
     pub duration_ms: u64,
+    /// Guest exit code.
     pub exit_code: i32,
+    /// Whether the run hit a resource cap (memory,
+    /// wall-clock, pids, fds).
     pub hit_resource_cap: bool,
+    /// Captured stdout.
     pub stdout: String,
+    /// Captured stderr (includes watchdog / panic notes).
     pub stderr: String,
+    /// The `firecracker` child pid, when it was spawned.
     pub firecracker_pid: Option<u32>,
+    /// Directory the kernel + rootfs were loaded from.
     pub assets_dir: PathBuf,
+    /// Directory this entry was written to.
     pub audit_log_dir: PathBuf,
 }
 
+/// Append `entry` as a JSON file under `cfg.audit_log_dir`.
+/// No-op when `cfg.audit_log` is false (the safety floor
+/// requires it on by default). Best-effort: callers log a
+/// warning on `Err`.
 pub fn write_audit_entry(
     cfg: &RuntimeConfig,
     entry: &RunAuditEntry,
@@ -632,11 +682,6 @@ pub struct VmSession {
     /// across `run_command` calls; killed in
     /// `shutdown` or on per-command watchdog.
     child: Child,
-    /// The API socket path. The host uses this to
-    /// PUT config updates; the guest doesn't see it.
-    /// The Unix socket file is removed when the
-    /// workdir is removed.
-    api_sock: PathBuf,
     /// The workdir. Contains the share files (`next`,
     /// `done`, `cmd.sh`, `stdout`, `stderr`,
     /// `exit_code`) and the API socket. Removed in
@@ -771,7 +816,6 @@ impl VmSession {
         }
         Ok(VmSession {
             child,
-            api_sock,
             workdir,
             done_path,
             next_path,
@@ -976,8 +1020,12 @@ impl Drop for VmSession {
 /// the caller should call `session.shutdown()`
 /// after the current `run_plan` finishes.
 pub struct RunCommandResult {
+    /// The `RunOutcome` to push into the plan's result vec.
     pub outcome: RunOutcome,
+    /// The audit entry to write for the command.
     pub audit_entry: RunAuditEntry,
+    /// Whether the VM died; the caller must shut the
+    /// session down after the current `run_plan` finishes.
     pub session_dead: bool,
 }
 
@@ -1103,7 +1151,7 @@ impl RuntimeBackend for crate::backend::FirecrackerBackend {
         // Best-effort audit; surface the error if it fails
         // but only after we've classified the run.
         let run_outcome = match result {
-            WaitResult::Exit(_) => Ok(RunOutcome {
+            WaitResult::Exit => Ok(RunOutcome {
                 exit_code: share_res.exit_code,
                 stdout: share_res.stdout,
                 stderr: share_res.stderr,
@@ -1587,20 +1635,6 @@ impl ReusableBackend for crate::backend::FirecrackerBackend {
     }
 }
 
-/// Build a `RunOutcome` for a command that the host
-/// couldn't read a result for (VM died, watchdog). The
-/// exit_code is the partial result from the share; if the
-/// share was unreadable, exit_code = -1.
-fn partial_outcome(result: ShareResult, duration_ms: u64) -> RunOutcome {
-    RunOutcome {
-        exit_code: result.exit_code,
-        stdout: result.stdout,
-        stderr: result.stderr,
-        duration_ms,
-        hit_resource_cap: true,
-    }
-}
-
 /// Build a `RunOutcome` for a command the host never even
 /// tried to run (because an earlier command in the plan
 /// errored or timed out).
@@ -1615,7 +1649,7 @@ fn skipped_outcome(reason: &str) -> RunOutcome {
 }
 
 enum WaitResult {
-    Exit(std::process::ExitStatus),
+    Exit,
     Timeout,
 }
 
@@ -1623,7 +1657,7 @@ fn wait_with_timeout(child: &mut Child, timeout: Duration) -> WaitResult {
     let started = Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return WaitResult::Exit(status),
+            Ok(Some(_)) => return WaitResult::Exit,
             Ok(None) => {
                 if started.elapsed() >= timeout {
                     let _ = child.kill();
@@ -1648,7 +1682,6 @@ mod tests {
     use super::*;
     use std::io::Read;
     use std::os::unix::net::UnixListener;
-    use std::sync::mpsc;
     use std::thread;
 
     fn serve_one_put(listener: UnixListener, reply_status: u16) -> (String, Vec<u8>) {

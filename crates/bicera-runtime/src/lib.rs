@@ -38,6 +38,11 @@
 //! **Firecracker** — microVM; strong isolation via a
 //! separate kernel. Requires Linux + x86_64 + `/dev/kvm`.
 
+// Build-time Linux-only invariant: the crate is empty (and
+// any dependent that names its items fails to compile) on
+// other targets, rather than silently shipping a runtime
+// whose only backend cannot exist.
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #![deny(rust_2018_idioms)]
 #![warn(missing_docs)]
 

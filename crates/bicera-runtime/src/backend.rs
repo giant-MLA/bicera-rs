@@ -10,9 +10,7 @@ use crate::config::RuntimeConfig;
 use crate::emitter::RuntimePlan;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Mutex;
 use thiserror::Error;
 
 /// Which sandbox backend the runtime should use.
@@ -146,99 +144,6 @@ pub struct RunPlansOutcome {
     pub peak_concurrency: usize,
 }
 
-/// Shared fan-out helper for backends that want real
-/// parallel `run_plans_parallel` boots without
-/// re-implementing the boot-semaphore + CAS-loop pattern.
-pub(crate) fn run_plans_parallel_fanout<F>(
-    plans: &[RuntimePlan],
-    cap: usize,
-    f: Arc<F>,
-) -> RunPlansOutcome
-where
-    F: Fn(&RuntimePlan) -> Result<Vec<RunOutcome>, BackendError> + Send + Sync + ?Sized,
-{
-    let n = plans.len();
-    if n == 0 {
-        return RunPlansOutcome {
-            results: Vec::new(),
-            peak_concurrency: 0,
-        };
-    }
-    let cap = cap.max(1).min(n);
-    let in_flight = Arc::new(AtomicUsize::new(0));
-    let peak = Arc::new(AtomicUsize::new(0));
-    let slots: Arc<Vec<Mutex<Option<Result<Vec<RunOutcome>, BackendError>>>>> =
-        Arc::new((0..n).map(|_| Mutex::new(None)).collect());
-    let n_workers = cap;
-    std::thread::scope(|s| {
-        for worker_id in 0..n_workers {
-            let in_flight = Arc::clone(&in_flight);
-            let peak = Arc::clone(&peak);
-            let slots = Arc::clone(&slots);
-            let f = Arc::clone(&f);
-            s.spawn(move || {
-                let mut next_idx = worker_id;
-                while next_idx < n {
-                    let cur;
-                    loop {
-                        let observed = in_flight.load(Ordering::Acquire);
-                        if observed < cap {
-                            if in_flight
-                                .compare_exchange(
-                                    observed,
-                                    observed + 1,
-                                    Ordering::AcqRel,
-                                    Ordering::Acquire,
-                                )
-                                .is_ok()
-                            {
-                                cur = observed + 1;
-                                break;
-                            }
-                            continue;
-                        }
-                        std::thread::sleep(Duration::from_millis(2));
-                    }
-                    let mut observed = peak.load(Ordering::Acquire);
-                    while cur > observed {
-                        match peak.compare_exchange(
-                            observed,
-                            cur,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        ) {
-                            Ok(_) => break,
-                            Err(actual) => observed = actual,
-                        }
-                    }
-                    let res = f(&plans[next_idx]);
-                    if let Ok(mut slot) = slots[next_idx].lock() {
-                        *slot = Some(res);
-                    }
-                    in_flight.fetch_sub(1, Ordering::Release);
-                    next_idx += n_workers;
-                }
-            });
-        }
-    });
-    let results: Vec<Result<Vec<RunOutcome>, BackendError>> = slots
-        .as_ref()
-        .iter()
-        .map(|s| {
-            s.lock().ok().and_then(|mut g| g.take()).unwrap_or_else(|| {
-                Err(BackendError::Spawn(
-                    "run_plans_parallel_fanout: worker panic (no outcome)".into(),
-                ))
-            })
-        })
-        .collect();
-    let peak_concurrency = peak.load(Ordering::Acquire).max(1);
-    RunPlansOutcome {
-        results,
-        peak_concurrency,
-    }
-}
-
 /// Errors a backend can produce.
 #[derive(Clone, Debug, Error)]
 pub enum BackendError {
@@ -350,6 +255,8 @@ pub fn detect_backend() -> Result<Box<dyn RuntimeBackend>, BackendError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     #[test]
     fn backend_kind_has_name() {
