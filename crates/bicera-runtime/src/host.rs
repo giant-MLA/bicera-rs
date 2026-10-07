@@ -23,6 +23,7 @@
 //! `HostInfo` with `HostKind::Unsupported`.
 
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "linux")]
 use std::path::Path;
 
 /// Where the runtime layer is running.
@@ -196,11 +197,6 @@ fn probe_kvm() -> KvmState {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn probe_kvm() -> KvmState {
-    KvmState::Missing
-}
-
 #[cfg(target_os = "linux")]
 fn is_wsl2() -> bool {
     std::fs::read_to_string("/proc/version")
@@ -211,7 +207,10 @@ fn is_wsl2() -> bool {
         .unwrap_or(false)
 }
 
+/// Non-Linux stub. Only the host-detection tests reach this on
+/// Windows/macOS, so the library build sees it as dead code.
 #[cfg(not(target_os = "linux"))]
+#[cfg_attr(not(test), allow(dead_code))]
 fn is_wsl2() -> bool {
     false
 }

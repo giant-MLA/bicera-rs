@@ -38,11 +38,15 @@
 //! **Firecracker** — microVM; strong isolation via a
 //! separate kernel. Requires Linux + x86_64 + `/dev/kvm`.
 
-// Build-time Linux-only invariant: the crate is empty (and
-// any dependent that names its items fails to compile) on
-// other targets, rather than silently shipping a runtime
-// whose only backend cannot exist.
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+// The crate's API surface (config / emitter / pool / shell /
+// threat / host types) is cross-platform by design: the
+// `swarm`, `server` and `cli` crates consume these types on
+// every target, and the dev loop (`cargo test --workspace`)
+// runs on Windows. Only the Firecracker *implementation* is
+// Linux + x86_64 — see the per-module gates below plus the
+// non-Linux `detect_backend` stub, which reports
+// `NotInstalled` rather than silently substituting a backend
+// that cannot exist.
 #![deny(rust_2018_idioms)]
 #![warn(missing_docs)]
 

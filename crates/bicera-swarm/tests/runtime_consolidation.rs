@@ -15,11 +15,16 @@
 //! * The opt-in `quarantine_on_runtime_cap` flag is part of
 //!   the runtime config wire format.
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use bicera_core::{Generation, Genome, GenomeId, Lineage, Trait};
-use bicera_runtime::{
-    detect_backend, BackendKind, FirecrackerBackend, RuntimeBackend, RuntimeEmitter,
-};
+use bicera_runtime::{BackendKind, detect_backend};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use bicera_runtime::{FirecrackerBackend, RuntimeBackend, RuntimeEmitter};
 
+/// Linux + x86_64 only: only where the `firecracker` module is
+/// compiled does `FirecrackerBackend` implement `RuntimeBackend`,
+/// so the two tests that name it below are gated too.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn clean_two_trait_genome() -> Genome {
     Genome::new(
         GenomeId(1),
@@ -59,12 +64,14 @@ fn backend_kind_has_single_variant() {
 }
 
 #[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn firecracker_backend_kind_matches() {
     let b = FirecrackerBackend::new();
     assert_eq!(b.kind(), BackendKind::Firecracker);
 }
 
 #[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn run_plan_returns_one_outcome_per_command_for_clean_genome() {
     let backend: Box<dyn RuntimeBackend> = Box::new(FirecrackerBackend::new());
     let cfg = bicera_runtime::RuntimeConfig::default();

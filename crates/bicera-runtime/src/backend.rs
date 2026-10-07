@@ -10,6 +10,9 @@ use crate::config::RuntimeConfig;
 use crate::emitter::RuntimePlan;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+// Only the Linux + x86_64 struct fields (`session`, `boot_config`)
+// hold a `Mutex`; on other targets the import is unused.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::sync::Mutex;
 use thiserror::Error;
 
@@ -212,6 +215,10 @@ impl FirecrackerBackend {
         }
     }
     /// Construct with an explicit boot config.
+    #[cfg_attr(
+        not(all(target_os = "linux", target_arch = "x86_64")),
+        allow(unused_variables)
+    )]
     pub fn with_config(cfg: RuntimeConfig) -> Self {
         Self {
             explicit_path: None,
