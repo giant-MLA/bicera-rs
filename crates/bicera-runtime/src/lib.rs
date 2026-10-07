@@ -93,3 +93,23 @@ pub fn detect_backend_with_kind() -> (Result<Box<dyn RuntimeBackend>, BackendErr
     let kind = res.as_ref().map(|b| b.kind()).unwrap_or(BackendKind::Firecracker);
     (res, kind)
 }
+
+/// Build a **fresh** reusable backend for one [`WorkerPool`]
+/// worker. Each call returns an independent backend with its own
+/// VM — a pool of N workers must not share a single backend,
+/// which is why this exists alongside [`detect_backend`] (whose
+/// trait object is typically wrapped in one `Arc` and reused).
+///
+/// Probes `$PATH` first so the error matches `detect_backend`'s
+/// when no runtime is installed.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub fn detect_worker_backend() -> Result<Box<dyn ReusableBackend>, BackendError> {
+    detect_backend()?;
+    Ok(Box::new(FirecrackerBackend::new()))
+}
+
+/// Stub for non-Linux platforms.
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+pub fn detect_worker_backend() -> Result<Box<dyn ReusableBackend>, BackendError> {
+    Err(BackendError::NotInstalled(BackendKind::Firecracker))
+}

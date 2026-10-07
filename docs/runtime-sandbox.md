@@ -978,8 +978,10 @@ falls back to the one-shot path.
   (concurrent), v0.5 wins on per-call
   cost (amortised). The current
   `RuntimePool` uses v0.4 only; the
-  `WorkerPool` (v0.3) is the v0.5 entry
-  point. Composing both — a `WorkerPool`
+  `WorkerPool` (v0.3.1) is the v0.5 entry
+  point and is what the coordinator now
+  builds when `worker_pool_size` is set.
+  Composing both — a `WorkerPool`
   of N long-lived VMs, each with a
   `run_plans_parallel` fan-out — is the
   intended production shape but is still

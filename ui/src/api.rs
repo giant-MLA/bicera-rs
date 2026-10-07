@@ -181,6 +181,11 @@ pub struct RuntimeStatus {
     /// Whether the config satisfies the safety floor in
     /// `SAFETY.md`.
     pub meets_safety_floor: bool,
+    /// Whether a runtime backend is actually installed. Unlike
+    /// `detected_backend_kind` (always `firecracker` when a
+    /// kind is selected) this distinguishes installed from
+    /// not, so the view branches on it.
+    pub is_available: bool,
     /// The first backend whose `check_available` succeeds;
     /// the wire value is the human-readable
     /// `BackendKind::name()`.
@@ -218,6 +223,10 @@ pub async fn fetch_host_status() -> Result<HostStatusResponse, String> {
 pub struct HostStatusResponse {
     /// Full `HostInfo` from `host::detect()`.
     pub host: HostInfoSummary,
+    /// Whether a runtime backend is installed; the
+    /// installed-vs-not signal that
+    /// `detected_backend_kind` cannot carry.
+    pub is_available: bool,
     /// The runtime's auto-detected backend
     /// kind, in snake_case.
     pub detected_backend_kind: String,

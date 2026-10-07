@@ -168,6 +168,16 @@ pub fn runtime_view() -> Html {
                         <table>
                             <tbody>
                                 <tr>
+                                    <th>{ "backend installed" }</th>
+                                    <td>
+                                        { if s.is_available {
+                                            html!{ <span class="badge ok">{ "yes" }</span> }
+                                        } else {
+                                            html!{ <span class="badge err">{ "not installed" }</span> }
+                                        } }
+                                    </td>
+                                </tr>
+                                <tr>
                                     <th>{ "detected backend" }</th>
                                     <td>
                                         <code>{ s.detected_backend.clone() }</code>
@@ -439,6 +449,16 @@ fn render_host_panel(host: &HostViewStatus) -> Html {
                         <tr>
                             <th>{ "in container" }</th>
                             <td>{ in_container }</td>
+                        </tr>
+                        <tr>
+                            <th>{ "backend installed" }</th>
+                            <td>
+                                { if h.is_available {
+                                    html!{ <span class="badge ok">{ "yes" }</span> }
+                                } else {
+                                    html!{ <span class="badge err">{ "not installed" }</span> }
+                                } }
+                            </td>
                         </tr>
                         <tr>
                             <th>{ "auto-detected backend" }</th>

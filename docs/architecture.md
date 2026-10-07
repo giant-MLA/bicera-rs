@@ -1200,9 +1200,10 @@ consolidation.
   auto-detected backend via
   `GET /api/runtime/status`, returning
   `{ network, storage, audit_log,
-  meets_safety_floor, detected_backend,
-  detected_backend_kind, audit_log_dir,
-  cpu_millicores, memory_mb, wall_clock_seconds }`.
+  meets_safety_floor, is_available,
+  detected_backend, detected_backend_kind,
+  audit_log_dir, cpu_millicores, memory_mb,
+  wall_clock_seconds }`.
 * The swarm coordinator carries
   `runtime: RuntimeConfig` on `SwarmConfig`
   (with `#[serde(default)]` for back-compat with

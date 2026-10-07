@@ -304,30 +304,35 @@ per-command audit trail from the real sandbox.
   run up to `N` plans in parallel.
 * ✅ **`worker_pool_size: Option<usize>`** on `RuntimeConfig` and
   `AppState`. `None` keeps the v0.2
-  oneshot path; `Some(n)` activates
-  the v0.3 worker pool. The safety
-  floor rejects `0` at startup.
+  oneshot path; `Some(n)` builds a
+  v0.3 `WorkerPool` of `n` long-lived
+  VMs. The safety floor rejects `0`
+  at startup.
 * ✅ **CLI flag** (`--worker-pool-size <N>`,
   env `BICERA_WORKER_POOL_SIZE`):
   clap `env =` fallback; the server
   injects the env var on its own
-  process before the swarm coordinator
-  constructs the pool, and the value is
-  stored on `AppState`.
-* **v0.3.1 caveat:** dispatch is now
-  genuinely concurrent (per-worker
-  threads + a work-stealing cursor) and
-  `peak_concurrency` is real. The
-  remaining gap is **wiring**: the swarm
-  coordinator still builds only the v0.2
-  `RuntimePool`. `worker_pool_size` is
-  threaded through the CLI / server and
-  the safety floor checks it, but nothing
-  constructs a `WorkerPool` yet, so
-  `Some(n)` currently has no effect on
-  execution. Composing the `WorkerPool`
-  with the v0.4 `run_plans_parallel`
-  fan-out is still open work.
+  process, stores the value on
+  `AppState`, and merges it into the
+  runtime config it hands the swarm
+  coordinator (a per-request runtime
+  override still wins).
+* **v0.3.1 wiring:** dispatch is genuinely
+  concurrent (per-worker threads + a
+  work-stealing cursor) and
+  `peak_concurrency` is real. The swarm
+  coordinator builds a `WorkerPool` of
+  `worker_pool_size` workers (each with its
+  own VM), routes each round's collected
+  plans through it, and replaces dead
+  workers between rounds; the server merges
+  `--worker-pool-size` into the runtime
+  config it hands the coordinator. The
+  `WorkerPool` owns its own dispatch, so it
+  is independent of the v0.4
+  `run_plans_parallel` fan-out — composing
+  the two (N long-lived VMs each fanning out
+  a batch) remains open work.
 
 ## Project status (Chapter 10 — "v0.4 concurrent microVM boots")
 
@@ -819,12 +824,16 @@ The SPA has six views, each in its own file under `ui/src/views/`:
 * **Runtime** — the `GET /api/runtime/status` payload: active
   network / storage / audit-log policy, auto-detected backend
   (always `firecracker`; the runtime is Firecracker-only), and
-  the CPU / mem / wall-clock caps. v0.2.1 adds the
+  the CPU / mem / wall-clock caps. Because
+  `detected_backend_kind` is always `firecracker` whenever a
+  kind is selected, the payload also carries
+  **`is_available`** — the unambiguous installed-vs-not flag
+  the UI should branch on. v0.2.1 adds the
   **Host (v0.2.1)** panel
   (`GET /api/host/status`): kind badge, online CPUs,
   total RAM, KVM state, in-container flag,
-  auto-detected backend, and suggested backend +
-  reason. (The v0.2.1 `wsl.exe` status read and the
+  auto-detected backend + `is_available`, and suggested
+  backend + reason. (The v0.2.1 `wsl.exe` status read and the
   `wsl_max_concurrent` control were removed in v0.5.1.)
 
 The server's REST surface includes the swarm read-back endpoints

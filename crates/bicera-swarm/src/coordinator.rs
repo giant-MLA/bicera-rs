@@ -27,7 +27,9 @@ use bicera_defender::{DefenderAgent, DefenderConfig, DefenderPolicy};
 use bicera_integrity::policy_entropy::pathogen_entropy;
 use bicera_integrity::{FlagVerdict, IntegrityMonitor, MonitorConfig};
 use bicera_memory::{InfluenceStore, MemoryGraph};
-use bicera_runtime::{PoolOutcome, RuntimeBackend, RuntimePlan, RuntimePool};
+use bicera_runtime::{
+    PoolOutcome, ReusableBackend, RuntimeBackend, RuntimePlan, RuntimePool, WorkerPool,
+};
 use bicera_sandbox::{Sandbox, SymbolicSandbox};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -242,6 +244,15 @@ pub struct SwarmCoordinator {
     /// configured) or when `cfg.runtime.max_concurrent
     /// == 0` (which the safety floor already rejects).
     runtime_pool: Option<RuntimePool>,
+    /// v0.3.1: the long-lived worker pool. When
+    /// `cfg.runtime.worker_pool_size` is `Some(n)` this holds
+    /// `n` workers, each with its own VM, and the round
+    /// dispatch routes through it instead of `runtime_pool`:
+    /// the VM-boot cost is paid once here rather than once per
+    /// plan. `None` when the runtime is disabled, the operator
+    /// left `worker_pool_size` unset, or the pool failed to
+    /// build (which logs and falls back to the v0.2 path).
+    worker_pool: Option<WorkerPool>,
     /// v0.2: the latest `PoolStats` from the round
     /// that just completed. The server surfaces this
     /// on `/api/runtime/plan` and the integrity monitor
@@ -363,6 +374,33 @@ impl SwarmCoordinator {
             )),
             None => None,
         };
+        // v0.3.1: when the operator asked for a worker pool,
+        // build it here. `WorkerPool::new` calls `prepare` on
+        // each worker, so a broken asset fails construction
+        // rather than the first round. A construction failure
+        // logs and falls back to the v0.2 oneshot path instead
+        // of aborting the coordinator.
+        let worker_pool: Option<WorkerPool> =
+            match (backend.is_some(), cfg.runtime.worker_pool_size) {
+                (true, Some(max_workers)) => {
+                    match WorkerPool::new(
+                        |_worker_id| worker_backend(),
+                        max_workers,
+                        cfg.runtime.clone(),
+                    ) {
+                        Ok(pool) => Some(pool),
+                        Err((e, worker_id)) => {
+                            tracing::warn!(
+                                worker = worker_id,
+                                error = %e,
+                                "worker pool unavailable; falling back to the v0.2 oneshot pool"
+                            );
+                            None
+                        }
+                    }
+                }
+                _ => None,
+            };
         Self {
             cfg: cfg.clone(),
             pathogens,
@@ -380,6 +418,7 @@ impl SwarmCoordinator {
             integrity: cfg.integrity.clone().map(IntegrityMonitor::new),
             backend,
             runtime_pool,
+            worker_pool,
             last_pool_stats: None,
             cumulative_pool_stats: bicera_runtime::PoolStats::default(),
         }
@@ -399,6 +438,26 @@ impl SwarmCoordinator {
         let mut s = Self::new(cfg, attacker_ids, defender_ids);
         s.backend = Some(backend);
         s.runtime_pool = None;
+        s.worker_pool = None;
+        s
+    }
+
+    /// v0.3.1 test constructor: inject a pre-built worker pool
+    /// (backed by test backends) so the round-dispatch routing
+    /// can be exercised without a real Firecracker. The
+    /// optional `backend` is what the per-pair v0.1 path uses.
+    #[cfg(test)]
+    pub fn with_test_worker_pool(
+        cfg: SwarmConfig,
+        attacker_ids: Vec<AgentId>,
+        defender_ids: Vec<AgentId>,
+        backend: Option<std::sync::Arc<dyn RuntimeBackend>>,
+        worker_pool: WorkerPool,
+    ) -> Self {
+        let mut s = Self::new(cfg, attacker_ids, defender_ids);
+        s.backend = backend;
+        s.runtime_pool = None;
+        s.worker_pool = Some(worker_pool);
         s
     }
 
@@ -423,6 +482,13 @@ impl SwarmCoordinator {
     /// configured or safety-floor violation).
     pub fn runtime_pool(&self) -> Option<&RuntimePool> {
         self.runtime_pool.as_ref()
+    }
+
+    /// v0.3.1: accessor for the long-lived worker pool. `None`
+    /// unless `worker_pool_size` was configured and the pool
+    /// built successfully (see [`Self::new`]).
+    pub fn worker_pool(&self) -> Option<&WorkerPool> {
+        self.worker_pool.as_ref()
     }
 
     /// v0.2: pool stats from the most recent round. `None`
@@ -581,65 +647,90 @@ impl SwarmCoordinator {
             let pair_plans = self.run_pair(p);
             round_plans.extend(pair_plans);
         }
-        // v0.2: end-of-round concurrent dispatch.
-        // The pool fires once per round with all
-        // collected plans; per-plan failures
-        // surface as `PoolOutcome::Err` and the
-        // round still completes (the symbolic
-        // verdict is the per-round result;
-        // the pool's outcomes are recorded in
-        // the audit log + the integrity monitor's
-        // `runtime_outcome` signal source).
-        if let Some(pool) = self.runtime_pool.as_ref() {
-            if !round_plans.is_empty() {
-                match pool.run_plans_concurrent(&round_plans) {
-                    Ok((outcomes, stats)) => {
-                        self.last_pool_stats = Some(stats);
-                        // Roll up the cumulative counters.
-                        self.cumulative_pool_stats.plans_total += stats.plans_total;
-                        self.cumulative_pool_stats.plans_ok += stats.plans_ok;
-                        self.cumulative_pool_stats.plans_err += stats.plans_err;
-                        // Peak concurrency is the per-round
-                        // peak; the cumulative is the
-                        // max-across-rounds seen so far.
-                        if stats.peak_concurrency
-                            > self.cumulative_pool_stats.peak_concurrency
-                        {
-                            self.cumulative_pool_stats.peak_concurrency =
-                                stats.peak_concurrency;
-                        }
-                        // Log per-round pool summary.
-                        tracing::info!(
-                            round = self.round,
-                            plans_total = stats.plans_total,
-                            plans_ok = stats.plans_ok,
-                            plans_err = stats.plans_err,
-                            peak_concurrency = stats.peak_concurrency,
-                            "v0.2 runtime pool: round concurrent dispatch complete"
-                        );
-                        // Each failing plan is logged
-                        // at warn so operators can
-                        // see the per-plan error
-                        // without parsing the audit
-                        // log.
-                        for (i, outcome) in outcomes.iter().enumerate() {
-                            if let PoolOutcome::Err(e) = outcome {
-                                tracing::warn!(
-                                    round = self.round,
-                                    plan_index = i,
-                                    error = %e,
-                                    "v0.2 runtime pool: plan failed"
-                                );
-                            }
+        // End-of-round concurrent dispatch. The pool fires once
+        // per round with all collected plans; per-plan failures
+        // surface as `PoolOutcome::Err` and the round still
+        // completes (the symbolic verdict is the per-round
+        // result; the pool's outcomes are recorded in the audit
+        // log + the integrity monitor's `runtime_outcome` signal
+        // source).
+        //
+        // v0.3.1: when `worker_pool_size` is configured the round
+        // goes through the long-lived `WorkerPool` (N VMs
+        // amortised across rounds); otherwise it falls back to
+        // the v0.2 oneshot `RuntimePool`. Exactly one of the two
+        // dispatches, so plans are never executed twice.
+        if !round_plans.is_empty() {
+            let dispatched: Option<(Vec<PoolOutcome>, bicera_runtime::PoolStats)> =
+                if let Some(pool) = self.worker_pool.as_ref() {
+                    let (outcomes, stats) = pool.run_plans_concurrent(&round_plans);
+                    Some((outcomes, stats))
+                } else if let Some(pool) = self.runtime_pool.as_ref() {
+                    match pool.run_plans_concurrent(&round_plans) {
+                        Ok(result) => Some(result),
+                        Err(e) => {
+                            tracing::warn!(
+                                round = self.round,
+                                error = %e,
+                                "runtime pool: dispatch refused; keeping symbolic verdict"
+                            );
+                            None
                         }
                     }
-                    Err(e) => {
+                } else {
+                    None
+                };
+            if let Some((outcomes, stats)) = dispatched {
+                self.last_pool_stats = Some(stats);
+                // Roll up the cumulative counters.
+                self.cumulative_pool_stats.plans_total += stats.plans_total;
+                self.cumulative_pool_stats.plans_ok += stats.plans_ok;
+                self.cumulative_pool_stats.plans_err += stats.plans_err;
+                // Peak concurrency is the per-round peak; the
+                // cumulative is the max-across-rounds seen so far.
+                if stats.peak_concurrency > self.cumulative_pool_stats.peak_concurrency {
+                    self.cumulative_pool_stats.peak_concurrency = stats.peak_concurrency;
+                }
+                tracing::info!(
+                    round = self.round,
+                    plans_total = stats.plans_total,
+                    plans_ok = stats.plans_ok,
+                    plans_err = stats.plans_err,
+                    peak_concurrency = stats.peak_concurrency,
+                    "runtime pool: round concurrent dispatch complete"
+                );
+                // Each failing plan is logged at warn so
+                // operators can see the per-plan error without
+                // parsing the audit log.
+                for (i, outcome) in outcomes.iter().enumerate() {
+                    if let PoolOutcome::Err(e) = outcome {
                         tracing::warn!(
                             round = self.round,
+                            plan_index = i,
                             error = %e,
-                            "v0.2 runtime pool: dispatch refused; keeping symbolic verdict"
+                            "runtime pool: plan failed"
                         );
                     }
+                }
+            }
+            // v0.3.1: staff the worker pool back up. A worker
+            // whose `run_plan` failed is `Dead`; replacing it
+            // here keeps later rounds at full concurrency instead
+            // of degrading to however many survived.
+            if let Some(pool) = self.worker_pool.as_mut() {
+                match pool.replace_dead_workers(|_worker_id| worker_backend()) {
+                    Ok(0) => {}
+                    Ok(replaced) => tracing::info!(
+                        round = self.round,
+                        replaced,
+                        "worker pool: replaced dead workers"
+                    ),
+                    Err((e, worker_id)) => tracing::warn!(
+                        round = self.round,
+                        worker = worker_id,
+                        error = %e,
+                        "worker pool: replace_dead_workers failed"
+                    ),
                 }
             }
         }
@@ -1038,6 +1129,48 @@ impl SwarmCoordinator {
                 }
             }
         }
+    }
+}
+
+/// Build one fresh worker backend for a `WorkerPool` worker.
+///
+/// `WorkerPool`'s factory is infallible, so a detection failure
+/// (firecracker uninstalled between rounds) is surfaced as a
+/// backend whose `prepare` fails rather than a panic:
+/// `WorkerPool::new` / `replace_dead_workers` then report the
+/// broken worker index and the pool degrades instead of dying.
+fn worker_backend() -> Box<dyn ReusableBackend> {
+    match bicera_runtime::detect_worker_backend() {
+        Ok(backend) => backend,
+        Err(e) => {
+            tracing::warn!(error = %e, "worker backend unavailable");
+            Box::new(UnavailableWorker)
+        }
+    }
+}
+
+/// Placeholder worker whose `prepare` fails — see [`worker_backend`].
+struct UnavailableWorker;
+
+impl RuntimeBackend for UnavailableWorker {
+    fn kind(&self) -> bicera_runtime::BackendKind {
+        bicera_runtime::BackendKind::Firecracker
+    }
+    fn check_available(
+        &self,
+        _config: &bicera_runtime::RuntimeConfig,
+    ) -> Result<(), bicera_runtime::BackendError> {
+        Err(bicera_runtime::BackendError::NotInstalled(
+            bicera_runtime::BackendKind::Firecracker,
+        ))
+    }
+}
+
+impl ReusableBackend for UnavailableWorker {
+    fn prepare(&mut self) -> Result<(), bicera_runtime::BackendError> {
+        Err(bicera_runtime::BackendError::NotInstalled(
+            bicera_runtime::BackendKind::Firecracker,
+        ))
     }
 }
 
@@ -1481,5 +1614,109 @@ mod tests {
         }
         assert_eq!(swarm.round(), 2);
         assert!(swarm.matches_so_far() > 0);
+    }
+
+    /// A reusable test backend that counts `run_plan` calls and
+    /// always succeeds, so the worker-pool round dispatch has
+    /// something to record without a real Firecracker.
+    struct CountingReusableBackend {
+        runs: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl RuntimeBackend for CountingReusableBackend {
+        fn kind(&self) -> bicera_runtime::BackendKind {
+            bicera_runtime::BackendKind::Firecracker
+        }
+        fn check_available(
+            &self,
+            _config: &bicera_runtime::RuntimeConfig,
+        ) -> Result<(), bicera_runtime::BackendError> {
+            Ok(())
+        }
+        fn run(
+            &self,
+            _config: &bicera_runtime::RuntimeConfig,
+            _program: &str,
+            _args: &[&str],
+        ) -> Result<bicera_runtime::RunOutcome, bicera_runtime::BackendError> {
+            self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(bicera_runtime::RunOutcome {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                duration_ms: 0,
+                hit_resource_cap: false,
+            })
+        }
+    }
+
+    impl ReusableBackend for CountingReusableBackend {}
+
+    #[test]
+    fn worker_pool_dispatches_round_plans() {
+        // v0.3.1 wiring: with a worker pool configured, the
+        // round's collected plans are dispatched through it and
+        // the resulting `PoolStats` surface on the coordinator.
+        let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let factory_runs = runs.clone();
+        let pool = WorkerPool::new(
+            move |_worker_id| {
+                Box::new(CountingReusableBackend {
+                    runs: factory_runs.clone(),
+                })
+            },
+            3,
+            bicera_runtime::RuntimeConfig::default(),
+        )
+        .expect("worker pool");
+        let cfg = SwarmConfig {
+            max_rounds: 6,
+            ..SwarmConfig::default()
+        };
+        let mut swarm = SwarmCoordinator::with_test_worker_pool(cfg, ids(2), ids(1), None, pool);
+        for _ in 0..6 {
+            swarm.step();
+        }
+        assert!(swarm.worker_pool().is_some());
+        let stats = swarm
+            .last_pool_stats()
+            .expect("the round should have dispatched through the pool");
+        assert!(
+            stats.plans_total > 0,
+            "precondition: the round must produce defender-tool plans"
+        );
+        assert_eq!(stats.plans_ok, stats.plans_total, "every plan should succeed");
+        assert!(stats.peak_concurrency >= 1);
+        assert!(
+            runs.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "the worker backends should have run plans"
+        );
+        // Cumulative counters roll up across rounds.
+        assert!(swarm.cumulative_pool_stats().plans_total >= stats.plans_total);
+    }
+
+    #[test]
+    fn worker_pool_size_builds_a_pool_only_when_a_backend_exists() {
+        // Configuration alone is not enough: with
+        // `worker_pool_size` set, a pool exists exactly when a
+        // runtime backend was detected. Either way the
+        // coordinator must construct and step without panicking.
+        let cfg = SwarmConfig {
+            runtime: bicera_runtime::RuntimeConfig {
+                worker_pool_size: Some(4),
+                ..bicera_runtime::RuntimeConfig::default()
+            },
+            ..SwarmConfig::default()
+        };
+        let mut swarm = SwarmCoordinator::new(cfg, ids(2), ids(1));
+        for _ in 0..2 {
+            swarm.step();
+        }
+        assert_eq!(swarm.round(), 2);
+        assert_eq!(
+            swarm.worker_pool().is_some(),
+            bicera_runtime::detect_backend().is_ok(),
+            "a worker pool should exist iff a runtime backend was detected"
+        );
     }
 }
