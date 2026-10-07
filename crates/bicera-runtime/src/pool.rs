@@ -371,50 +371,27 @@ struct Worker {
 /// `ReusableBackend` workers. The
 /// [`RuntimePool`] (v0.2) is oneshot —
 /// every `run_plans_concurrent` call
-/// boots a fresh VM (or starts a fresh
-/// container) per plan. The
+/// boots a fresh VM per plan. The
 /// `WorkerPool` keeps N workers alive
 /// across many calls; the operator can
 /// drive a 100×100×30 swarm and pay the
 /// VM-boot cost only `max_workers`
 /// times instead of `N×M` times.
 ///
-/// The dispatch policy is **next-idle
-/// round-robin**: the cursor advances
-/// by one per dispatch; the dispatcher
-/// walks the ring from `cursor % n` to
-/// find the first idle (or busy but
-/// still alive) worker. For v0.3 the
-/// dispatch is serialised under an
-/// outer `Mutex<()>` (one decision at
-/// a time) so the per-call
-/// `peak_concurrency` in `PoolStats` is
-/// 1; v0.3.1 will move the lock
-/// per-worker and report the real peak.
-///
-/// The pool's v0.3 deliverable is the
-/// *structure* (long-lived workers,
-/// prepare/shutdown lifecycle,
-/// dead-worker replacement, per-call
-/// stats) — the *real* VM-boot
-/// concurrency lands when each backend
-/// implements the right `prepare` /
-/// `shutdown` (the gVisor / Firecracker
-/// / containerd backends are the v0.3
-/// follow-up work).
+/// v0.3.1 dispatch: each worker owns one
+/// OS thread for the duration of a batch
+/// and pulls the next unclaimed plan from
+/// a shared work-stealing cursor, so N
+/// workers run up to N plans in parallel
+/// and `PoolStats::peak_concurrency` is
+/// the real high-water mark. (v0.3
+/// serialised every decision under a
+/// single outer lock, which pinned
+/// `peak_concurrency` at 1.) No lock is
+/// needed around a worker's backend:
+/// exactly one thread ever touches it.
 pub struct WorkerPool {
     workers: Vec<Worker>,
-    /// Round-robin cursor. Monotonically
-    /// increasing; the dispatcher takes
-    /// `cursor % workers.len()` as the
-    /// "start" index, then walks the
-    /// ring to find the first non-dead
-    /// worker.
-    cursor: AtomicUsize,
-    /// Outer dispatch lock. v0.3.1 will
-    /// replace this with per-worker
-    /// locks and remove the field.
-    dispatch_lock: Mutex<()>,
     /// Live count: how many workers are
     /// not `Dead`. The server surfaces
     /// this on `/api/runtime/plan` so
@@ -483,8 +460,6 @@ impl WorkerPool {
         }
         Ok(Self {
             workers,
-            cursor: AtomicUsize::new(0),
-            dispatch_lock: Mutex::new(()),
             alive_count: AtomicUsize::new(max_workers),
             workers_spawned: AtomicUsize::new(max_workers),
             cfg,
@@ -516,16 +491,23 @@ impl WorkerPool {
         self.workers_spawned.load(Ordering::Relaxed)
     }
 
-    /// Run plans concurrently,
-    /// dispatching each plan to the
-    /// next idle worker. Per-plan
+    /// Run plans concurrently across the
+    /// pool's long-lived workers. Each
+    /// worker owns one OS thread for the
+    /// duration of the batch and pulls the
+    /// next unclaimed plan from a shared
+    /// work-stealing cursor, so up to
+    /// `workers.len()` plans run in
+    /// parallel and `peak_concurrency` is
+    /// the real high-water mark. Results
+    /// keep input order (each plan has a
+    /// pre-allocated slot). Per-plan
     /// failures surface as
-    /// `PoolOutcome::Err`; the
-    /// corresponding worker is marked
-    /// `Dead` and the next dispatch
-    /// skips it. The round still
-    /// completes for the surviving
-    /// plans.
+    /// `PoolOutcome::Err`; the failing
+    /// worker is marked `Dead` and stops
+    /// pulling plans, so the surviving
+    /// workers absorb the rest. The round
+    /// always completes.
     pub fn run_plans_concurrent(
         &self,
         plans: &[RuntimePlan],
@@ -534,23 +516,124 @@ impl WorkerPool {
         if n == 0 {
             return (Vec::new(), PoolStats::default());
         }
-        // v0.3: serialise dispatch
-        // decisions under the outer
-        // lock. v0.3.1 will move the
-        // lock per-worker.
-        let _g = match self.dispatch_lock.lock() {
-            Ok(g) => g,
-            // Poisoned: a previous worker
-            // panicked. We log + proceed
-            // (the next `replace_dead_workers`
-            // cleans up the dead state).
-            Err(p) => p.into_inner(),
-        };
+        // One result slot per plan, pre-allocated so the
+        // fan-out doesn't have to reassemble ordering:
+        // whichever worker runs plan `idx` writes into
+        // `slots[idx]`.
+        let slots: Vec<Mutex<Option<PoolOutcome>>> =
+            (0..n).map(|_| Mutex::new(None)).collect();
+        // Shared work-stealing cursor. Each worker claims
+        // the next plan with one atomic `fetch_add`, so
+        // every plan is claimed exactly once no matter how
+        // the OS schedules the worker threads.
+        let next = AtomicUsize::new(0);
+        // Live in-flight count + high-water mark. Same
+        // CAS-loop shape as `FirecrackerBackend::
+        // run_plans_parallel`, so both concurrency paths
+        // report `peak_concurrency` the same way.
+        let in_flight = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+
+        let workers = &self.workers;
+        let cfg = &self.cfg;
+        let slots_shared = &slots;
+        let next = &next;
+        let in_flight = &in_flight;
+        let peak = &peak;
+
+        std::thread::scope(|s| {
+            for worker in workers {
+                // A worker that is already `Dead` cannot run
+                // anything: skip it before it claims a plan,
+                // otherwise it would consume plan indices
+                // only to fail them.
+                {
+                    let state = worker.state.lock().expect("worker state poisoned");
+                    if matches!(*state, WorkerState::Dead(_)) {
+                        continue;
+                    }
+                }
+                s.spawn(move || loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= n {
+                        return;
+                    }
+                    // Claim one unit of live capacity and
+                    // record the high-water mark. Bounded by
+                    // the number of worker threads, so this is
+                    // the real dispatch concurrency.
+                    let live = in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+                    let mut observed = peak.load(Ordering::Acquire);
+                    while live > observed {
+                        match peak.compare_exchange(
+                            observed,
+                            live,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ) {
+                            Ok(_) => break,
+                            Err(actual) => observed = actual,
+                        }
+                    }
+                    {
+                        let mut state = worker.state.lock().expect("worker state poisoned");
+                        *state = WorkerState::Busy;
+                    }
+                    let outcome = worker.backend.run_plan(cfg, &plans[idx]);
+                    match outcome {
+                        Ok(value) => {
+                            {
+                                let mut state =
+                                    worker.state.lock().expect("worker state poisoned");
+                                *state = WorkerState::Idle;
+                            }
+                            worker.plans_completed.fetch_add(1, Ordering::Relaxed);
+                            if let Ok(mut slot) = slots_shared[idx].lock() {
+                                *slot = Some(PoolOutcome::Ok(value));
+                            }
+                            in_flight.fetch_sub(1, Ordering::Release);
+                        }
+                        Err(e) => {
+                            {
+                                let mut state =
+                                    worker.state.lock().expect("worker state poisoned");
+                                *state = WorkerState::Dead(e.to_string());
+                            }
+                            // Operator-visible alive count is
+                            // approximate by design: a parallel
+                            // observer may race.
+                            self.alive_count.fetch_sub(1, Ordering::Relaxed);
+                            if let Ok(mut slot) = slots_shared[idx].lock() {
+                                *slot = Some(PoolOutcome::Err(e));
+                            }
+                            in_flight.fetch_sub(1, Ordering::Release);
+                            // This worker is dead; stop pulling so
+                            // the surviving workers take the rest.
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        // Collect in input order. An empty slot means the
+        // plan was never claimed — every worker died before
+        // reaching it.
         let mut outcomes = Vec::with_capacity(n);
         let mut ok = 0usize;
         let mut err = 0usize;
-        for plan in plans {
-            let outcome = self.dispatch_one_locked(plan);
+        for slot in slots {
+            let filled = match slot.into_inner() {
+                Ok(value) => value,
+                // A worker panicked while holding the slot
+                // lock; recover rather than panicking here.
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let outcome = filled.unwrap_or_else(|| {
+                PoolOutcome::Err(BackendError::Spawn(
+                    "WorkerPool: no live worker available (call replace_dead_workers)".into(),
+                ))
+            });
             match &outcome {
                 PoolOutcome::Ok(_) => ok += 1,
                 PoolOutcome::Err(_) => err += 1,
@@ -561,95 +644,12 @@ impl WorkerPool {
             plans_total: n,
             plans_ok: ok,
             plans_err: err,
-            // v0.3: under the outer-lock
-            // dispatch, peak is 1.
-            // v0.3.1 will report the
-            // real peak.
-            peak_concurrency: 1,
+            // The real high-water mark of live capacity
+            // over the batch: 0 when every worker was
+            // already dead, up to `workers.len()`.
+            peak_concurrency: peak.load(Ordering::Acquire),
         };
         (outcomes, stats)
-    }
-
-    /// Dispatch one plan to the next
-    /// idle worker. Called under
-    /// `dispatch_lock`. Round-robin
-    /// cursor; a worker that returns
-    /// an `Err` is marked `Dead` so
-    /// the next dispatch skips it.
-    /// Returns
-    /// `PoolOutcome::Err(BackendError::Spawn)`
-    /// if every worker is dead — the
-    /// caller should call
-    /// `replace_dead_workers` and
-    /// retry.
-    fn dispatch_one_locked(&self, plan: &RuntimePlan) -> PoolOutcome {
-        let n = self.workers.len();
-        let start = self.cursor.fetch_add(1, Ordering::Relaxed) % n;
-        for i in 0..n {
-            let idx = (start + i) % n;
-            // Skip dead workers.
-            let is_dead = {
-                let s = self.workers[idx]
-                    .state
-                    .lock()
-                    .expect("worker state poisoned");
-                matches!(*s, WorkerState::Dead(_))
-            };
-            if is_dead {
-                continue;
-            }
-            // Mark busy for the duration of
-            // `run_plan`. (We're under the
-            // outer lock so a parallel
-            // dispatch isn't racing us.)
-            {
-                let mut s = self.workers[idx]
-                    .state
-                    .lock()
-                    .expect("worker state poisoned");
-                *s = WorkerState::Busy;
-            }
-            // Run the plan.
-            let outcome = self.workers[idx].backend.run_plan(&self.cfg, plan);
-            // Update state + counters.
-            match &outcome {
-                Ok(v) => {
-                    let mut s = self.workers[idx]
-                        .state
-                        .lock()
-                        .expect("worker state poisoned");
-                    *s = WorkerState::Idle;
-                    // Bump the per-worker
-                    // counter so tests can
-                    // assert on it.
-                    self.workers[idx]
-                        .plans_completed
-                        .fetch_add(1, Ordering::Relaxed);
-                    return PoolOutcome::Ok(v.clone());
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    let mut s = self.workers[idx]
-                        .state
-                        .lock()
-                        .expect("worker state poisoned");
-                    *s = WorkerState::Dead(msg);
-                    // Decrement the alive
-                    // count (best-effort: a
-                    // parallel observer
-                    // might race, but the
-                    // operator-visible
-                    // count is approximate
-                    // by design).
-                    self.alive_count.fetch_sub(1, Ordering::Relaxed);
-                    return PoolOutcome::Err(e.clone());
-                }
-            }
-        }
-        // No live worker found.
-        PoolOutcome::Err(BackendError::Spawn(
-            "WorkerPool: no live worker available (call replace_dead_workers)".into(),
-        ))
     }
 
     /// Shut down all workers.
@@ -1443,5 +1443,141 @@ mod tests {
         assert_eq!(stats.plans_err, 0);
         // No run was issued.
         assert_eq!(runs.load(Ordering::SeqCst), 0);
+    }
+
+    /// A backend that sleeps for `delay` on every
+    /// `run_plan`, so the pool's real dispatch
+    /// concurrency is observable in `PoolStats`.
+    struct SlowBackend {
+        delay: Duration,
+    }
+
+    impl RuntimeBackend for SlowBackend {
+        fn kind(&self) -> BackendKind {
+            BackendKind::Firecracker
+        }
+        fn check_available(&self, _cfg: &RuntimeConfig) -> Result<(), BackendError> {
+            Ok(())
+        }
+        fn run(
+            &self,
+            _cfg: &RuntimeConfig,
+            _program: &str,
+            _args: &[&str],
+        ) -> Result<RunOutcome, BackendError> {
+            Ok(RunOutcome {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                duration_ms: 0,
+                hit_resource_cap: false,
+            })
+        }
+        fn run_plan(
+            &self,
+            _cfg: &RuntimeConfig,
+            plan: &RuntimePlan,
+        ) -> Result<Vec<RunOutcome>, BackendError> {
+            std::thread::sleep(self.delay);
+            Ok((0..plan.commands.len())
+                .map(|_| RunOutcome {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    duration_ms: 0,
+                    hit_resource_cap: false,
+                })
+                .collect())
+        }
+    }
+
+    impl ReusableBackend for SlowBackend {}
+
+    #[test]
+    fn worker_pool_reports_real_peak_concurrency() {
+        // v0.3.1 contract: the per-worker threads run
+        // plans concurrently, so a batch wider than the
+        // pool reports a real `peak_concurrency` above 1
+        // (up to the worker count) instead of the v0.3
+        // constant 1.
+        let delay = Duration::from_millis(40);
+        let f = move |_id: usize| -> Box<dyn ReusableBackend> {
+            Box::new(SlowBackend { delay })
+        };
+        let pool = WorkerPool::new(f, 4, RuntimeConfig::default()).expect("new");
+        let plans: Vec<RuntimePlan> = (0..8).map(|i| emit_plan(i as u64 + 1)).collect();
+        let (outcomes, stats) = pool.run_plans_concurrent(&plans);
+        assert_eq!(outcomes.len(), 8);
+        assert_eq!(stats.plans_ok, 8);
+        assert!(
+            stats.peak_concurrency > 1,
+            "expected real dispatch concurrency, got peak {}",
+            stats.peak_concurrency
+        );
+        assert!(
+            stats.peak_concurrency <= 4,
+            "peak {} exceeded the worker count",
+            stats.peak_concurrency
+        );
+    }
+
+    #[test]
+    fn worker_pool_parallel_batch_is_faster_than_sequential() {
+        // Wall-clock evidence for the concurrency: 4
+        // workers × 40 ms with 8 plans should finish well
+        // under the 8 × 40 ms a serial dispatch would
+        // take.
+        let delay = Duration::from_millis(40);
+        let f = move |_id: usize| -> Box<dyn ReusableBackend> {
+            Box::new(SlowBackend { delay })
+        };
+        let pool = WorkerPool::new(f, 4, RuntimeConfig::default()).expect("new");
+        let plans: Vec<RuntimePlan> = (0..8).map(|i| emit_plan(i as u64 + 1)).collect();
+        let start = Instant::now();
+        let (outcomes, _stats) = pool.run_plans_concurrent(&plans);
+        let elapsed = start.elapsed();
+        assert_eq!(outcomes.len(), 8);
+        // Serial would be ~320 ms; 4-way parallel ~80 ms.
+        // 200 ms is a generous ceiling that still fails if
+        // dispatch is serialised.
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "batch took {elapsed:?}; dispatch looks serialised"
+        );
+    }
+
+    #[test]
+    fn worker_pool_reports_spawn_error_when_all_workers_dead() {
+        // v0.3 contract preserved: with no live worker,
+        // every plan reports a `Spawn` error (so the
+        // operator learns to call `replace_dead_workers`)
+        // and no capacity was ever claimed.
+        let fail_after = Arc::new(AtomicUsize::new(1));
+        let f = move |_id: usize| -> Box<dyn ReusableBackend> {
+            Box::new(WorkerLifecycleBackend {
+                id: 0,
+                prepares: Arc::new(AtomicUsize::new(0)),
+                shutdowns: Arc::new(AtomicUsize::new(0)),
+                runs: Arc::new(AtomicUsize::new(0)),
+                fail_after: fail_after.clone(),
+            })
+        };
+        let pool = WorkerPool::new(f, 2, RuntimeConfig::default()).expect("new");
+        // Each worker succeeds once then fails; keep
+        // dispatching until the pool is drained.
+        for _ in 0..8 {
+            if pool.workers_alive() == 0 {
+                break;
+            }
+            let plans: Vec<RuntimePlan> = (0..2).map(|i| emit_plan(i as u64 + 1)).collect();
+            let _ = pool.run_plans_concurrent(&plans);
+        }
+        assert_eq!(pool.workers_alive(), 0, "pool should be drained");
+        let plans: Vec<RuntimePlan> = (0..3).map(|i| emit_plan(i as u64 + 1)).collect();
+        let (outcomes, stats) = pool.run_plans_concurrent(&plans);
+        assert_eq!(outcomes.len(), 3);
+        assert_eq!(stats.plans_err, 3);
+        assert_eq!(stats.peak_concurrency, 0);
+        assert!(outcomes.iter().all(|o| o.is_err()));
     }
 }
