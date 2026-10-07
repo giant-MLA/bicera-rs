@@ -207,7 +207,7 @@ flowchart TB
     subgraph EXECUTION["<b>Execution</b> (Chapter 4 — symbolic → real)"]
         direction TB
         TOOLGEN["<b>bicera-toolgen</b><br/>classify::is_defensive (gate),<br/>ToolTemplate (Yara / Sigma / Sysmon / bash),<br/>ToolEmitter, ToolArtifact,<br/>Manifest index"]
-        RUNTIME["<b>bicera-runtime</b><br/>RuntimeConfig (safety floor),<br/><b>shell::is_safe_to_run</b> (gate),<br/><b>shell::Command</b> per Trait,<br/>RuntimeEmitter → *.sh + manifest.json,<br/><b>FirecrackerBackend</b> (sole backend,<br/>9p IPC, SHA-256-verified assets,<br/>Linux + x86_64 only),<br/><b>· run_plan (one boot, N commands)</b>,<br/>detect_backend(), NoopBackend fallback"]
+        RUNTIME["<b>bicera-runtime</b><br/>RuntimeConfig (safety floor),<br/><b>shell::is_safe_to_run</b> (gate),<br/><b>shell::Command</b> per Trait,<br/>RuntimeEmitter → *.sh + manifest.json,<br/><b>FirecrackerBackend</b> (sole backend,<br/>9p IPC, SHA-256-verified assets,<br/>Linux + x86_64 only),<br/><b>· run_plan (one boot, N commands)</b>,<br/>detect_backend()"]
     end
 
     %% ============================================================

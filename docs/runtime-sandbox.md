@@ -54,8 +54,8 @@ implementation is in `crates/bicera-runtime/`.
 >   (Phase 3.3+). `FirecrackerBackend::run_plan()` is
 >   the v0.2 fast path; the default impl iterates
 >   `run × N` for backends that haven't shipped
->   `run_plan` yet (the only test-time case is
->   `NoopBackend`).
+>   `run_plan` yet (`FirecrackerBackend` is the
+>   only implementor today).
 > * Per-step execution in the swarm match loop is
 >   live (Phase 3.6+ shipped). The swarm carries
 >   `runtime: RuntimeConfig` and a `backend:
@@ -165,16 +165,15 @@ but each override is logged to the audit trail.
 ## Public API
 
 ```rust
-use bicera_runtime::{RuntimeConfig, BackendKind, NoopBackend, RuntimeBackend};
+use bicera_runtime::{detect_backend, RuntimeConfig, RuntimeBackend};
 
 let cfg = RuntimeConfig::default();
 assert!(cfg.meets_safety_floor());
 
-// Auto-detect the best available backend.
-let backend: Box<dyn RuntimeBackend> = match detect_backend() {
-    Some(b) => b,
-    None => Box::new(NoopBackend),
-};
+// Resolve the runtime backend. Firecracker is the only
+// one; `detect_backend` returns `Err` when the binary
+// isn't on `$PATH`.
+let backend: Box<dyn RuntimeBackend> = detect_backend()?;
 
 // Run a command in the sandbox. (Phase 3.2+; v0
 // returns `BackendError::NotImplemented` for any
@@ -235,33 +234,33 @@ distribution channel of choice.
 * `meets_safety_floor()` gate.
 * No actual sandbox integration.
 
-### Phase 3.2 — trait → shell + gVisor probe ✅
+### Phase 3.2 — trait → shell + backend probe ✅
 
 * Trait → shell registry (`shell::Command` +
   `is_safe_to_run` gate + per-variant mappings
   for all 15 `Trait` variants).
 * `RuntimeEmitter` (`emit` + `write_scripts`).
-* Three concrete backends with `check_available`
-  probes; gVisor (`runsc`) is real, Firecracker /
-  containerd are stubs per user direction.
-* `detect_backend()` walks PATH in preference
-  order.
+* Backend `check_available` probes. This phase
+  originally probed three backends (gVisor `runsc`
+  was the first real one; Firecracker / containerd
+  were stubs); the runtime is now Firecracker-only.
+* `detect_backend()` probes for the Firecracker
+  binary.
 * Host-side wiring: `SwarmConfig::runtime`,
   `bicera runtime {config,check,emit}`,
   `/api/runtime/status`.
 
-### Phase 3.3 — Firecracker `run()` + WSL2 bridge 🔄
+### Phase 3.3 — Firecracker `run()` ✅
 
-* `firecracker.rs` (`#[cfg(target_os = "linux")]`):
-  full `RuntimeBackend::run()` implementation —
-  PUT machine-config + boot-source + drive + 9p
-  fs to the API socket, issue `InstanceStart`,
-  capture stdout/stderr/exit_code from the share,
-  write a JSON audit line.
-* `wsl_bridge.rs` (`#[cfg(target_os = "windows")]`):
-  `WslBridge` shells to WSL2 to host the
-  Firecracker invocation; the Windows binary
-  becomes a transparent shim.
+* `firecracker.rs` (`#[cfg(all(target_os = "linux",
+  target_arch = "x86_64"))]`): full
+  `RuntimeBackend::run()` implementation — PUT
+  machine-config + boot-source + drive + 9p fs to
+  the API socket, issue `InstanceStart`, capture
+  stdout/stderr/exit_code from the share, write a
+  JSON audit line.
+* The Windows `wsl_bridge.rs` shim from this phase
+  was **removed** in the Linux-only consolidation.
 * Hand-rolled HTTP/1.1 PUT over
   `std::os::unix::net::UnixStream` (no new HTTP
   dep).
@@ -476,150 +475,65 @@ bounded by `cfg.max_concurrent`.
 
 ## v0.2.1 — Host detection + concurrent WslBridge (Chapter 8)
 
+> **Status (v0.5.1).** The Windows/WSL2 `WslBridge`, its
+> concurrent-dispatch path, its Windows-side JSONL audit
+> log, and the `--wsl-*` CLI flags were removed in the
+> Linux-only consolidation. Only the host probe survives.
+> This section is kept as the historical design record;
+> where it describes Windows-side behaviour, read it as
+> history.
+
 v0.2 lifted the Linux-side pool to bounded
-concurrency. v0.2.1 lifts the **Windows** side
-two ways: (1) the runtime probes the host on
-startup and exposes a typed `HostInfo` so the
-operator can see what would run, and (2) the
-`WslBridge` (the Windows-side shim that drives
-WSL2) gets its own concurrent-dispatch path with
-bounded `wsl.exe` fan-out, a per-call peak
-counter, and a JSONL audit log on the Windows
-side that the server drains into the existing
-`audit_log` Postgres table.
+concurrency. v0.2.1 added a cross-platform host probe
+and a Windows-side `WslBridge` with its own
+concurrent-dispatch path.
 
 ### The probe
 
 `bicera-runtime::host::detect_host()` runs once at
-server startup and returns a `HostInfo` with the
-cross-platform snapshot:
+server startup and returns a `HostInfo` with the host
+snapshot:
 
 | Field | Meaning |
 | --- | --- |
 | `kind` | `NativeLinux` / `Wsl2` / `NoVirtWindows` |
 | `kvm` | `Available` / `Missing` / `NotOpenable` (Linux only) |
 | `ncpu`, `mem_mib` | online CPUs and total RAM |
-| `suggested_backend` | `Gvisor` / `Firecracker` / `Containerd` / `WslBridge` |
+| `suggested_backend` | the recommended backend (only `Firecracker`) |
 | `suggested_reason` | one-line human explanation |
-| `wsl_available`, `wsl_default_distro` | Windows-side WSL2 detection (registry probe) |
-| `proc_version`, `in_container` | Linux-side probes (DrvFs `/proc/version`, `/.dockerenv`) |
+| `proc_version`, `in_container` | Linux-side probes (`/proc/version`, `/.dockerenv`) |
 
-The suggestion logic (`suggest_backend`) picks:
+`HostKind` still includes `Wsl2` (detected from
+`/proc/version`) so the UI can label the host
+truthfully, but there is no Windows-side backend left
+to suggest — `HostBackend` has a single variant
+(`Firecracker`), and `suggest_backend` returns it for
+native Linux and WSL2 alike.
 
-* **`Firecracker`** — native Linux + KVM available
-* **`Gvisor`** — native Linux without KVM (the safe fallback when nested virt isn't there)
-* **`Gvisor`** — WSL2 even with KVM, because the Hyper-V VSP has Firecracker caveats that aren't worth the operational risk in dev
-* **`WslBridge`** — Windows without any Linux runtime, when WSL2 is installed
+### Removed in v0.5.1
 
-### The bridge
+The v0.2.1 Windows layer was removed in the Linux-only
+consolidation, together with gVisor and containerd:
 
-The `WslBridge`'s v0.2.1 layer adds:
+* `WslBridge` — `with_max_concurrent(n)`,
+  `peak_concurrency()`, the four-step `project_path()`
+  resolution, and the `run_plan` concurrent override.
+* The per-`Command` `wsl-bridge-audit.jsonl` log and
+  the `take_audit_records()` drain that fed
+  `bicera_storage::AuditEntry`. With the bridge gone,
+  nothing wires per-Command audit records into the
+  `audit_log` Postgres table any more; the Firecracker
+  backend still writes its own JSON audit log to
+  `cfg.audit_log_dir`.
+* The `bicera serve --wsl-project-path /
+  --wsl-max-concurrent` flags and the
+  `BICERA_WSL_PROJECT_PATH` / `BICERA_WSL_MAX_CONCURRENT`
+  env vars.
+* The `concurrent_wsl_bridge` /
+  `wsl_max_concurrent` fields on `/api/host/status`.
 
-* **`with_max_concurrent(n)`** — the per-`run_plan` fan-out cap. Mirrors the v0.2 pool's `max_concurrent` knob so the per-plan and per-round concurrency budgets are consistent.
-* **`peak_concurrency()`** — `AtomicUsize` + CAS loop; surfaces the bridge's observed in-flight `wsl.exe` count for the `/api/host/status` panel.
-* **`project_path()` resolution** — the four-step cascade the bridge uses to find the WSL2-side `cd` target:
-  1. Explicit pin (`with_project_wsl_path`)
-  2. `BICERA_WSL_PROJECT_PATH` env var
-  3. `wsl.exe wslpath -a <cwd>` (the canonical way to bridge a Windows path to its WSL2 VFS path)
-  4. cwd verbatim (last resort — only works if the project is already on the WSL2 VFS)
-* **`run_plan` override** — sequential fast path (max == 1 || n == 1), `std::thread::scope` concurrent path (max > 1), first-error-wins, per-`Command` audit log entry. Each worker atomically pulls a command index, runs it, writes its audit entry, and returns the outcome to a `Vec<Mutex<Option<RunOutcome>>>` slot that the dispatcher assembles in input order.
-
-### The audit log
-
-The bridge writes a JSONL line per `Command` to
-`cfg.audit_log_dir/wsl-bridge-audit.jsonl` (Windows
-side, append-only). The shape is:
-
-```json
-{"schema_version": 1, "kind": "wsl_bridge_run",
- "timestamp": "2026-06-15T12:34:56Z",
- "genome_id": 42, "command_index": 0,
- "program": "echo", "args": ["hi"],
- "ok": true, "error": null, "exit_code": 0,
- "duration_ms": 5, "stdout": "hi\n", "stderr": ""}
-```
-
-In v0.2.1 the bridge also buffers each `WslAuditRecord`
-in a `Mutex<Vec<WslAuditRecord>>` (cap 10_000, drops
-oldest on overflow). The server's per-round callback
-drains the buffer via `RuntimeBackend::take_audit_records()`
-on the `Box<dyn RuntimeBackend>` trait object (no downcast
-needed — the trait's default impl is a no-op, only the
-WslBridge overrides), converts each record to a
-`bicera_storage::AuditEntry`, and bulk-inserts into the
-`audit_log` Postgres table. The conversion is mechanical:
-the WslBridge's shape is a subset of the v0.1 `RunAuditEntry`
-the storage layer's `AuditEntry` mirrors. The three fields
-the WslBridge doesn't have (kernel/rootfs SHA-256,
-`firecracker_pid`) map to `None`.
-
-The drain is best-effort: a Postgres insert failure
-logs a warning and doesn't fail the round (matches
-the v0.1 contract on `PostgresAuditLog::insert`).
-
-### The endpoint
-
-```text
-GET /api/host/status
-```
-
-Returns the full `HostInfo`, the runtime's
-auto-detected backend (one of `gvisor` /
-`firecracker` / `containerd`), a
-`concurrent_wsl_bridge: bool` flag (true iff
-Windows + WSL installed — the v0.2.1 layer is
-the active dispatch), and the operator-configured
-`wsl_max_concurrent: Option<usize>` (so the UI can
-show the configured value or fall back to the
-bridge's own default of 4).
-
-### The CLI flag
-
-The server's binary and the `bicera serve`
-subcommand both accept:
-
-* `--wsl-project-path <WSL2 path>` (env `BICERA_WSL_PROJECT_PATH`)
-* `--wsl-max-concurrent <N>` (env `BICERA_WSL_MAX_CONCURRENT`)
-
-The server reads both, sets the matching env vars
-on its own process before `detect_backend()`
-constructs the bridge, and stores the values on
-`AppState` so `/api/host/status` can surface them.
-The full operator workflow is:
-
-```bash
-BICERA_WSL_PROJECT_PATH=/home/makubi/projects/bicera-rs \
-    bicera serve --bind :18080 --wsl-max-concurrent 8
-```
-
-or, equivalently:
-
-```bash
-bicera serve --bind :18080 \
-    --wsl-project-path /home/makubi/projects/bicera-rs \
-    --wsl-max-concurrent 8
-```
-
-### What v0.2.1 is *not*
-
-The per-Command audit log → Postgres wiring is
-write-through only. Read-through (e.g. an
-"audit log viewer" UI on top of `audit_log`) is
-out of scope. Batched bulk-insert (sending
-records in groups of N to amortise the per-call
-overhead) is also future work; v0.2.1 inserts
-one record at a time per round, which is fine
-for the typical 1-attacker × 1-defender match
-loop but doesn't scale to a 100 × 100 × 30
-swarm's worth of audit rows without bulk-insert.
-The bridge's `audit_buffer_cap` (10_000) is the
-back-pressure valve: when the swarm outpaces the
-drain, the oldest entries are dropped (with a
-`tracing::warn!`).
-
-Real VM reuse (per-worker VM pool) is the v0.3
-work; v0.2.1 only solves the dispatch concurrency,
-not the VM boot concurrency.
+The host probe's `wsl.exe` status read also went away;
+`HostInfo` no longer carries a Windows-side WSL probe.
 
 ## v0.4 — Concurrent microVM boots (Chapter 10)
 
@@ -672,11 +586,14 @@ struct with two fields:
 implementation iterates `run_plan` × N in
 input order. This is the v0.2-era contract
 preserved for backends that haven't
-overridden — NoopBackend, gVisor, containerd
-in the v0.4 line. They run sequentially with
-`peak_concurrency = 1`. v0.4.1 lifts gVisor
-and containerd into the parallel path too
-(see [[bicera-runtime-pooling]]).
+overridden `run_plans_parallel`; it reports
+`peak_concurrency = 1` for a non-empty batch.
+In the v0.4 line the non-Firecracker backends
+(gVisor, containerd) carried their own
+overrides; those backends were removed in
+v0.5.1, so today only `FirecrackerBackend`
+overrides the method (see
+[[bicera-runtime-pooling]]).
 
 **Why a trait method, not just a
 `RuntimePool` change.** Backends know their
@@ -816,36 +733,20 @@ concurrent boots of fresh microVMs, v0.3
 reuses each microVM, v0.4+v0.3 is the
 production deployment.
 
-**gVisor and containerd override
-`run_plans_parallel`.** The v0.4.1 line
-lifts both backends into the parallel
-path. Each override uses the shared
+**The v0.4.1 backend overrides are gone.** The
+v0.4.1 line lifted gVisor and containerd into
+the parallel path too, each using the shared
 `run_plans_parallel_fanout` helper in
-`backend.rs` (the boot-semaphore +
-CAS-loop pattern lives in one place; each
-backend's override is the empty /
-safety-floor / network-policy short-
-circuits + the call to the helper with a
-closure that calls `self.run_plan`). The
-Linux-only test suite (3 contract tests
-per backend) covers the empty batch, the
-safety-floor rejection, and the
-network-policy rejection. A mixed-backend
-round where gVisor or containerd is the
-active backend now runs in parallel, with
-`peak_concurrency` capped at
-`cfg.max_concurrent`.
-
-**`WslBridge` is unchanged.** The Windows
-bridge has its own `run_plan` (not a trait
-impl, a custom method on the struct). The
-v0.2.1 layer's concurrent dispatch covers
-the Windows path; v0.4 lifts the Linux
-path. v0.4.1's peak-concurrency thread is
-about the `RunPlansOutcome` return type on
-the trait, which `WslBridge` doesn't
-override (it stays on the sequential
-default).
+`backend.rs` (the boot-semaphore + CAS-loop
+pattern lived in one place; each override was
+the empty / safety-floor / network-policy
+short-circuits plus a call to the helper with a
+closure that calls `self.run_plan`). All three
+backends — gVisor, containerd, and the Windows
+`WslBridge` — were removed in the Linux-only
+consolidation, so `FirecrackerBackend` is the
+only `run_plans_parallel` override today and
+the shared helper is now unused dead code.
 
 ### `peak_concurrency` semantics (v0.4.1)
 
@@ -866,11 +767,13 @@ gone. The contract:
   reported peak is `3` (the cap is
   `.min(n)`).
 * **Backends on the sequential default
-  (gVisor, containerd, NoopBackend):**
-  `peak_concurrency` is `1` for non-empty
-  batches, `0` for empty ones. The default
-  impl reports the sequential peak; the
-  metric is honest.
+  (any backend that doesn't override
+  `run_plans_parallel`):** `peak_concurrency`
+  is `1` for non-empty batches, `0` for
+  empty ones. The default impl reports the
+  sequential peak; the metric is honest.
+  After v0.5.1 only `FirecrackerBackend`
+  overrides it.
 * **Backends that error before any VM
   boots (Firecracker's safety-floor or
   network-policy short-circuits):**
@@ -1075,24 +978,25 @@ falls back to the one-shot path.
   cost (amortised). The current
   `RuntimePool` uses v0.4 only; the
   `WorkerPool` (v0.3) is the v0.5 entry
-  point. v0.5.1 (a future work) will
-  let the runtime compose both: a
-  `WorkerPool` of N long-lived VMs, each
-  with a `run_plans_parallel` fan-out.
+  point. Composing both — a `WorkerPool`
+  of N long-lived VMs, each with a
+  `run_plans_parallel` fan-out — is the
+  intended production shape but is still
+  open work.
 * **Not a `ReusableBackend` impl for
-  gVisor / containerd / WslBridge.**
-  Only `FirecrackerBackend` implements
-  it (Linux + x86_64 only; the trait's
-  default `prepare` / `shutdown` /
-  `is_alive` are no-op + `true` for the
-  other backends). v0.5.1 will lift
-  gVisor and containerd.
-* **Not a `ReusableBackend` impl for
-  gVisor / containerd in the runtime
-  fan-out.** The v0.4.1 fan-out helper
-  (`run_plans_parallel_fanout`) is the
-  runtime's path. The `WorkerPool` is the
-  v0.5 path. The two are independent.
+  other backends.** Only `FirecrackerBackend`
+  implements it (the trait's default
+  `prepare` / `shutdown` / `is_alive` are
+  no-op + `true`). gVisor, containerd, and
+  the Windows `WslBridge` — the only other
+  candidates — were removed in v0.5.1, so
+  `FirecrackerBackend` is the sole
+  implementor.
+* **Not a `ReusableBackend` impl in the
+  runtime fan-out.** The v0.4.1 fan-out
+  helper (`run_plans_parallel_fanout`) is
+  the runtime's path. The `WorkerPool` is
+  the v0.5 path. The two are independent.
 
 ### What v0.5 enables
 

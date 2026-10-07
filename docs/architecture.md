@@ -215,8 +215,8 @@ Honest scope notes:
   N commands via `run_plan`) on Firecracker. The
   Firecracker `run_plan` is the v0.2 fast path; the
   default trait impl iterates `run × N` for backends
-  that haven't shipped `run_plan` yet (the only
-  test-time case is `NoopBackend`).
+  that haven't shipped `run_plan` yet (only
+  `FirecrackerBackend` ships it today).
 * v0.1 of `bicera-storage` is opt-in write-through;
   the in-memory mirror is the default. v0.2 drops the
   in-memory mirror and adds read-through caching,
@@ -1092,8 +1092,9 @@ consolidation.
   `Json`.
 
 **Backends (Phase 3.2 probes; Phase 3.3 Firecracker run)**
-* `backend::BackendKind` — `Gvisor`, `Firecracker`,
-  `Containerd` (in preference order), with
+* `backend::BackendKind` — a single variant,
+  `Firecracker` (the Linux-only consolidation
+  removed `Gvisor` and `Containerd`), with
   `binary_name()` (the on-`$PATH` binary) and
   `name()` (the human-readable name).
 * `backend::RuntimeBackend` — the trait every
@@ -1118,19 +1119,13 @@ consolidation.
   (`#[cfg(all(target_os = "linux",
   target_arch = "x86_64"))]`); the struct is
   here. Windows is not supported.
-* `backend::NoopBackend` — the test stub and
-  the fallback in `detect_backend()`. Always
-  passes `check_available`; `run()` returns
-  `NotImplemented`. Its `kind()` is
-  `BackendKind::Firecracker` (the only real
-  backend variant; the enum stays single-
-  variant after the Linux-only consolidation).
-* `backend::detect_backend() -> Box<dyn
-  RuntimeBackend>` — returns a `FirecrackerBackend`
-  when `firecracker` is on `$PATH` (or an
-  explicit-path override resolves), otherwise a
-  `NoopBackend`. There is no preference walk and
-  no Windows override.
+* `backend::detect_backend() -> Result<Box<dyn
+  RuntimeBackend>, BackendError>` — returns a
+  `FirecrackerBackend` when `firecracker` is on
+  `$PATH` (or an explicit-path override resolves);
+  otherwise a `NotInstalled` error. There is no
+  preference walk, no `NoopBackend` fallback (it
+  was removed in v0.5.1), and no Windows override.
 
 **Phase 3.3 — real execution: `firecracker.rs`**
 * `firecracker::FirecrackerAssets` — the kernel +

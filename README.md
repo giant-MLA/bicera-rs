@@ -146,7 +146,7 @@ per-command audit trail from the real sandbox.
 | `bicera-auditor` | Structured fuzzing set, JSON+Markdown audit reports, **confidence buckets** (High / Borderline / Low) when a calibrator is wired up, closed-loop opt-in |
 | `bicera-integrity` | Tournament integrity monitor: **reward-hack** + **entropy-collapse** live canaries, **runtime-outcome** agreement signal, **model-drift** post-hoc probe; flag-only by default |
 | `bicera-toolgen` | Real tool emission: defender genomes → YARA / Sigma / Sysmon / bash artifacts; `classify::is_defensive` gate |
-| `bicera-runtime` | **Linux + x86_64 only.** Firecracker execution sandbox: config, threat model, `is_safe_to_run` gate, trait → shell registry, `RuntimeEmitter`, `FirecrackerBackend` (sole backend: microVM via the Firecracker API-socket protocol + 9p IPC, SHA-256-verified assets, JSON audit log, `run_plan` one-boot N-commands, v0.5 `VmSession` reuse, v0.4 `run_plans_parallel` boot-semaphore), `ReusableBackend` + `WorkerPool` (N long-lived VMs), `host::detect_host()` probe, `detect_backend()`, `NoopBackend` fallback. **No gVisor / containerd / WSL bridge.** |
+| `bicera-runtime` | **Linux + x86_64 only.** Firecracker execution sandbox: config, threat model, `is_safe_to_run` gate, trait → shell registry, `RuntimeEmitter`, `FirecrackerBackend` (sole backend: microVM via the Firecracker API-socket protocol + 9p IPC, SHA-256-verified assets, JSON audit log, `run_plan` one-boot N-commands, v0.5 `VmSession` reuse, v0.4 `run_plans_parallel` boot-semaphore), `ReusableBackend` + `WorkerPool` (N long-lived VMs), `host::detect_host()` probe, `detect_backend()`. **No gVisor / containerd / WSL bridge.** |
 | `bicera-cve-feeds` | CISA KEV + NVD per-CVE parsers; **MITRE ATT&CK STIX 2.x** bundle download (`ureq 2.10`), parse, and `diff_mitre`; **10-entry hand-curated top-table**; keyword-mapping fallback; idempotent refresh; CLI: `bicera cve-feeds {list,stats,refresh,mitre {refresh,diff}}` |
 | `bicera-datasets` | Bundled MITRE ATT&CK + D3FEND technique fingerprints |
 | `bicera-rl` | PPO trainer, envs, policy net, checkpoint save/load |
@@ -200,8 +200,9 @@ per-command audit trail from the real sandbox.
   the `PoolOutcome` accessors. The runtime crate
   test count is **73** (was 62). v0.2.1 adds
   another **28** tests (host probe + bridge env
-  reads + audit buffer cap + `take_audit_records`
-  drain + RoundSummary + CLI/server clap parse);
+  reads + audit buffer cap + audit-record drain +
+  RoundSummary + CLI/server clap parse; the
+  bridge-specific ones were removed in v0.5.1);
   the runtime crate test count is **101** (was
   73). v0.3 adds another **8** tests
   (`ReusableBackend` defaults + lifecycle
@@ -237,65 +238,32 @@ per-command audit trail from the real sandbox.
   (`bicera-runtime::host::detect_host()`) returns a
   typed `HostInfo` with `kind`
   (`NativeLinux` / `Wsl2` / `NoVirtWindows`), KVM
-  state, CPU/RAM counts, a
-  `suggested_backend + reason`, and a
-  Windows-side WSL2 availability probe (registry
-  read). The suggestion picks Firecracker on
-  native Linux + KVM, gVisor on native Linux
-  without KVM, gVisor on WSL2 even with KVM
-  (Hyper-V VSP caveats), and the WslBridge on
-  Windows.
-* ✅ **Concurrent WslBridge** (Windows side):
-  the v0.2.1 layer adds `with_max_concurrent(n)`,
-  `peak_concurrency()` (AtomicUsize + CAS loop),
-  a `project_path()` four-step resolution
-  (explicit pin → `BICERA_WSL_PROJECT_PATH` env
-  var → `wsl.exe wslpath -a` → cwd verbatim), and
-  a `run_plan` override with a sequential fast
-  path and a `std::thread::scope` concurrent
-  path. Per-`Command` JSONL audit on the Windows
-  side (`wsl-bridge-audit.jsonl`, append-only).
-* ✅ **Per-Command audit → Postgres** (v0.2.1):
-  the WslBridge buffers each `WslAuditRecord` in
-  memory (cap 10_000, drops oldest on overflow)
-  and exposes them via the new
-  `RuntimeBackend::take_audit_records` trait
-  method. The server's per-round callback
-  drains the buffer, converts each record to a
-  `bicera_storage::AuditEntry`, and bulk-inserts
-  into the `audit_log` Postgres table. The
-  conversion is best-effort and doesn't fail the
-  round on insert errors (matches the v0.1
-  contract on `PostgresAuditLog::insert`).
-* ✅ **CLI flags** (`bicera serve --wsl-project-path
-  <path> --wsl-max-concurrent <N>`): both flags
-  are forwarded to the spawned `bicera-server`
-  child and have `BICERA_WSL_PROJECT_PATH` /
-  `BICERA_WSL_MAX_CONCURRENT` env-var fallbacks
-  via clap's `env =` attribute. The server
-  injects the env vars on its own process
-  before `detect_backend()` constructs the
-  bridge; the values are stored on `AppState`
-  and surfaced via `/api/host/status`.
+  state, CPU/RAM counts, and a
+  `suggested_backend + reason`. `HostKind` still
+  reports `Wsl2` truthfully, but `HostBackend` has a
+  single variant (`Firecracker`) — the suggestion is
+  Firecracker on native Linux and WSL2 alike.
 * ✅ **Host endpoint** (`GET /api/host/status`):
   the Yew UI's **Runtime** view gained a
   "Host (v0.2.1)" panel — kind badge, online
-  CPUs, total RAM, KVM state, wsl.exe status,
-  in-container flag, auto-detected backend,
-  suggested backend + reason, v0.2.1 bridge
-  flag, and the operator-configured
-  `wsl_max_concurrent`.
-* **v0.2.1 caveat:** the audit log → Postgres
-  path is write-through only (no read-through
-  UI; no batched bulk-insert — one
-  `PostgresAuditLog::insert` per record per
-  round). For the 1×1×N small loops the tests
-  exercise, this is fine; for a 100×100×30
-  swarm, the per-record inserts dominate. The
-  bridge's `audit_buffer_cap` (10_000) is the
-  back-pressure valve: when the swarm outpaces
-  the drain, the oldest entries are dropped
-  with a `tracing::warn!`.
+  CPUs, total RAM, KVM state, in-container flag,
+  auto-detected backend, and suggested backend +
+  reason.
+* **Removed in v0.5.1:** the Windows-side
+  `WslBridge` (`with_max_concurrent(n)` /
+  `peak_concurrency()` / the four-step
+  `project_path()` resolution / the `run_plan`
+  concurrent override), the per-`Command`
+  `wsl-bridge-audit.jsonl` log and its
+  `take_audit_records` drain into the `audit_log`
+  Postgres table, the `bicera serve
+  --wsl-project-path / --wsl-max-concurrent` flags,
+  and the `wsl_max_concurrent` /
+  `concurrent_wsl_bridge` fields on
+  `/api/host/status`. With the bridge gone, nothing
+  wires per-`Command` audit records into Postgres any
+  more; the Firecracker backend writes its own JSON
+  audit log under `cfg.audit_log_dir`.
 
 ## Project status (Chapter 9 — "v0.3 per-worker VM pool")
 
@@ -307,9 +275,10 @@ per-command audit trail from the real sandbox.
   ping) — on top of `RuntimeBackend`.
   Default impls are no-op / `true`
   so backends that don't have a
-  meaningful `prepare` step
-  (WslBridge: WSL2 already has the
-  distro running) opt out cleanly.
+  meaningful `prepare` step opt out
+  cleanly. `FirecrackerBackend` is the
+  only implementor today (v0.5.1 removed
+  the others).
   v0.3 re-export: `bicera_runtime::ReusableBackend`.
 * ✅ **`WorkerPool` type**
   (`bicera-runtime::pool::WorkerPool`)
@@ -338,13 +307,11 @@ per-command audit trail from the real sandbox.
   floor rejects `0` at startup.
 * ✅ **CLI flag** (`--worker-pool-size <N>`,
   env `BICERA_WORKER_POOL_SIZE`):
-  same pattern as the v0.2.1
-  WSL flags — clap `env =` fallback,
-  the server injects the env var
-  on its own process before the
-  swarm coordinator constructs the
-  pool, the value is stored on
-  `AppState`.
+  clap `env =` fallback; the server
+  injects the env var on its own
+  process before the swarm coordinator
+  constructs the pool, and the value is
+  stored on `AppState`.
 * **v0.3 caveat:** the dispatch is
   serialised under the outer
   `dispatch_lock` in v0.3, so the
@@ -356,18 +323,12 @@ per-command audit trail from the real sandbox.
   *real* VM-boot concurrency is
   pending v0.3.1 (per-worker
   locks + a work-stealing channel).
-  The Linux backends
-  (`FirecrackerBackend`,
-  `GvisorBackend`, `ContainerdBackend`)
-  also need v0.3.1's
-  `prepare` / `shutdown` impls to
-  actually boot VMs once per
-  worker — today they inherit the
-  no-op defaults, which is correct
-  (the WslBridge is the only
-  v0.3-active backend) but limits
-  the pool to the oneshot path
-  on Linux.
+  `FirecrackerBackend` gained the
+  v0.5 `prepare` / `shutdown`
+  (`VmSession`) impl; composing the
+  `WorkerPool` with the v0.4
+  `run_plans_parallel` fan-out is
+  still open work.
 
 ## Project status (Chapter 10 — "v0.4 concurrent microVM boots")
 
@@ -434,13 +395,13 @@ per-command audit trail from the real sandbox.
   orthogonal. The "100 microVMs in 12 seconds
   instead of 100 × 125 ms" headline is a
   v0.3+ result; v0.4 is the necessary but not
-  sufficient step toward it. gVisor and
-  containerd now override
-  `run_plans_parallel` (v0.4.1) via the
-  shared `run_plans_parallel_fanout` helper
-  in `backend.rs`; both backends boot
-  sandboxes in parallel with the same
-  `cfg.max_concurrent` cap as Firecracker.
+  sufficient step toward it. The v0.4.1
+  line extended `run_plans_parallel` to
+  gVisor and containerd via the shared
+  `run_plans_parallel_fanout` helper in
+  `backend.rs`; both were removed in
+  v0.5.1, so Firecracker is the only
+  backend with a parallel override today.
 
 ## Project status (Chapter 11 — "v0.5 per-VM reuse")
 
@@ -538,7 +499,7 @@ per-command audit trail from the real sandbox.
   live).
 * ✅ **Runtime-outcome signal** (post-hoc): the integrity
   monitor learns whether the symbolic verdict agrees with
-  the real Firecracker / gVisor / containerd result.
+  the real Firecracker result.
   Computed via `bicera integrity replay <dir>`.
 
 ## Project status (Chapter 6 — "MITRE ATT&CK as a real corpus")
@@ -862,10 +823,10 @@ The SPA has six views, each in its own file under `ui/src/views/`:
   the CPU / mem / wall-clock caps. v0.2.1 adds the
   **Host (v0.2.1)** panel
   (`GET /api/host/status`): kind badge, online CPUs,
-  total RAM, KVM state, wsl.exe status, in-container
-  flag, auto-detected backend, suggested backend +
-  reason, the v0.2.1 bridge flag, and the
-  operator-configured `wsl_max_concurrent`.
+  total RAM, KVM state, in-container flag,
+  auto-detected backend, and suggested backend +
+  reason. (The v0.2.1 `wsl.exe` status read and the
+  `wsl_max_concurrent` control were removed in v0.5.1.)
 
 The server's REST surface includes the swarm read-back endpoints
 the graph, leaderboard, and Pareto views consume:
@@ -972,13 +933,13 @@ What this build is *not*:
   log. v0.1 is a write-through shadow of the
   in-memory mirror; the per-round `on_round`
   callback inserts per-agent rows best-effort and
-  logs failures. v0.2.1 wires the backend's
-  per-Command audit log into the `audit_log`
-  Postgres table (write-through, one
-  `PostgresAuditLog::insert` per record per round;
-  future work is batched bulk-insert +
-  read-through caching + TLS). See
-  `docs/persistence.md` and
+  logs failures. The v0.2.1 wiring that pushed the
+  Windows bridge's per-Command audit records into
+  the `audit_log` Postgres table was removed in
+  v0.5.1 with the bridge — nothing writes
+  per-Command runtime records to Postgres today.
+  Future work: batched bulk-insert + read-through
+  caching + TLS. See `docs/persistence.md` and
   `docs/plan-persistence.md`.
 * **Distributed** — training and swarm runs are in
   a single process. Use a real queue + worker pool.
