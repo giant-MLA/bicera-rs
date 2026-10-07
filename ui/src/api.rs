@@ -255,11 +255,6 @@ pub struct HostInfoSummary {
     pub suggested_backend: String,
     /// Why the suggested backend was chosen.
     pub suggested_reason: String,
-    /// `true` iff `wsl.exe` is installed.
-    pub wsl_available: bool,
-    /// WSL default distro GUID. `null` if
-    /// WSL isn't installed.
-    pub wsl_default_distro: Option<String>,
     /// `/proc/version` (Linux / WSL2 only).
     pub proc_version: Option<String>,
     /// `true` iff running inside a container.
