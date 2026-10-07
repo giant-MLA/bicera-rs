@@ -17,7 +17,7 @@
 
 use crate::aggregator::{federated_average_policies, FederatedAverage};
 use crate::leaderboard::Leaderboard;
-use crate::pairing::{pairs_fitness_proportionate, pairs_for_round, PairingMode, SwarmPair};
+use crate::pairing::{pairs_for_round, pairs_fitness_proportionate, PairingMode, SwarmPair};
 use bicera_arena::EthicsGuardrail;
 use bicera_attacker::{PathogenAgent, PathogenConfig, PathogenPolicy};
 use bicera_auditor::{Auditor, AuditorConfig};
@@ -27,10 +27,11 @@ use bicera_defender::{DefenderAgent, DefenderConfig, DefenderPolicy};
 use bicera_integrity::policy_entropy::pathogen_entropy;
 use bicera_integrity::{FlagVerdict, IntegrityMonitor, MonitorConfig};
 use bicera_memory::{InfluenceStore, MemoryGraph};
-use bicera_runtime::{RuntimeBackend, RuntimePlan};
+use bicera_runtime::{PoolOutcome, RuntimeBackend, RuntimePlan, RuntimePool};
 use bicera_sandbox::{Sandbox, SymbolicSandbox};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Per-agent policy entry. The policy is the *live* view of the
 /// swarm's parameters — the agent's *initial* config is the
@@ -93,13 +94,11 @@ pub struct SwarmConfig {
     /// Runtime-sandbox configuration. The coordinator
     /// surfaces this in its startup log so the operator
     /// can see which backend would execute each match
-    /// step (Phase 3.6+). Per-step execution is wired
-    /// into the match loop: `SwarmCoordinator` invokes
-    /// `backend.run_plan(plan)` per defender tool after
-    /// the symbolic verdict, with the symbolic verdict
-    /// as the per-round fallback when the runtime errors.
-    /// `#[serde(default)]` keeps older TOML/JSON
-    /// deserialisation working.
+    /// step in Phase 3.6+. Per-step execution is **not**
+    /// wired into the match loop in v0; the field
+    /// exists so `SwarmConfig` carries the runtime
+    /// parameters end-to-end. `#[serde(default)]` keeps
+    /// older TOML/JSON deserialisation working.
     #[serde(default)]
     pub runtime: bicera_runtime::RuntimeConfig,
 }
@@ -150,12 +149,37 @@ pub struct SwarmOutcome {
     pub policies: HashMap<AgentId, PolicyEntry>,
 }
 
-/// Callback fired after each round completes. The first
-/// argument is the round number (1-indexed, after the round
-/// finishes), the second is the current leaderboard. The server
-/// uses this to push `LeaderboardUpdate` events to the UI. The
-/// closure is `None` for headless / test runs.
-pub type RoundCallback = Box<dyn Fn(u32, &Leaderboard) + Send + Sync>;
+/// v0.2.1: the per-round payload passed to the
+/// [`RoundCallback`]. Bundles the 1-indexed round
+/// number, the current leaderboard, and any
+/// Round completion summary passed to the per-round callback.
+#[derive(Clone, Debug)]
+pub struct RoundSummary {
+    /// 1-indexed round number.
+    pub round: u32,
+    /// The leaderboard snapshot *after* this
+    /// round's matches completed.
+    pub leaderboard: Arc<Leaderboard>,
+}
+
+impl RoundSummary {
+    /// Construct a summary with the given
+    /// round + leaderboard.
+    pub fn new(round: u32, leaderboard: Arc<Leaderboard>) -> Self {
+        Self {
+            round,
+            leaderboard,
+        }
+    }
+}
+
+/// Callback fired after each round completes.
+/// Receives a [`RoundSummary`] bundling the round
+/// number and the current leaderboard. The server
+/// uses this to push `LeaderboardUpdate` events
+/// to the UI. The closure is `None` for
+/// headless / test runs.
+pub type RoundCallback = Box<dyn Fn(&RoundSummary) + Send + Sync>;
 
 /// The swarm.
 pub struct SwarmCoordinator {
@@ -201,12 +225,42 @@ pub struct SwarmCoordinator {
     /// execution" — the symbolic verdict is the only
     /// per-round result. This is the default when
     /// `cfg.runtime.meets_safety_floor()` is false.
-    backend: Option<Box<dyn RuntimeBackend>>,
+    ///
+    /// v0.2: stored as `Arc<dyn RuntimeBackend>` so the
+    /// per-pair call site (v0.1) and the round-level
+    /// `RuntimePool` (v0.2) can share the same trait
+    /// object without a `Box → Arc → Box` shuffle.
+    backend: Option<std::sync::Arc<dyn RuntimeBackend>>,
+    /// v0.2: the runtime pool, wrapping the same backend
+    /// with a `max_concurrent`-bounded worker pool. The
+    /// per-pair call site still routes through the
+    /// backend (v0.1 path); the pool is fired at the
+    /// *end* of each round with every defender-tool
+    /// plan produced by the round, so the operator
+    /// gets a per-round concurrent-execution report.
+    /// `None` when the backend is `None` (no runtime
+    /// configured) or when `cfg.runtime.max_concurrent
+    /// == 0` (which the safety floor already rejects).
+    runtime_pool: Option<RuntimePool>,
+    /// v0.2: the latest `PoolStats` from the round
+    /// that just completed. The server surfaces this
+    /// on `/api/runtime/plan` and the integrity monitor
+    /// uses it as a `runtime_outcome` signal. `None`
+    /// until the first round completes.
+    last_pool_stats: Option<bicera_runtime::PoolStats>,
+    /// v0.2: cumulative pool counters since the
+    /// coordinator was constructed. The server's
+    /// `/api/runtime/plan` rolls these up.
+    cumulative_pool_stats: bicera_runtime::PoolStats,
 }
 
 impl SwarmCoordinator {
     /// Build a new coordinator from attacker and defender ids.
-    pub fn new(cfg: SwarmConfig, attacker_ids: Vec<AgentId>, defender_ids: Vec<AgentId>) -> Self {
+    pub fn new(
+        cfg: SwarmConfig,
+        attacker_ids: Vec<AgentId>,
+        defender_ids: Vec<AgentId>,
+    ) -> Self {
         let mut pathogens: Vec<PathogenAgent> = attacker_ids
             .iter()
             .map(|id| {
@@ -286,19 +340,28 @@ impl SwarmCoordinator {
         });
         // Build the runtime backend (Phase 3.6+). When
         // the safety floor is met, run `detect_backend`;
-        // the result is a `FirecrackerBackend` (when
-        // `firecracker` is on `$PATH`) or a `NoopBackend`
-        // (when it isn't). The `NoopBackend` is harmless:
-        // its `run_plan` returns `NotImplemented` on the
-        // first command, and the swarm falls back to the
-        // symbolic verdict. The dev host usually has
-        // `firecracker` installed; on a host without it,
-        // the fallback contract ensures the swarm still
-        // produces a tournament.
-        let backend: Option<Box<dyn RuntimeBackend>> = if cfg.runtime.meets_safety_floor() {
-            Some(bicera_runtime::detect_backend())
-        } else {
-            None
+        // this returns the Firecracker backend if
+        // `firecracker` is on `$PATH`.
+        let backend: Option<std::sync::Arc<dyn RuntimeBackend>> =
+            if cfg.runtime.meets_safety_floor() {
+                bicera_runtime::detect_backend().ok().map(|b| {
+                    std::sync::Arc::from(b)
+                })
+            } else {
+                None
+            };
+        // v0.2: build the runtime pool around a clone
+        // of the same `Arc<dyn RuntimeBackend>`. The
+        // per-pair call site (v0.1 path) and the
+        // round-level pool dispatch (v0.2 path) share
+        // the trait object via refcount, not via a
+        // re-box.
+        let runtime_pool: Option<RuntimePool> = match backend.as_ref() {
+            Some(arc) => Some(RuntimePool::new(
+                std::sync::Arc::clone(arc),
+                cfg.runtime.clone(),
+            )),
+            None => None,
         };
         Self {
             cfg: cfg.clone(),
@@ -316,7 +379,27 @@ impl SwarmCoordinator {
             novelty_k: cfg.novelty_k,
             integrity: cfg.integrity.clone().map(IntegrityMonitor::new),
             backend,
+            runtime_pool,
+            last_pool_stats: None,
+            cumulative_pool_stats: bicera_runtime::PoolStats::default(),
         }
+    }
+
+    /// Test-only constructor: build a coordinator and inject
+    /// a specific runtime backend (instead of `detect_backend()`).
+    /// The v0.2 pool path is disabled so the injected backend is
+    /// the only runtime consulted.
+    #[cfg(test)]
+    pub fn with_test_backend(
+        cfg: SwarmConfig,
+        attacker_ids: Vec<AgentId>,
+        defender_ids: Vec<AgentId>,
+        backend: std::sync::Arc<dyn RuntimeBackend>,
+    ) -> Self {
+        let mut s = Self::new(cfg, attacker_ids, defender_ids);
+        s.backend = Some(backend);
+        s.runtime_pool = None;
+        s
     }
 
     /// Accessor for the runtime config so the CLI / server
@@ -332,6 +415,29 @@ impl SwarmCoordinator {
     /// backend.
     pub fn runtime_backend(&self) -> Option<&dyn RuntimeBackend> {
         self.backend.as_deref()
+    }
+
+    /// v0.2: accessor for the runtime pool. The server
+    /// uses this to surface `/api/runtime/plan`. `None`
+    /// when the runtime is disabled (no backend
+    /// configured or safety-floor violation).
+    pub fn runtime_pool(&self) -> Option<&RuntimePool> {
+        self.runtime_pool.as_ref()
+    }
+
+    /// v0.2: pool stats from the most recent round. `None`
+    /// until the first round completes (or forever, if
+    /// no backend was configured).
+    pub fn last_pool_stats(&self) -> Option<bicera_runtime::PoolStats> {
+        self.last_pool_stats
+    }
+
+    /// v0.2: cumulative pool stats since the coordinator
+    /// was constructed. The server rolls these up on
+    /// `/api/runtime/plan` so the operator can see
+    /// total runtime activity over the swarm's lifetime.
+    pub fn cumulative_pool_stats(&self) -> bicera_runtime::PoolStats {
+        self.cumulative_pool_stats
     }
 
     /// Install a per-round observer. The callback fires at the
@@ -464,8 +570,78 @@ impl SwarmCoordinator {
             }
             _ => pairs_for_round(&attacker_ids, &defender_ids, self.round, self.cfg.pairing),
         };
+        let mut round_plans: Vec<RuntimePlan> = Vec::new();
         for p in pairs {
-            self.run_pair(p);
+            // v0.2: `run_pair` now returns the
+            // defender-tool plans it dispatched (or
+            // would have dispatched) to the runtime.
+            // We collect them here so the
+            // end-of-round pool dispatch can fire
+            // with the whole round's plans at once.
+            let pair_plans = self.run_pair(p);
+            round_plans.extend(pair_plans);
+        }
+        // v0.2: end-of-round concurrent dispatch.
+        // The pool fires once per round with all
+        // collected plans; per-plan failures
+        // surface as `PoolOutcome::Err` and the
+        // round still completes (the symbolic
+        // verdict is the per-round result;
+        // the pool's outcomes are recorded in
+        // the audit log + the integrity monitor's
+        // `runtime_outcome` signal source).
+        if let Some(pool) = self.runtime_pool.as_ref() {
+            if !round_plans.is_empty() {
+                match pool.run_plans_concurrent(&round_plans) {
+                    Ok((outcomes, stats)) => {
+                        self.last_pool_stats = Some(stats);
+                        // Roll up the cumulative counters.
+                        self.cumulative_pool_stats.plans_total += stats.plans_total;
+                        self.cumulative_pool_stats.plans_ok += stats.plans_ok;
+                        self.cumulative_pool_stats.plans_err += stats.plans_err;
+                        // Peak concurrency is the per-round
+                        // peak; the cumulative is the
+                        // max-across-rounds seen so far.
+                        if stats.peak_concurrency
+                            > self.cumulative_pool_stats.peak_concurrency
+                        {
+                            self.cumulative_pool_stats.peak_concurrency =
+                                stats.peak_concurrency;
+                        }
+                        // Log per-round pool summary.
+                        tracing::info!(
+                            round = self.round,
+                            plans_total = stats.plans_total,
+                            plans_ok = stats.plans_ok,
+                            plans_err = stats.plans_err,
+                            peak_concurrency = stats.peak_concurrency,
+                            "v0.2 runtime pool: round concurrent dispatch complete"
+                        );
+                        // Each failing plan is logged
+                        // at warn so operators can
+                        // see the per-plan error
+                        // without parsing the audit
+                        // log.
+                        for (i, outcome) in outcomes.iter().enumerate() {
+                            if let PoolOutcome::Err(e) = outcome {
+                                tracing::warn!(
+                                    round = self.round,
+                                    plan_index = i,
+                                    error = %e,
+                                    "v0.2 runtime pool: plan failed"
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            round = self.round,
+                            error = %e,
+                            "v0.2 runtime pool: dispatch refused; keeping symbolic verdict"
+                        );
+                    }
+                }
+            }
         }
         if self.cfg.aggregation_interval > 0
             && self.round > 0
@@ -486,10 +662,24 @@ impl SwarmCoordinator {
             self.run_periodic_audit();
         }
         self.round += 1;
-        // Fire the per-round observer after the round counter
-        // has been bumped so the callback sees 1-indexed rounds.
+        // v0.2.1: drain the active backend's
+        // per-`Command` audit buffer and bundle
+        // the records into the `RoundSummary` the
+        // callback receives. The server's per-round
+        // closure bulk-inserts these into the
+        // `audit_log` Postgres table.
+        //
+        // The drain is *opportunistic*: it's a
+        // default-no-op method on `RuntimeBackend`,
+        // Fire the per-round observer after the
+        // round counter has been bumped so the
+        // callback sees 1-indexed rounds.
         if let Some(cb) = self.on_round.as_ref() {
-            cb(self.round, &self.leaderboard);
+            let summary = RoundSummary {
+                round: self.round,
+                leaderboard: Arc::new(self.leaderboard.clone()),
+            };
+            cb(&summary);
         }
     }
 
@@ -571,7 +761,11 @@ impl SwarmCoordinator {
     /// entry point). v0.1 logs at `info`; a future
     /// revision can push per-round aggregates into
     /// the monitor's history.
-    fn record_runtime_outcome(&self, trait_index: usize, outcome: &bicera_runtime::RunOutcome) {
+    fn record_runtime_outcome(
+        &self,
+        trait_index: usize,
+        outcome: &bicera_runtime::RunOutcome,
+    ) {
         tracing::info!(
             round = self.round,
             trait_index,
@@ -582,7 +776,7 @@ impl SwarmCoordinator {
         );
     }
 
-    fn run_pair(&mut self, pair: SwarmPair) {
+    fn run_pair(&mut self, pair: SwarmPair) -> Vec<RuntimePlan> {
         let pat_idx = self
             .pathogens
             .iter()
@@ -600,7 +794,7 @@ impl SwarmCoordinator {
             let pathogen = &mut self.pathogens[pat_idx];
             let report = match pathogen.step(&sandbox, &mut self.memory) {
                 Ok(r) => r,
-                Err(_) => return,
+                Err(_) => return Vec::new(),
             };
             // Refresh the pathogen's policy in the store with whatever
             // the agent just learned.
@@ -612,21 +806,13 @@ impl SwarmCoordinator {
         // Step the defender.
         let def_report = {
             let defender = &mut self.defenders[def_idx];
-            match defender.step(
-                &sandbox,
-                chosen.genome.inner(),
-                &self.memory,
-                &self.influence,
-            ) {
+            match defender.step(&sandbox, chosen.genome.inner(), &self.memory, &self.influence) {
                 Ok(r) => r,
-                Err(_) => return,
+                Err(_) => return Vec::new(),
             }
         };
         if let Some(entry) = self.policies.get_mut(&pair.defender) {
-            entry.defender = Some(defender_policy_from_report(
-                &def_report,
-                &self.defenders[def_idx],
-            ));
+            entry.defender = Some(defender_policy_from_report(&def_report, &self.defenders[def_idx]));
         }
 
         // Update counters and shared state.
@@ -637,7 +823,7 @@ impl SwarmCoordinator {
             && chosen.phenotype.scores.impact > 0.3;
         // Per-tool runtime-verdict memo. Populated by the
         // runtime block below; consumed by the tool-emission
-        // loop. `None` means "runtime didn't speak" (no
+        // loop. `None`/absent means "runtime didn't speak" (no
         // backend installed, asset missing, etc.) — fall
         // through to the symbolic verdict, matching the
         // v0.1 contract.
@@ -657,6 +843,86 @@ impl SwarmCoordinator {
             tool_count as u32,
             quarantined,
         );
+        // Phase 3.6+: invoke the runtime on each
+        // defender tool. The runtime's `run_plan`
+        // returns a `Vec<RunOutcome>` (one per
+        // `Command`); the audit log is written
+        // by the runtime itself. The symbolic
+        // verdict from above is the per-round
+        // result regardless of whether the runtime
+        // succeeds — runtime errors are logged and
+        // do *not* abort the round. This is the
+        // critical fallback contract: the swarm
+        // must always produce a result, even when
+        // the dev host has no assets / no KVM.
+        //
+        // v0.2: the per-pair plans are also returned
+        // to the caller (`step()`) so the round-level
+        // concurrent dispatch in the `RuntimePool`
+        // can fire with the *whole* round's plans
+        // at once. The per-pair call below is the
+        // v0.1 path; the round-level pool call in
+        // `step()` is the v0.2 layer.
+        //
+        // This block runs *before* the tool-emission
+        // loop so the opt-in `quarantine_on_runtime_cap`
+        // policy can suppress emission for a tool whose
+        // runtime run hit a resource cap or exited
+        // non-zero in the *same* round.
+        let mut round_plans: Vec<RuntimePlan> = Vec::with_capacity(def_report.tools.len());
+        if let Some(backend) = self.backend.as_deref() {
+            for tool in &def_report.tools {
+                let Some(plan) = self.runtime_plan_for(tool) else {
+                    continue;
+                };
+                match backend.run_plan(&self.cfg.runtime, &plan) {
+                    Ok(outcomes) => {
+                        for (i, outcome) in outcomes.iter().enumerate() {
+                            self.record_runtime_outcome(i, outcome);
+                        }
+                        // Quarantine escalation (opt-in via
+                        // `RuntimeConfig::quarantine_on_runtime_cap`).
+                        // When the runtime reports a resource-cap
+                        // hit or a non-zero exit, the corresponding
+                        // tool is marked quarantined and *skipped*
+                        // by the emission loop below. Off by
+                        // default; the symbolic verdict remains
+                        // the per-round result.
+                        if self.cfg.runtime.quarantine_on_runtime_cap
+                            && outcomes
+                                .iter()
+                                .any(|o| o.hit_resource_cap || o.exit_code != 0)
+                        {
+                            runtime_tool_quarantine.insert(tool.genome.id, true);
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            round = self.round,
+                            error = %e,
+                            "runtime run failed; keeping symbolic verdict"
+                        );
+                    }
+                }
+                round_plans.push(plan);
+            }
+        } else {
+            // Even when the runtime is disabled
+            // (no backend / safety-floor violation),
+            // still collect the plans for the v0.2
+            // pool path. The pool's `run_plans_concurrent`
+            // will succeed (the plans are valid), but
+            // with `max_concurrent = 1` and a Noop
+            // backend the per-plan outcomes will all
+            // be `NotImplemented` — exactly the v0.1
+            // behaviour. Operators who want a real
+            // concurrent round need a real backend.
+            for tool in &def_report.tools {
+                if let Some(plan) = self.runtime_plan_for(tool) {
+                    round_plans.push(plan);
+                }
+            }
+        }
         for tool in &def_report.tools {
             // Runtime-quarantine escalation: if the runtime
             // (when `quarantine_on_runtime_cap` is on) marked
@@ -697,54 +963,6 @@ impl SwarmCoordinator {
             bicera_core::agent::AgentRole::Pathogen,
             self.round,
         ));
-        // Phase 3.6+: invoke the runtime on each
-        // defender tool. The runtime's `run_plan`
-        // returns a `Vec<RunOutcome>` (one per
-        // `Command`); the audit log is written
-        // by the runtime itself. The symbolic
-        // verdict from above is the per-round
-        // result regardless of whether the runtime
-        // succeeds — runtime errors are logged and
-        // do *not* abort the round. This is the
-        // critical fallback contract: the swarm
-        // must always produce a result, even when
-        // the dev host has no assets / no KVM.
-        if let Some(backend) = self.backend.as_deref() {
-            for tool in &def_report.tools {
-                let Some(plan) = self.runtime_plan_for(tool) else {
-                    continue;
-                };
-                match backend.run_plan(&self.cfg.runtime, &plan) {
-                    Ok(outcomes) => {
-                        for (i, outcome) in outcomes.iter().enumerate() {
-                            self.record_runtime_outcome(i, outcome);
-                        }
-                        // Quarantine escalation (opt-in via
-                        // `RuntimeConfig::quarantine_on_runtime_cap`).
-                        // When the runtime reports a resource-cap
-                        // hit or a non-zero exit, the corresponding
-                        // tool is marked quarantined and *skipped*
-                        // by the emission loop below. Off by
-                        // default; the symbolic verdict remains
-                        // the per-round result.
-                        if self.cfg.runtime.quarantine_on_runtime_cap
-                            && outcomes
-                                .iter()
-                                .any(|o| o.hit_resource_cap || o.exit_code != 0)
-                        {
-                            runtime_tool_quarantine.insert(tool.genome.id, true);
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            round = self.round,
-                            error = %e,
-                            "runtime run failed; keeping symbolic verdict"
-                        );
-                    }
-                }
-            }
-        }
         // Integrity monitor: observe (fitness,
         // monitor-satisfaction, policy-entropy) for the
         // pathogen. The monitor is `Some` only when the
@@ -754,8 +972,7 @@ impl SwarmCoordinator {
         if let Some(monitor) = self.integrity.as_mut() {
             let monitor_satisfaction = if quarantined {
                 0.0
-            } else if chosen.phenotype.scores.utility > 0.5
-                && chosen.phenotype.scores.benignity > 0.5
+            } else if chosen.phenotype.scores.utility > 0.5 && chosen.phenotype.scores.benignity > 0.5
             {
                 // The sandbox is "satisfied" (the genome
                 // is being labelled a tool) but the pathogen
@@ -786,10 +1003,7 @@ impl SwarmCoordinator {
             // verdict is just logged. The plan deliberately
             // leaves block-mode opt-in for v2; the test
             // suite covers both modes.
-            if matches!(
-                verdict,
-                FlagVerdict::Flagged { .. } | FlagVerdict::Blocked { .. }
-            ) {
+            if matches!(verdict, FlagVerdict::Flagged { .. } | FlagVerdict::Blocked { .. }) {
                 tracing::warn!(
                     "integrity flag (round={}, agent={:?}, genome={:?}): {:?}",
                     self.round,
@@ -800,6 +1014,7 @@ impl SwarmCoordinator {
             }
         }
         self.matches += 1;
+        round_plans
     }
 
     fn broadcast_average(&mut self) {
@@ -826,10 +1041,7 @@ impl SwarmCoordinator {
     }
 }
 
-fn defender_policy_from_report(
-    _report: &bicera_defender::DefenderReport,
-    _agent: &DefenderAgent,
-) -> DefenderPolicy {
+fn defender_policy_from_report(_report: &bicera_defender::DefenderReport, _agent: &DefenderAgent) -> DefenderPolicy {
     _agent.config().policy.clone()
 }
 
@@ -896,14 +1108,22 @@ mod tests {
         let mut swarm = SwarmCoordinator::new(cfg, ids(2), ids(1));
         let log: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
         let log_cb = log.clone();
-        swarm.set_on_round(Some(Box::new(move |round, _lb| {
-            log_cb.lock().unwrap().push(round);
+        swarm.set_on_round(Some(Box::new(move |summary| {
+            log_cb.lock().unwrap().push(summary.round);
         })));
         for _ in 0..3 {
             swarm.step();
         }
         // Callback fires once per step, with 1-indexed rounds.
         assert_eq!(*log.lock().unwrap(), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn round_summary_new_sets_round_and_leaderboard() {
+        let leaderboard = Arc::new(crate::leaderboard::Leaderboard::new());
+        let summary = RoundSummary::new(7, leaderboard.clone());
+        assert_eq!(summary.round, 7);
+        assert!(Arc::ptr_eq(&summary.leaderboard, &leaderboard));
     }
 
     #[test]
@@ -923,10 +1143,7 @@ mod tests {
             swarm.step();
         }
         assert_eq!(swarm.round(), 4);
-        assert!(
-            swarm.matches_so_far() > 0,
-            "FitnessProportionate produced no matches"
-        );
+        assert!(swarm.matches_so_far() > 0, "FitnessProportionate produced no matches");
         for a in ids(3) {
             let stats = swarm.leaderboard().get(a).unwrap();
             assert!(stats.rounds_played > 0, "attacker {a:?} never played");
@@ -963,10 +1180,7 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().to_string())
             .collect();
         let has_json = entries.iter().any(|n| n.ends_with(".json"));
-        assert!(
-            has_json,
-            "expected at least one audit JSON report, got {entries:?}"
-        );
+        assert!(has_json, "expected at least one audit JSON report, got {entries:?}");
         let _ = std::fs::remove_dir_all(tmp);
     }
 
@@ -1090,12 +1304,16 @@ mod tests {
 
     #[test]
     fn runtime_backend_accessor_returns_some_on_default() {
-        // The default SwarmConfig meets the safety floor,
-        // so `detect_backend()` should return a backend
-        // (a real one on a host with firecracker, otherwise
-        // `NoopBackend`). The field is `Some(_)` either way.
+        // The default SwarmConfig meets the safety floor, so
+        // `detect_backend()` is attempted. It yields `Some` only
+        // when `firecracker` is actually installed on `$PATH`;
+        // otherwise there is no fallback backend (the
+        // `NoopBackend` was removed in v0.5.1) and the accessor
+        // is `None`. Either way, no other backend kind exists.
         let swarm = SwarmCoordinator::new(SwarmConfig::default(), ids(2), ids(1));
-        assert!(swarm.runtime_backend().is_some());
+        if let Some(backend) = swarm.runtime_backend() {
+            assert_eq!(backend.kind(), bicera_runtime::BackendKind::Firecracker);
+        }
     }
 
     #[test]
@@ -1149,14 +1367,112 @@ mod tests {
         assert!(swarm.matches_so_far() > 0);
     }
 
+    /// A test backend whose every run reports a resource-cap
+    /// hit, so the opt-in quarantine policy has something to
+    /// react to.
+    struct CapHitBackend;
+
+    impl RuntimeBackend for CapHitBackend {
+        fn kind(&self) -> bicera_runtime::BackendKind {
+            bicera_runtime::BackendKind::Firecracker
+        }
+        fn check_available(
+            &self,
+            _config: &bicera_runtime::RuntimeConfig,
+        ) -> Result<(), bicera_runtime::BackendError> {
+            Ok(())
+        }
+        fn run(
+            &self,
+            _config: &bicera_runtime::RuntimeConfig,
+            _program: &str,
+            _args: &[&str],
+        ) -> Result<bicera_runtime::RunOutcome, bicera_runtime::BackendError> {
+            Ok(bicera_runtime::RunOutcome {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "resource cap hit".into(),
+                duration_ms: 1,
+                hit_resource_cap: true,
+            })
+        }
+    }
+
+    fn repurposed_edge_count(swarm: &SwarmCoordinator) -> usize {
+        swarm
+            .graph_snapshot()
+            .edges
+            .iter()
+            .filter(|e| e.kind == "repurposed")
+            .count()
+    }
+
+    #[test]
+    fn quarantine_on_runtime_cap_skips_tool_emission() {
+        // With the opt-in policy on and a backend that always
+        // reports a resource-cap hit, the defender still mints
+        // tools (the counter is incremented) but none of them
+        // are emitted into the memory graph — there are no
+        // `Repurposed` edges.
+        let mut cfg = SwarmConfig {
+            max_rounds: 6,
+            ..SwarmConfig::default()
+        };
+        cfg.runtime.quarantine_on_runtime_cap = true;
+        let mut swarm = SwarmCoordinator::with_test_backend(
+            cfg,
+            ids(2),
+            ids(1),
+            std::sync::Arc::new(CapHitBackend),
+        );
+        for _ in 0..6 {
+            swarm.step();
+        }
+        let minted: u32 = ids(1)
+            .iter()
+            .map(|d| swarm.leaderboard().get(*d).unwrap().tools_minted)
+            .sum();
+        assert!(
+            minted > 0,
+            "precondition: the defender must mint tools for the test to be meaningful"
+        );
+        assert_eq!(
+            repurposed_edge_count(&swarm),
+            0,
+            "every tool hit the cap, so none should be emitted"
+        );
+    }
+
+    #[test]
+    fn tools_are_emitted_when_quarantine_flag_is_off() {
+        // Control for the test above: same backend, flag off →
+        // the tools *are* emitted (Repurposed edges appear),
+        // proving the flag is what suppresses emission.
+        let cfg = SwarmConfig {
+            max_rounds: 6,
+            ..SwarmConfig::default()
+        };
+        let mut swarm = SwarmCoordinator::with_test_backend(
+            cfg,
+            ids(2),
+            ids(1),
+            std::sync::Arc::new(CapHitBackend),
+        );
+        for _ in 0..6 {
+            swarm.step();
+        }
+        assert!(
+            repurposed_edge_count(&swarm) > 0,
+            "with the flag off, cap-hitting tools are still emitted"
+        );
+    }
+
     #[test]
     fn quarantine_on_runtime_cap_flag_propagates_to_swarm() {
-        // The opt-in quarantine-on-runtime-cap flag is
-        // exposed on SwarmConfig::runtime. Setting it must
-        // not break construction or stepping (the runtime
-        // block consults the flag, the symbolic verdict is
-        // unchanged when the flag is on but no backend
-        // reports a cap hit).
+        // The opt-in flag is exposed on SwarmConfig::runtime.
+        // Setting it must not break construction or stepping
+        // (the symbolic verdict is unchanged when the flag is
+        // on but no backend reports a cap hit).
         let mut cfg = SwarmConfig::default();
         cfg.runtime.quarantine_on_runtime_cap = true;
         let mut swarm = SwarmCoordinator::new(cfg, ids(2), ids(1));

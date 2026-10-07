@@ -200,7 +200,6 @@ fn write_emission(emission: &Emission, out_dir: &Path) -> Result<(), EmissionErr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::templates::BashTemplate;
     use bicera_core::fitness::DefenderFitness;
     use bicera_core::genome::Lineage;
     use bicera_core::id::{Generation, GenomeId, ToolId};

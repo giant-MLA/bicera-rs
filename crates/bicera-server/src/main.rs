@@ -27,6 +27,20 @@ struct Cli {
     /// honoured via the `BICERA_STORAGE_URL` env var.
     #[arg(long)]
     storage_url: Option<String>,
+    /// v0.3: number of long-lived
+    /// `ReusableBackend` workers the
+    /// swarm's pool should hold.
+    /// `None` (the default) means "use
+    /// the v0.2 oneshot path" — every
+    /// `run_plans_concurrent` call boots
+    /// a fresh VM per plan. `Some(n)`
+    /// activates the v0.3 worker pool
+    /// with `n` workers prepared once
+    /// and reused across many calls.
+    /// The safety floor rejects `0` at
+    /// startup.
+    #[arg(long, env = "BICERA_WORKER_POOL_SIZE")]
+    worker_pool_size: Option<usize>,
 }
 
 #[tokio::main]
@@ -56,12 +70,11 @@ async fn main() -> anyhow::Result<()> {
         }
         None => None,
     };
-    bicera_server::run(cli.bind, model_dir, ui_dir, storage).await
+    bicera_server::run(cli.bind, model_dir, ui_dir, storage, cli.worker_pool_size).await
 }
 
 /// Strip the password from a Postgres URL
-/// for display. Standard
-/// `postgres://user:pass@host/db` form.
+/// for display.
 fn redact_url(url: &str) -> String {
     if let Some(scheme_end) = url.find("://") {
         let after_scheme = &url[scheme_end + 3..];
@@ -87,4 +100,34 @@ fn init_tracing() {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
         .with_target(false)
         .try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn cli_parses_worker_pool_size_flag() {
+        let cli = Cli::try_parse_from([
+            "bicera-server",
+            "--worker-pool-size", "8",
+        ])
+        .expect("parse");
+        assert_eq!(cli.worker_pool_size, Some(8));
+    }
+
+    #[test]
+    fn cli_worker_pool_size_has_env_fallback() {
+        let _g = ENV_LOCK.lock().unwrap();
+        std::env::remove_var("BICERA_WORKER_POOL_SIZE");
+        let cli = Cli::try_parse_from(["bicera-server"]).expect("parse");
+        assert_eq!(cli.worker_pool_size, None);
+        std::env::set_var("BICERA_WORKER_POOL_SIZE", "4");
+        let cli = Cli::try_parse_from(["bicera-server"]).expect("parse");
+        std::env::remove_var("BICERA_WORKER_POOL_SIZE");
+        assert_eq!(cli.worker_pool_size, Some(4));
+    }
 }

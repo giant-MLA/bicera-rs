@@ -78,7 +78,7 @@ impl CfgGraph {
     }
 
     /// The trait at a given position, if any.
-    pub fn trait_at(&self, i: usize) -> Option<&Trait> {
+    pub fn trait_at(&self, _i: usize) -> Option<&Trait> {
         // We can't read the genome from here, but downstream callers can
         // pair this with their own genome reference.
         None

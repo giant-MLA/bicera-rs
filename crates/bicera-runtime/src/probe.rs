@@ -1,36 +1,17 @@
-//! Cross-platform `$PATH` lookup for backend executables.
+//! `$PATH` lookup for backend executables.
 //!
 //! Hand-rolled to avoid pulling in the `which` crate. The runtime
-//! uses this to discover `runsc` (gVisor), `firecracker`, and
-//! `ctr` (containerd) at runtime. The function splits `$PATH` on
-//! the platform separator and returns the first existing,
-//! executable file.
-//!
-//! On Windows, `$PATH` is `;`-separated and executables have a
-//! `.exe` suffix. We honour both.
+//! uses this to discover the `firecracker` binary at runtime.
+//! The function splits `$PATH` and returns the first existing
+//! file matching the given name.
 
 use std::path::PathBuf;
 
-/// File extension for executables on the current platform. Empty
-/// on Unix; `".exe"` on Windows.
-#[cfg(windows)]
-const EXE_SUFFIX: &str = ".exe";
-/// File extension for executables on the current platform.
-#[cfg(not(windows))]
-const EXE_SUFFIX: &str = "";
-
 /// Probe `$PATH` for an executable named `name`. Returns the
 /// first directory in `$PATH` that contains a regular file
-/// called `name` (or `name.exe` on Windows, unless `name`
-/// already has the suffix). Returns `None` if `$PATH` is
-/// unset, the file is not found, or the path contains an
-/// entry that can't be canonicalised.
-///
-/// The check is **best-effort**: a `Path::is_file()` test is the
-/// strongest portable test we can run. On Unix the runtime
-/// trusts the OS to enforce the executable bit when the
-/// backend is actually invoked; on Windows anything with a
-/// recognised executable extension passes.
+/// called `name`. Returns `None` if `$PATH` is unset, the
+/// file is not found, or the path contains an entry that
+/// can't be canonicalised.
 pub fn probe_on_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     let paths: Vec<PathBuf> = std::env::split_paths(&path).collect();
@@ -56,15 +37,7 @@ fn probe_in_paths(paths: &[PathBuf], name: &str) -> Option<PathBuf> {
         }
         return None;
     }
-    // Don't double-suffix: if the caller already passed
-    // `name.exe` on Windows, joining with `.exe` would yield
-    // `name.exe.exe`.
-    let needs_suffix = !EXE_SUFFIX.is_empty() && !name.ends_with(EXE_SUFFIX);
-    let candidate_name = if needs_suffix {
-        format!("{name}{EXE_SUFFIX}")
-    } else {
-        name.to_string()
-    };
+    let candidate_name = name.to_string();
     for dir in paths {
         let candidate = dir.join(&candidate_name);
         if candidate.is_file() {
@@ -128,7 +101,7 @@ mod tests {
         // Build a temp dir with a shim binary inside it.
         let dir = current_exe_dir();
         let shim_name = "bicera-probe-shim";
-        let shim_path = dir.join(format!("{shim_name}{EXE_SUFFIX}"));
+        let shim_path = dir.join(shim_name);
         fs::write(&shim_path, b"#!/bin/sh\nexit 0\n").expect("write shim");
 
         let path_env = dir.to_string_lossy();

@@ -18,4 +18,4 @@ pub mod seed;
 pub use agent::{DefenderAgent, DefenderConfig, DefenderReport};
 pub use analyzer::Analyzer;
 pub use policy::DefenderPolicy;
-pub use seed::{seed_from_cve, seeds_from_cves};
+pub use seed::{seed_from_cve, seed_from_mitre, seeds_from_cves, seeds_from_mitres};

@@ -93,7 +93,7 @@ pub struct PpoStats {
 /// pre-extract the *constant* parts (state, action, old log-prob,
 /// advantage, return) so the per-minibatch loss is a pure function
 /// of the current network parameters.
-struct Cached {
+pub(crate) struct Cached {
     state: Vec<f64>,
     action: usize,
     log_prob_old: f64,
@@ -321,6 +321,7 @@ impl<E: BiceraEnv> PpoTrainer<E> {
     /// so it's not used in the main update path — it lives here for
     /// CI / debug verification that the analytical backward is
     /// correct.
+    #[allow(dead_code)]
     pub(crate) fn fd_minibatch_grad(
         &self,
         indices: &[usize],
@@ -352,6 +353,7 @@ impl<E: BiceraEnv> PpoTrainer<E> {
 
     /// Helper for [`Self::fd_minibatch_grad`] — compute the PPO
     /// loss components for a (possibly perturbed) net.
+    #[allow(dead_code)]
     fn loss_with(
         net: &DensePolicyNet,
         indices: &[usize],
@@ -487,7 +489,7 @@ mod tests {
         // Collect a small rollout by hand.
         let mut cached: Vec<Cached> = Vec::new();
         for _ in 0..cfg.rollout_len {
-            let (logits, value) = trainer.net.forward(&trainer.state);
+            let (logits, _value) = trainer.net.forward(&trainer.state);
             let probs = softmax(&logits);
             let action = sample_action(&probs, &mut trainer.rng);
             let log_prob = probs.get(action).copied().unwrap_or(1e-12).max(1e-12).ln();

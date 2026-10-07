@@ -40,6 +40,7 @@
 use bicera_core::genome::Genome;
 use bicera_core::id::GenomeId;
 use bicera_cve_feeds::CveEntry;
+use bicera_cve_feeds::MitreEntry;
 
 /// Build a `Genome` from a `CveEntry`'s trait
 /// fingerprint. The label embeds the CVE id so debug
@@ -91,6 +92,55 @@ pub fn seeds_from_cves(
         }
         let id = GenomeId(id_base.0.wrapping_add(i as u64));
         if let Ok(g) = seed_from_cve(e, id) {
+            out.push(g);
+        }
+    }
+    out
+}
+
+/// Chapter 6: build a `Genome` from a
+/// `MitreEntry`'s trait fingerprint. The
+/// label is `mitre.<technique_id>` so the
+/// seed population is traceable back to the
+/// upstream MITRE bundle. v0.1 of
+/// `seed_from_mitre` is a thin wrapper
+/// around `MitreEntry::to_genome`; the
+/// defender's `step()` integrates MITRE
+/// seeds alongside CVE seeds (the
+/// `seed_population` helper in
+/// `agent.rs` calls both).
+pub fn seed_from_mitre(
+    entry: &MitreEntry,
+    id: GenomeId,
+) -> Result<Genome, bicera_datasets::fingerprint::FingerprintError> {
+    let label = format!("mitre.{}", entry.technique_id);
+    entry.to_genome(id).map(|mut g| {
+        // The upstream `to_genome` uses a
+        // "Txxxx [tactic]" label; rewrite
+        // it to the simpler
+        // `mitre.<id>` form.
+        g.label = label;
+        g
+    })
+}
+
+/// Chapter 6: build a `Vec<Genome>` from a
+/// slice of `MitreEntry`s. Entries with
+/// empty trait bags (no keyword match
+/// in the description) are skipped.
+/// `id_base` is the first `GenomeId`;
+/// subsequent entries get `id_base + i`.
+pub fn seeds_from_mitres(
+    entries: &[MitreEntry],
+    id_base: GenomeId,
+) -> Vec<Genome> {
+    let mut out = Vec::new();
+    for (i, e) in entries.iter().enumerate() {
+        if e.trait_bag.is_empty() {
+            continue;
+        }
+        let id = GenomeId(id_base.0.wrapping_add(i as u64));
+        if let Ok(g) = seed_from_mitre(e, id) {
             out.push(g);
         }
     }
@@ -155,6 +205,76 @@ mod tests {
     #[test]
     fn seeds_from_cves_empty_input_returns_empty() {
         let out = seeds_from_cves(&[], GenomeId(400));
+        assert!(out.is_empty());
+    }
+
+    // ---- Chapter 6: MITRE-derived seeds ----
+
+    fn mitre_entry(technique_id: &str, description: &str) -> MitreEntry {
+        let mut e = MitreEntry {
+            technique_id: technique_id.into(),
+            name: technique_id.into(),
+            tactics: vec!["impact".into()],
+            primary_tactic: "impact".into(),
+            description: description.into(),
+            trait_bag: TraitBag::new(),
+            stix_id: format!("ap--{technique_id}"),
+        };
+        // Apply the keyword mapping the
+        // production code would apply
+        // during the STIX parse.
+        e.trait_bag = keyword_mapping(&e.description);
+        e
+    }
+
+    #[test]
+    fn seed_from_mitre_uses_mitre_label() {
+        let e = mitre_entry(
+            "T1486",
+            "encrypts files; ransomware impact",
+        );
+        let g = seed_from_mitre(&e, GenomeId(500)).expect("non-empty");
+        assert!(g.label.starts_with("mitre."));
+        assert!(g.label.contains("T1486"));
+    }
+
+    #[test]
+    fn seed_from_mitre_preserves_traits() {
+        let e = mitre_entry(
+            "T1486",
+            "encrypts files; ransomware impact",
+        );
+        let g = seed_from_mitre(&e, GenomeId(501)).expect("non-empty");
+        assert!(!g.traits.is_empty());
+    }
+
+    #[test]
+    fn seeds_from_mitres_skips_empty_bags() {
+        let e1 = mitre_entry("T1486", "encrypts files; ransomware");
+        // A technique with no keyword
+        // match — the description is too
+        // generic for the keyword mapper.
+        let mut e2 = mitre_entry("T9999", "obscure technique");
+        e2.trait_bag = TraitBag::new();
+        let out = seeds_from_mitres(&[e1, e2], GenomeId(600));
+        assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn seeds_from_mitres_distinct_ids() {
+        // Use two techniques that the
+        // production keyword mapper
+        // actually classifies.
+        let e1 = mitre_entry("T1486", "encrypts files; ransomware");
+        let e2 = mitre_entry("T1485", "data destruction; encrypts storage");
+        let out = seeds_from_mitres(&[e1, e2], GenomeId(700));
+        assert_eq!(out.len(), 2, "both entries should be actionable");
+        assert_ne!(out[0].id, out[1].id);
+    }
+
+    #[test]
+    fn seeds_from_mitres_empty_input_returns_empty() {
+        let out = seeds_from_mitres(&[], GenomeId(800));
         assert!(out.is_empty());
     }
 }

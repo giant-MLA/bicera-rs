@@ -370,3 +370,755 @@ This document is reviewed:
 
 The last review date is in the git log of
 `docs/runtime-sandbox.md`.
+
+## v0.2 — Concurrent runtime pool (Chapter 7)
+
+Phase 3.6 ships a single-threaded `RuntimeBackend::run_plan`
+per defender-tool plan; the swarm's match loop calls it
+once per pair. v0.2 lifts that to a bounded thread-pool
+so the swarm's match loop can dispatch many plans per
+round in parallel — the structural foundation for the
+"100 simultaneous Firecracker VMs" ask.
+
+### The pool
+
+`bicera-runtime::pool::RuntimePool` is a `Clone`-able
+handle that wraps an `Arc<dyn RuntimeBackend>` plus a
+`RuntimeConfig`. The single entry point is
+
+```rust
+pub fn run_plans_concurrent(
+    &self,
+    plans: &[RuntimePlan],
+) -> Result<(Vec<PoolOutcome>, PoolStats), PoolError>
+```
+
+The pool:
+
+* **Capped**: never spawns more than
+  `cfg.max_concurrent` workers (default 1 — the v0.1
+  sequential contract).
+* **Order-preserving**: the output `Vec<PoolOutcome>`
+  matches the input `&[RuntimePlan]` index-for-index
+  so the swarm can pair outcomes back to defender tools.
+* **Partial-failure tolerant**: a failing plan lands as
+  `PoolOutcome::Err(e)` and the surviving plans still
+  run; the round never aborts.
+* **Sync, not async**: uses `std::thread::scope` (Rust
+  2024) so workers see the same `&[RuntimePlan]` slice
+  without `Send + 'static` plumbing.
+* **Sequential fast path**: when
+  `max_concurrent == 1`, the pool skips the thread
+  machinery entirely; this is the v0.1 contract and
+  the default for operators who haven't opted in.
+
+### The budget
+
+`ResourceBudget::from_config(&cfg)` derives
+`max_concurrent × (cpu_millicores, memory_mb)` from the
+runtime config. The server surfaces this on
+`/api/swarm/:id/runtime-plan` so the operator can see
+the implied footprint before launching a swarm.
+`is_well_formed()` rejects `max_concurrent == 0` (a
+safety-floor violation that would deadlock the pool).
+
+### The wiring
+
+`SwarmCoordinator::step` collects every
+`RuntimePlan` produced by the round's `run_pair` calls
+(via the per-pair `runtime_plan_for` helper) into a
+`Vec<RuntimePlan>`, then fires the pool once at the
+end of the round. The per-pair call site still routes
+through `self.backend.run_plan` for the v0.1
+per-pair-outcome contract; the v0.2 layer is the
+*additional* round-level concurrent dispatch. The
+server refreshes the per-job `last_pool_stats` and
+cumulative counters in the round-update loop.
+
+### The endpoint
+
+```text
+GET /api/swarm/:id/runtime-plan
+```
+
+Returns the per-job `RuntimeConfig`, the derived
+`ResourceBudget`, the most recent `PoolStats`, and
+the cumulative pool stats. 404 for unknown jobs. The
+Yew UI's **Runtime** view auto-fetches this on every
+`SwarmProgress` event so the counters tick in
+realtime.
+
+### What v0.2 is *not*
+
+> **Updated for v0.4.** The first half of this
+> paragraph is no longer accurate. As of v0.4 the
+> Firecracker backend boots many microVMs in parallel
+> from a single `run_plans_parallel` call — see
+> `crates/bicera-runtime/src/firecracker.rs` and the
+> new `RuntimeBackend::run_plans_parallel` trait method.
+> The v0.3 *VM-reuse* work (keep N VMs alive across
+> many plans) is still pending; v0.4 boots a fresh
+> microVM per plan, but does so concurrently. The
+> v0.2-era concern that "a 100-worker pool with 100
+> single-VM boots is still 100 sequential Firecracker
+> boots" is replaced by: "100 plans in one
+> `run_plans_parallel` boots up to
+> `cfg.max_concurrent` VMs simultaneously, the
+> remainder queueing on a boot semaphore."
+
+Real **per-VM reuse** (one VM stays alive across many
+plan calls — the v0.3 `WorkerPool` fast path that
+pays the boot cost N times instead of N×M) is still
+the v0.3 work. The v0.1 `run_plan` boots a single VM
+per plan call. v0.4 keeps that shape but fans out
+across plans: N concurrent VM boots per round,
+bounded by `cfg.max_concurrent`.
+
+## v0.2.1 — Host detection + concurrent WslBridge (Chapter 8)
+
+v0.2 lifted the Linux-side pool to bounded
+concurrency. v0.2.1 lifts the **Windows** side
+two ways: (1) the runtime probes the host on
+startup and exposes a typed `HostInfo` so the
+operator can see what would run, and (2) the
+`WslBridge` (the Windows-side shim that drives
+WSL2) gets its own concurrent-dispatch path with
+bounded `wsl.exe` fan-out, a per-call peak
+counter, and a JSONL audit log on the Windows
+side that the server drains into the existing
+`audit_log` Postgres table.
+
+### The probe
+
+`bicera-runtime::host::detect_host()` runs once at
+server startup and returns a `HostInfo` with the
+cross-platform snapshot:
+
+| Field | Meaning |
+| --- | --- |
+| `kind` | `NativeLinux` / `Wsl2` / `NoVirtWindows` |
+| `kvm` | `Available` / `Missing` / `NotOpenable` (Linux only) |
+| `ncpu`, `mem_mib` | online CPUs and total RAM |
+| `suggested_backend` | `Gvisor` / `Firecracker` / `Containerd` / `WslBridge` |
+| `suggested_reason` | one-line human explanation |
+| `wsl_available`, `wsl_default_distro` | Windows-side WSL2 detection (registry probe) |
+| `proc_version`, `in_container` | Linux-side probes (DrvFs `/proc/version`, `/.dockerenv`) |
+
+The suggestion logic (`suggest_backend`) picks:
+
+* **`Firecracker`** — native Linux + KVM available
+* **`Gvisor`** — native Linux without KVM (the safe fallback when nested virt isn't there)
+* **`Gvisor`** — WSL2 even with KVM, because the Hyper-V VSP has Firecracker caveats that aren't worth the operational risk in dev
+* **`WslBridge`** — Windows without any Linux runtime, when WSL2 is installed
+
+### The bridge
+
+The `WslBridge`'s v0.2.1 layer adds:
+
+* **`with_max_concurrent(n)`** — the per-`run_plan` fan-out cap. Mirrors the v0.2 pool's `max_concurrent` knob so the per-plan and per-round concurrency budgets are consistent.
+* **`peak_concurrency()`** — `AtomicUsize` + CAS loop; surfaces the bridge's observed in-flight `wsl.exe` count for the `/api/host/status` panel.
+* **`project_path()` resolution** — the four-step cascade the bridge uses to find the WSL2-side `cd` target:
+  1. Explicit pin (`with_project_wsl_path`)
+  2. `BICERA_WSL_PROJECT_PATH` env var
+  3. `wsl.exe wslpath -a <cwd>` (the canonical way to bridge a Windows path to its WSL2 VFS path)
+  4. cwd verbatim (last resort — only works if the project is already on the WSL2 VFS)
+* **`run_plan` override** — sequential fast path (max == 1 || n == 1), `std::thread::scope` concurrent path (max > 1), first-error-wins, per-`Command` audit log entry. Each worker atomically pulls a command index, runs it, writes its audit entry, and returns the outcome to a `Vec<Mutex<Option<RunOutcome>>>` slot that the dispatcher assembles in input order.
+
+### The audit log
+
+The bridge writes a JSONL line per `Command` to
+`cfg.audit_log_dir/wsl-bridge-audit.jsonl` (Windows
+side, append-only). The shape is:
+
+```json
+{"schema_version": 1, "kind": "wsl_bridge_run",
+ "timestamp": "2026-06-15T12:34:56Z",
+ "genome_id": 42, "command_index": 0,
+ "program": "echo", "args": ["hi"],
+ "ok": true, "error": null, "exit_code": 0,
+ "duration_ms": 5, "stdout": "hi\n", "stderr": ""}
+```
+
+In v0.2.1 the bridge also buffers each `WslAuditRecord`
+in a `Mutex<Vec<WslAuditRecord>>` (cap 10_000, drops
+oldest on overflow). The server's per-round callback
+drains the buffer via `RuntimeBackend::take_audit_records()`
+on the `Box<dyn RuntimeBackend>` trait object (no downcast
+needed — the trait's default impl is a no-op, only the
+WslBridge overrides), converts each record to a
+`bicera_storage::AuditEntry`, and bulk-inserts into the
+`audit_log` Postgres table. The conversion is mechanical:
+the WslBridge's shape is a subset of the v0.1 `RunAuditEntry`
+the storage layer's `AuditEntry` mirrors. The three fields
+the WslBridge doesn't have (kernel/rootfs SHA-256,
+`firecracker_pid`) map to `None`.
+
+The drain is best-effort: a Postgres insert failure
+logs a warning and doesn't fail the round (matches
+the v0.1 contract on `PostgresAuditLog::insert`).
+
+### The endpoint
+
+```text
+GET /api/host/status
+```
+
+Returns the full `HostInfo`, the runtime's
+auto-detected backend (one of `gvisor` /
+`firecracker` / `containerd`), a
+`concurrent_wsl_bridge: bool` flag (true iff
+Windows + WSL installed — the v0.2.1 layer is
+the active dispatch), and the operator-configured
+`wsl_max_concurrent: Option<usize>` (so the UI can
+show the configured value or fall back to the
+bridge's own default of 4).
+
+### The CLI flag
+
+The server's binary and the `bicera serve`
+subcommand both accept:
+
+* `--wsl-project-path <WSL2 path>` (env `BICERA_WSL_PROJECT_PATH`)
+* `--wsl-max-concurrent <N>` (env `BICERA_WSL_MAX_CONCURRENT`)
+
+The server reads both, sets the matching env vars
+on its own process before `detect_backend()`
+constructs the bridge, and stores the values on
+`AppState` so `/api/host/status` can surface them.
+The full operator workflow is:
+
+```bash
+BICERA_WSL_PROJECT_PATH=/home/makubi/projects/bicera-rs \
+    bicera serve --bind :18080 --wsl-max-concurrent 8
+```
+
+or, equivalently:
+
+```bash
+bicera serve --bind :18080 \
+    --wsl-project-path /home/makubi/projects/bicera-rs \
+    --wsl-max-concurrent 8
+```
+
+### What v0.2.1 is *not*
+
+The per-Command audit log → Postgres wiring is
+write-through only. Read-through (e.g. an
+"audit log viewer" UI on top of `audit_log`) is
+out of scope. Batched bulk-insert (sending
+records in groups of N to amortise the per-call
+overhead) is also future work; v0.2.1 inserts
+one record at a time per round, which is fine
+for the typical 1-attacker × 1-defender match
+loop but doesn't scale to a 100 × 100 × 30
+swarm's worth of audit rows without bulk-insert.
+The bridge's `audit_buffer_cap` (10_000) is the
+back-pressure valve: when the swarm outpaces the
+drain, the oldest entries are dropped (with a
+`tracing::warn!`).
+
+Real VM reuse (per-worker VM pool) is the v0.3
+work; v0.2.1 only solves the dispatch concurrency,
+not the VM boot concurrency.
+
+## v0.4 — Concurrent microVM boots (Chapter 10)
+
+v0.2 lifted the dispatch to a bounded thread-pool;
+v0.2.1 lifted the Windows-side bridge. Both kept
+the v0.1 contract: one VM boots per `run_plan`
+call, the pool's `max_concurrent` is a queue
+depth, not a *simultaneous*-boot cap. v0.4 lifts
+the per-VM contract too — `run_plans_parallel`
+boots up to `cfg.max_concurrent` microVMs
+**simultaneously**, gated by a per-backend
+boot semaphore. The result: a 100-plan round
+with `max_concurrent = 8` boots 8 microVMs at
+a time, not 100 in series. The headline
+"100 microVMs in 12 seconds instead of 100 ×
+125 ms" is a *separate* result (v0.3 per-VM
+reuse) — v0.4 is the necessary but not
+sufficient step toward it.
+
+### `run_plans_parallel` on the trait
+
+The `RuntimeBackend` trait gains one new
+method, with a default impl so every existing
+backend keeps working:
+
+```rust
+fn run_plans_parallel(
+    &self,
+    cfg: &RuntimeConfig,
+    plans: &[RuntimePlan],
+) -> RunPlansOutcome
+```
+
+**Return type.** `RunPlansOutcome` is a new
+struct with two fields:
+
+* `results: Vec<Result<Vec<RunOutcome>,
+  BackendError>>` — one entry per input plan,
+  in input order. Per-plan failures land as
+  `Err`; the batch never aborts mid-flight.
+* `peak_concurrency: usize` — the high-water
+  mark of simultaneous boot attempts. The
+  default impl reports `1` for non-empty
+  batches and `0` for empty ones. Backends
+  with real parallel boots (Firecracker v0.4)
+  report the high-water mark of their boot
+  semaphore.
+
+**Default impl.** The trait's default
+implementation iterates `run_plan` × N in
+input order. This is the v0.2-era contract
+preserved for backends that haven't
+overridden — NoopBackend, gVisor, containerd
+in the v0.4 line. They run sequentially with
+`peak_concurrency = 1`. v0.4.1 lifts gVisor
+and containerd into the parallel path too
+(see [[bicera-runtime-pooling]]).
+
+**Why a trait method, not just a
+`RuntimePool` change.** Backends know their
+own resource ceiling — e.g. Firecracker wants
+to cap *simultaneous* boot attempts so a
+1000-plan round doesn't try to spawn 1000 KVM
+processes at once. Putting the parallel loop
+on the backend keeps that knowledge inside
+the backend; the pool stays a thin
+dispatcher. v0.4 lifts the v0.2-era
+`std::thread::scope` fan-out from the pool
+to the backend's own implementation; the
+pool's `run_plans_concurrent` is now a
+one-liner that calls the backend's batch
+method.
+
+### Firecracker's override
+
+`FirecrackerBackend::run_plans_parallel`
+(`crates/bicera-runtime/src/firecracker.rs`)
+boots N microVMs in parallel, one per input
+plan. The contract:
+
+* **Order preservation.** The returned
+  `RunPlansOutcome.results` is the same length
+  as `plans` and indexed position-for-position.
+  `results[i]` is the outcome for `plans[i]`,
+  regardless of which VM finished first.
+* **Partial-failure tolerance.** One plan
+  returning `Err` does not abort the batch.
+  The other VMs continue to their own outcomes
+  (or their own errors).
+* **Bounded resource use.** At any moment, at
+  most `cfg.max_concurrent` VMs are *booting*
+  (between the start of `run_plan` and the
+  completion of the first guest command). A
+  1000-plan round with `max_concurrent = 8`
+  holds a working set of ~8 KVM slots + ~8 ×
+  `cfg.limits.memory_mb` MB of RAM, not 1000.
+  This is what makes the runtime safe to feed
+  "100s of microVMs" at a host that doesn't
+  have 100s of GB to spare.
+* **Same per-VM contract.** Each plan still
+  gets its own workdir, API socket, audit-log
+  entry, and shutdown. The existing `run_plan`
+  logic is reused unchanged — the parallel
+  path is *only* a fan-out wrapper around it.
+
+**The boot semaphore.** The
+`cfg.max_concurrent` cap is enforced by an
+`AtomicUsize` + CAS loop. Each worker
+atomically claims a slot before booting a
+VM:
+
+```rust
+loop {
+    let observed = in_flight.load(Ordering::Acquire);
+    if observed < cap {
+        if in_flight
+            .compare_exchange(observed, observed + 1, ...)
+            .is_ok()
+        { break; }
+        continue;
+    }
+    std::thread::sleep(Duration::from_millis(2));
+}
+```
+
+A thread that finds `>= cap` busy-waits
+with a 2 ms back-off until a slot frees
+up. The cap is `cfg.max_concurrent.max(1)
+.min(n)` — the `.min(n)` is defensive
+(there's no point having a semaphore of
+100 when the batch is 3).
+
+**`peak_concurrency` tracking.** v0.4.1
+adds a second `AtomicUsize` that records
+the high-water mark of `in_flight` over
+the batch's lifetime. Each worker that
+claims a slot runs a CAS loop on the peak
+counter:
+
+```rust
+let mut observed = peak.load(Ordering::Acquire);
+while cur > observed {
+    match peak.compare_exchange(observed, cur, ...) {
+        Ok(_) => break,
+        Err(actual) => observed = actual,
+    }
+}
+```
+
+After `std::thread::scope` returns, the
+backend loads `peak` and returns
+`RunPlansOutcome { results, peak_concurrency:
+peak.load(Acquire).max(1) }`. The `.max(1)`
+floor is defensive: every worker that ran a
+plan went through `in_flight.fetch_add(1)`,
+so `peak >= 1` whenever `n > 0`.
+
+**Empty-batch short-circuit.** The empty
+input path returns
+`RunPlansOutcome { results: Vec::new(),
+peak_concurrency: 0 }` without spawning a
+thread or claiming a slot.
+
+**Safety-floor + network-policy short-circuits.**
+A config that violates the safety floor (or
+that has `network != Disabled`) returns N
+identical `IncompatibleConfig` errors with
+`peak_concurrency = 0` — we refused to boot
+any VMs, so no peak was observed. The
+short-circuit avoids a duplicate-copy of the
+floor logic that `run_plan` already
+per-thread-checks.
+
+### What v0.4 is *not*
+
+**v0.4 is concurrent boots, not amortised
+boots.** v0.3's per-VM `ReusableBackend`
+reuse is still pending for Firecracker. The
+two are orthogonal:
+
+* **v0.4 (concurrent):** N microVMs boot
+  simultaneously. Boot cost is paid N
+  times; the speedup is the parallelism.
+* **v0.3 (amortised):** one VM stays alive
+  across many plan calls. Boot cost is
+  paid once; the speedup is the absence
+  of repeated boots.
+
+The "100 microVMs in 12 seconds instead
+of 100 × 125 ms" win is a v0.3+ result.
+v0.4 is a necessary but not sufficient
+step. They're stackable: v0.4 gives
+concurrent boots of fresh microVMs, v0.3
+reuses each microVM, v0.4+v0.3 is the
+production deployment.
+
+**gVisor and containerd override
+`run_plans_parallel`.** The v0.4.1 line
+lifts both backends into the parallel
+path. Each override uses the shared
+`run_plans_parallel_fanout` helper in
+`backend.rs` (the boot-semaphore +
+CAS-loop pattern lives in one place; each
+backend's override is the empty /
+safety-floor / network-policy short-
+circuits + the call to the helper with a
+closure that calls `self.run_plan`). The
+Linux-only test suite (3 contract tests
+per backend) covers the empty batch, the
+safety-floor rejection, and the
+network-policy rejection. A mixed-backend
+round where gVisor or containerd is the
+active backend now runs in parallel, with
+`peak_concurrency` capped at
+`cfg.max_concurrent`.
+
+**`WslBridge` is unchanged.** The Windows
+bridge has its own `run_plan` (not a trait
+impl, a custom method on the struct). The
+v0.2.1 layer's concurrent dispatch covers
+the Windows path; v0.4 lifts the Linux
+path. v0.4.1's peak-concurrency thread is
+about the `RunPlansOutcome` return type on
+the trait, which `WslBridge` doesn't
+override (it stays on the sequential
+default).
+
+### `peak_concurrency` semantics (v0.4.1)
+
+The `PoolStats::peak_concurrency` field
+now reports a real measured value, not an
+upper bound. The v0.4-era expression
+`self.max_concurrent().min(n).max(1)` is
+gone. The contract:
+
+* **Backends with real parallel boots
+  (Firecracker):** `peak_concurrency` is
+  the high-water mark of the boot
+  semaphore over the batch's lifetime. For
+  a 100-plan round with `max_concurrent =
+  8` and 8 simultaneous KVM boots, the
+  reported peak is `8`. For a 3-plan
+  round with `max_concurrent = 8`, the
+  reported peak is `3` (the cap is
+  `.min(n)`).
+* **Backends on the sequential default
+  (gVisor, containerd, NoopBackend):**
+  `peak_concurrency` is `1` for non-empty
+  batches, `0` for empty ones. The default
+  impl reports the sequential peak; the
+  metric is honest.
+* **Backends that error before any VM
+  boots (Firecracker's safety-floor or
+  network-policy short-circuits):**
+  `peak_concurrency` is `0`. The
+  short-circuit refused to boot, so no
+  peak was observed.
+
+The `RunPlansOutcome` struct is the
+trait-level contract. `PoolStats` reads
+`outcome.peak_concurrency` and surfaces it
+on `/api/swarm/:id/runtime-plan` for the
+Yew UI's Runtime view. The metric is
+honest on the active backend; the v0.4-era
+"upper bound" caveat is removed.
+
+## v0.4.1 — Honour the contract on the metric
+(Chapter 10.1)
+
+`RunPlansOutcome` is the v0.4.1 lift. The
+struct carries both the per-plan outcomes
+and a measured peak. The default impl
+returns `1` / `0` (sequential). The
+Firecracker override tracks the boot
+semaphore's real high-water mark with a
+CAS loop. `RuntimePool::run_plans_concurrent`
+forwards the peak to `PoolStats` so the
+runtime-plan endpoint reports a real
+metric on every backend. The four
+`firecracker::tests::run_plans_parallel_*`
+contract tests assert on `outcome.results`
+and `outcome.peak_concurrency`; the two
+`backend::tests::run_plans_parallel_default_*`
+tests assert on the default's sequential
+peak.
+
+## v0.5 — Per-VM reuse (Chapter 11)
+
+v0.4 / v0.4.1 give concurrent boots of
+fresh microVMs. v0.5 gives *amortised*
+boots: one microVM lives across many
+`run_plan` calls, paying the ~125 ms
+boot cost once instead of N times. The
+two are orthogonal: v0.4 is "N VMs
+booting simultaneously"; v0.5 is "1 VM
+serving N calls sequentially". A
+production deployment runs both
+(`run_plans_parallel` for the cross-plan
+fan-out + `ReusableBackend::prepare` for
+the per-worker long-lived VM).
+
+### `VmSession` — the long-lived microVM
+
+The unit of reuse is `VmSession`, a
+`pub(crate)` type in `firecracker.rs`:
+
+* `VmSession::prepare(cfg, fc_path,
+  assets) -> Result<VmSession>` — boot a
+  fresh microVM. The firecracker child
+  spawns; the API socket is created; the
+  machine-config / boot-source /
+  drives/rootfs / fs configs are PUT;
+  `InstanceStart` is issued. The boot
+  does *not* touch `next` or `cmd.sh` on
+  purpose — the guest's init loop is left
+  idle until the first `run_command` is
+  the "prime". All cleanup-on-error paths
+  follow the existing per-Plan style
+  (kill child + remove workdir on every
+  `?`).
+* `VmSession::run_command(cfg,
+  genome_id, program, args) ->
+  Result<RunCommandResult>` — write
+  `cmd.sh`, remove stale `done`, touch
+  `next`, poll for `done` (20 ms
+  interval), read result, build
+  `RunOutcome` + `RunAuditEntry`. The
+  per-command wall-clock cap comes from
+  `cfg.limits.wall_clock_seconds`. On
+  kernel panic, watchdog timeout, or
+  read-share-result error, the function
+  returns the partial result with
+  `hit_resource_cap = true` (or
+  `Err(...)`) and a `session_dead: bool`
+  flag; the caller is expected to call
+  `VmSession::shutdown` after the current
+  `run_plan` finishes.
+* `VmSession::is_alive(&mut self) -> bool`
+  — `try_wait` on the child. The
+  `WorkerPool` uses this between
+  `run_plan` calls to detect a dead
+  worker; a dead worker is replaced via
+  `replace_dead_workers`.
+* `VmSession::shutdown(self) -> Result<()>` —
+  signal the guest to exit the polling
+  loop (remove `next`), wait for the
+  child to umount + poweroff, remove the
+  workdir. Best-effort (errors are
+  swallowed because the caller is going
+  to drop the session anyway).
+* `Drop for VmSession` — kill the child +
+  remove the workdir. The safety net for
+  panics and early returns; the explicit
+  `shutdown` is the primary cleanup path.
+
+### `ReusableBackend` for `FirecrackerBackend`
+
+The v0.3 `ReusableBackend` subtrait (in
+`backend.rs`) gains a real impl on
+`FirecrackerBackend` (Linux + x86_64
+only; the `#[cfg]`-gated struct + impl
+are absent on Windows + macOS). The
+trait's three methods:
+
+* `prepare(&mut self)` — shut down any
+  existing session (best-effort, in case
+  of double-prepare), discover
+  firecracker + assets, call
+  `VmSession::prepare`, store the session
+  in the slot. The lock is held across
+  the shutdown to prevent concurrent
+  `run_plan` from racing the replacement.
+* `shutdown(&mut self)` — take the
+  session out of the slot and call its
+  `shutdown`. Idempotent.
+* `is_alive(&self) -> bool` — `true` if
+  no session (oneshot mode, the v0.4 /
+  v0.4.1 contract), or if the session's
+  child is still running. `false` on a
+  dead child or a poisoned mutex. The
+  `WorkerPool` uses this to detect dead
+  workers.
+
+The `FirecrackerBackend` struct gains
+two Linux + x86_64 fields (gated):
+
+* `session: Mutex<Option<VmSession>>` —
+  the prepared microVM. `None` means
+  oneshot mode.
+* `boot_config: Mutex<RuntimeConfig>` —
+  the config used at `prepare` time. Set
+  via `with_config(cfg)` (constructor)
+  or `set_boot_config(cfg)` (setter). The
+  `run` and `run_plan` trait methods
+  continue to take `&RuntimeConfig` as
+  a parameter; the boot config is
+  independent.
+
+The new constructors on
+`FirecrackerBackend`:
+
+* `with_config(cfg: RuntimeConfig) ->
+  Self` — construct with an explicit
+  boot config. The `WorkerPool` factory
+  uses this to give each worker its
+  own config.
+* `set_boot_config(&self, cfg:
+  RuntimeConfig)` — set the boot config
+  in place on an existing backend.
+  Idempotent.
+
+### The reuse path in `run_plan`
+
+The trait's `run_plan` method (Linux +
+x86_64) now checks for a pre-prepared
+session at the top:
+
+```rust
+if let Ok(mut session_slot) = self.session.lock() {
+    if let Some(session) = session_slot.as_mut() {
+        // Reuse path: run N commands on the
+        // live VM, return. The VM stays alive
+        // for the next run_plan call.
+        for cmd in &plan.commands {
+            // ... session.run_command ...
+        }
+        return Ok(outcomes);
+    }
+}
+// One-shot path (no prepared session):
+// VmSession::prepare + run N + shutdown.
+```
+
+The reuse path doesn't call `shutdown`
+at the end — the VM stays alive for the
+next call. If the session dies mid-run
+(VM panic, watchdog kill), it's taken
+out of the slot, shut down, the
+remaining commands are marked as
+skipped, and the function returns. The
+next `run_plan` call sees `None` and
+falls back to the one-shot path.
+
+### What v0.5 is *not*
+
+* **Not a replacement for v0.4.** v0.4
+  boots N microVMs concurrently; v0.5
+  reuses one microVM. A mixed round
+  (e.g. `run_plans_parallel` + prepared
+  workers) would need the runtime to
+  choose: v0.4 wins on batch throughput
+  (concurrent), v0.5 wins on per-call
+  cost (amortised). The current
+  `RuntimePool` uses v0.4 only; the
+  `WorkerPool` (v0.3) is the v0.5 entry
+  point. v0.5.1 (a future work) will
+  let the runtime compose both: a
+  `WorkerPool` of N long-lived VMs, each
+  with a `run_plans_parallel` fan-out.
+* **Not a `ReusableBackend` impl for
+  gVisor / containerd / WslBridge.**
+  Only `FirecrackerBackend` implements
+  it (Linux + x86_64 only; the trait's
+  default `prepare` / `shutdown` /
+  `is_alive` are no-op + `true` for the
+  other backends). v0.5.1 will lift
+  gVisor and containerd.
+* **Not a `ReusableBackend` impl for
+  gVisor / containerd in the runtime
+  fan-out.** The v0.4.1 fan-out helper
+  (`run_plans_parallel_fanout`) is the
+  runtime's path. The `WorkerPool` is the
+  v0.5 path. The two are independent.
+
+### What v0.5 enables
+
+* **The 100-microVMs-in-12-seconds
+  headline.** 100 plans on a `WorkerPool`
+  of 8 long-lived VMs: each VM serves
+  ~12 plans, paying the 125 ms boot
+  cost once. Wall-clock is
+  `(100 / 8) × (per_plan_ms + 0)`
+  = `12.5 × per_plan_ms`, not
+  `100 × 125 ms`. On a real KVM host
+  with `per_plan_ms ≈ 100 ms`, that's
+  ~1.25 seconds instead of 12.5.
+* **Operator-side configuration.** The
+  `WorkerPool` factory constructs
+  backends with `with_config(cfg)`. The
+  operator sets `cfg.assets_dir`,
+  `cfg.max_concurrent`, `cfg.limits.*`
+  once and the pool reuses it.
+* **Dead-worker replacement.** The
+  `WorkerPool::replace_dead_workers`
+  method (already there) is the
+  recovery path: a worker whose
+  `is_alive() == false` is replaced
+  with a freshly-prepared backend.
+  The audit log + integrity monitor
+  see the replacement (a new
+  `firecracker_pid` per plan).
+

@@ -139,7 +139,6 @@ pub fn clamp_unit(x: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::SymbolicAction;
     use crate::phenotype::{Phenotype, Scores};
 
     fn empty_phenotype(s: Scores) -> Phenotype {

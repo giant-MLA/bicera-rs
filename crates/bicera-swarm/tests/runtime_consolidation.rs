@@ -1,21 +1,23 @@
-//! Integration test: the consolidated Linux-only
+//! Integration test: the consolidated Firecracker-only
 //! runtime pipeline.
 //!
 //! Asserts the post-consolidation invariants:
-//! * `detect_backend()` returns a backend whose kind is
-//!   `BackendKind::Firecracker` (the sole variant).
+//! * `detect_backend()` resolves to a `BackendKind::Firecracker`
+//!   backend when `firecracker` is installed, and otherwise
+//!   returns a `NotInstalled` error — there is no other
+//!   backend kind to fall back to.
 //! * `BackendKind::all()` is a single-element slice.
-//! * A `NoopBackend` reports `BackendKind::Firecracker`.
 //! * A clean two-trait genome emits a 2-command
 //!   `RuntimePlan`, and `run_plan` returns one outcome
-//!   per command (saturating to an Err on hosts where
-//!   `firecracker` isn't installed — that's the
-//!   production-correct behaviour for a CI box without
-//!   KVM).
+//!   per command (or a `NotInstalled`/`Spawn` error on a
+//!   CI box without `firecracker` — that's the
+//!   production-correct behaviour).
+//! * The opt-in `quarantine_on_runtime_cap` flag is part of
+//!   the runtime config wire format.
 
 use bicera_core::{Generation, Genome, GenomeId, Lineage, Trait};
 use bicera_runtime::{
-    detect_backend, BackendKind, FirecrackerBackend, NoopBackend, RuntimeBackend, RuntimeEmitter,
+    detect_backend, BackendKind, FirecrackerBackend, RuntimeBackend, RuntimeEmitter,
 };
 
 fn clean_two_trait_genome() -> Genome {
@@ -40,20 +42,20 @@ fn clean_two_trait_genome() -> Genome {
 
 #[test]
 fn detect_backend_resolves_to_firecracker_kind() {
-    let backend = detect_backend();
-    assert_eq!(backend.kind(), BackendKind::Firecracker);
+    // On a host with `firecracker` on `$PATH`, `detect_backend`
+    // returns the Firecracker backend. On a box without it, it
+    // returns an error — and crucially there is no other backend
+    // kind it could resolve to.
+    match detect_backend() {
+        Ok(b) => assert_eq!(b.kind(), BackendKind::Firecracker),
+        Err(_) => {} // firecracker not installed — acceptable
+    }
 }
 
 #[test]
 fn backend_kind_has_single_variant() {
     assert_eq!(BackendKind::all().len(), 1);
     assert_eq!(BackendKind::all()[0], BackendKind::Firecracker);
-}
-
-#[test]
-fn noop_backend_piggybacks_on_firecracker_kind() {
-    let b = NoopBackend;
-    assert_eq!(b.kind(), BackendKind::Firecracker);
 }
 
 #[test]

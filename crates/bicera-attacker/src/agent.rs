@@ -17,7 +17,7 @@ use bicera_sandbox::{Observation, Sandbox};
 use bicera_wetware::cmaes::{CmaEs, CmaEsParams};
 use bicera_wetware::diversity::{filter_by_bucket, DiversityConfig};
 use bicera_wetware::ga::{
-    crossover::SinglePoint, mutation::PointMutation, repair::NoRepair, selection::Tournament, Crossover, GaParams, Mutation, Repair, Selection,
+    crossover::SinglePoint, mutation::PointMutation, repair::NoRepair, selection::Tournament, GaParams,
 };
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
@@ -621,7 +621,7 @@ mod tests {
         // Build a pathogen config whose seed library is heavy
         // on Stealer — 6 copies of the same kind. The default
         // cap of 2 per bucket should keep 2 and reject 4.
-        let cfg = PathogenConfig {
+        let _cfg = PathogenConfig {
             seed_size: 6,
             ..PathogenConfig::default()
         };

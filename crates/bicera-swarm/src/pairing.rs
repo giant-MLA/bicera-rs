@@ -14,7 +14,6 @@
 //!   co-evolutionary literature.
 
 use bicera_core::AgentId;
-use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 

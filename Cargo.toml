@@ -57,7 +57,7 @@ thiserror   = "1.0"
 anyhow      = "1.0"
 tracing     = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-clap        = { version = "4.4", features = ["derive"] }
+clap        = { version = "4.4", features = ["derive", "env"] }
 indexmap    = { version = "2.2", features = ["serde"] }
 ahash       = "0.8"
 parking_lot = "0.12"
@@ -72,6 +72,7 @@ tower-http  = { version = "0.5", features = ["cors", "fs", "trace"] }
 # WebSockets via axum's built-in support
 uuid        = { version = "1", features = ["v4", "serde"] }
 chrono      = "0.4"
+ureq        = { version = "2.10", default-features = false, features = ["tls"] }
 # RL: pure-Rust PPO implementation (see `docs/training.md` for why we
 # did not pull in Burn). A `PolicyNet` trait abstracts the network so
 # a Burn backend can be swapped in later.

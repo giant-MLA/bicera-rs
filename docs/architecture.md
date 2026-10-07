@@ -419,6 +419,102 @@ in `bicera-wetware` remains the only
 failure on the master branch —
 unrelated to these changes.
 
+## Recent changes (Chapter 6 — "real MITRE ATT&CK corpus")
+
+This revision is the third sub-phase of
+the Chapter-6 work. The static MITRE
+ATT&CK corpus in `bicera-datasets` is
+replaced with a refreshable STIX 2.x
+bundle pipeline. The defender and the
+auditor now consume the new
+MITRE-derived seeds + probes.
+
+* **`bicera-cve-feeds::stix` (✅ new module)** —
+  STIX 2.x bundle parser. Reads the
+  upstream `enterprise-attack.json` (or
+  any pre-staged bundle), filters to
+  `attack-pattern` objects, extracts the
+  canonical technique id (`T1486` etc.)
+  from `external_references[0]`, the
+  `kill_chain_phases[]` tactics, and the
+  description. Each technique becomes a
+  `MitreEntry` with a `TraitBag`
+  populated by the same keyword mapper
+  the CVE feeds use (so the
+  consumer-side code path is the same).
+
+* **`download_stix_bundle(...)`** — sync
+  HTTP fetch via `ureq` (a 2.x
+  dependency, ~10 MB build cost).
+  Supports `--input <pre-staged>` for
+  offline / air-gapped operators.
+  The download goes to a temp file
+  first (so a parse error doesn't leave
+  us with a partial download).
+
+* **`diff_mitre(local, remote)`** — symmetric
+  difference between two MITRE corpus
+  snapshots. The primary key is
+  `technique_id`; the secondary key (for
+  `changed`) is the description — a
+  technique with the same id but a
+  different description is reported as
+  `changed` because the description is
+  what feeds the keyword mapper.
+
+* **CLI: `bicera cve-feeds mitre
+  {refresh,diff}`** — `refresh`
+  parses + writes the unified
+  `Vec<MitreEntry>` JSON. `diff` is
+  the cross-corpus comparison. Both
+  subcommands work offline-capable.
+
+* **`tools/refresh-mitre.sh` (✅ new)** —
+  maintainer-side refresh script that
+  downloads the STIX bundle (with
+  `curl`) and calls the CLI to produce
+  the unified JSON. Has the same
+  `BICERA_MITRE_BUNDLE` offline
+  pre-stage variable as the KEV refresh.
+
+* **Defender: `seed_from_mitre(...)` +
+  `seeds_from_mitres(...)`** — new
+  functions on the defender side. The
+  `seed_population` helper in `agent.rs`
+  now augments the CVE top-table with
+  the MITRE corpus (if the operator has
+  run the refresh). The `mitre.<id>`
+  label prefix keeps MITRE seeds
+  traceable in the memory graph's
+  lineage.
+
+* **Auditor: `Probe::from_mitre(...)` +
+  `probe_set_from_mitres(...)`** — new
+  functions on the auditor side. The
+  auditor's probe set can now be
+  augmented with MITRE techniques (the
+  audit report attributes findings back
+  to the upstream technique id).
+
+* **`bicera-cve-feeds::MitreEntry` (✅ new
+  type)** — sibling of `CveEntry`. Same
+  shape (technique_id / name / description
+  / TraitBag), different provenance
+  metadata. The defender's
+  `seed_population` and the auditor's
+  `probe_set_from_mitres` consume both
+  types via the unified `TraitBag` path.
+
+Tests: 483 → 504 passing (+21: 13 STIX
+parser/diff tests, 5 defender MITRE seed
+tests, 4 auditor MITRE probe tests, plus
+the load_mitre_top_table test that
+verifies the missing-file error path).
+The pre-existing `diversity::filter_by_bucket`
+doctest in `bicera-wetware` remains the
+only failure on master; unrelated to
+this work.
+
 ## Recent changes (Chapter 5 — "calibrated confidence + drift detection")
 
 This revision is the second sub-phase of

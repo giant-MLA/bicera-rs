@@ -1313,7 +1313,7 @@ mod tests {
 
     #[test]
     fn per_tag_metrics_f1_is_harmonic_mean() {
-        use crate::tag_metrics::{per_tag_metrics, TagMetric};
+        use crate::tag_metrics::per_tag_metrics;
         // A case where precision = 1.0
         // and recall = 0.5 → F1 ≈ 0.667
         // (the harmonic mean of 1.0 and

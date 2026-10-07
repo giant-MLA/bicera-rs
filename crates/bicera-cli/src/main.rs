@@ -5,7 +5,6 @@ use bicera_arena::{run_match, run_tournament, EthicsConfig, EthicsGuardrail, Mat
 use bicera_attacker::{PathogenAgent, PathogenConfig};
 use bicera_auditor::{Auditor, AuditorConfig, FindingSeverity};
 use bicera_defender::{DefenderAgent, DefenderConfig};
-use bicera_runtime::RuntimeBackend;
 use bicera_sandbox::{Sandbox, SymbolicSandbox};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -78,6 +77,21 @@ enum Cmd {
         /// Directory containing the Yew SPA bundle.
         #[arg(long)]
         ui_dir: Option<PathBuf>,
+        /// v0.3: number of long-lived
+        /// `ReusableBackend` workers the
+        /// swarm's pool should hold. `None`
+        /// (the default) means "use the v0.2
+        /// oneshot path" — every
+        /// `run_plans_concurrent` call boots
+        /// a fresh VM per plan. `Some(n)`
+        /// activates the v0.3 worker pool
+        /// with `n` workers prepared once
+        /// and reused across many calls.
+        /// The safety floor rejects `0` at
+        /// startup. Maps to the server's
+        /// `BICERA_WORKER_POOL_SIZE` env var.
+        #[arg(long, env = "BICERA_WORKER_POOL_SIZE")]
+        worker_pool_size: Option<usize>,
     },
     /// Inspect a specific trait / genome / score computation.
     Inspect,
@@ -201,10 +215,8 @@ enum Cmd {
 enum RuntimeCmd {
     /// Print the resolved `RuntimeConfig` and the safety-floor verdict.
     Config,
-    /// Probe the host for the Firecracker backend. Prints
-    /// whether `firecracker` is on `$PATH` (or the
-    /// explicit-path override resolved) and the selected
-    /// backend. The runtime is Linux + x86_64 only.
+    /// Probe the host for available sandbox backends. Prints whether
+    /// the Firecracker binary is available on `$PATH`.
     Check,
     /// Render a `Genome` to a directory of shell scripts
     /// plus a `manifest.json`. The genome must pass the
@@ -219,10 +231,11 @@ enum RuntimeCmd {
         out_dir: PathBuf,
     },
     /// Execute a single program inside a Firecracker
-    /// microVM. Linux + x86_64 only. The actual
-    /// `firecracker` process is spawned and a microVM
-    /// boots with the kernel + rootfs from
-    /// `$XDG_CACHE_HOME/bicera/firecracker-assets/`
+    /// microVM. v0.1: Linux + WSL2 only. The Windows
+    /// binary delegates to a Linux build via `wsl.exe`.
+    /// On Linux, the actual `firecracker` process is
+    /// spawned and a microVM boots with the kernel +
+    /// rootfs from `$XDG_CACHE_HOME/bicera/firecracker-assets/`
     /// (or `BICERA_FIRECRACKER_ASSETS`).
     Run {
         /// Program to execute inside the microVM.
@@ -233,10 +246,12 @@ enum RuntimeCmd {
         #[arg(long, num_args = 1..)]
         args: Vec<String>,
         /// Override the asset cache directory. Defaults
-        /// to `$XDG_CACHE_HOME/bicera/firecracker-assets/`.
-        /// Also honoured via the `BICERA_FIRECRACKER_ASSETS`
-        /// env var (the handler picks that up if
-        /// `--assets-dir` is not set).
+        /// to `$XDG_CACHE_HOME/bicera/firecracker-assets/`
+        /// (Linux) or the WSL2 bridge's discovery
+        /// (Windows). Also honoured via the
+        /// `BICERA_FIRECRACKER_ASSETS` env var (the
+        /// handler picks that up if `--assets-dir` is
+        /// not set).
         #[arg(long)]
         assets_dir: Option<PathBuf>,
         /// Skip the safety-floor check. DANGEROUS: the
@@ -360,6 +375,70 @@ enum CveFeedsCmd {
         /// `datasets/cve-feeds/kev.json`.
         #[arg(long, default_value = "datasets/cve-feeds/kev.json")]
         output: PathBuf,
+    },
+    /// Refresh the MITRE ATT&CK corpus from
+    /// the upstream STIX 2.x bundle. The
+    /// HTTP fetch is done by
+    /// `tools/cve-feeds/refresh-mitre.sh` —
+    /// the CLI is the parser + diff +
+    /// translator. Output is a single JSON
+    /// file with the unified
+    /// `Vec<MitreEntry>` shape. Use
+    /// `--input` to feed a pre-staged bundle
+    /// (offline / air-gapped); use `--url` to
+    /// override the upstream URL.
+    Mitre {
+        /// Sub-subcommand.
+        #[command(subcommand)]
+        cmd: MitreCmd,
+    },
+}
+
+/// Subcommands for `bicera cve-feeds mitre`.
+#[derive(Subcommand, Debug)]
+enum MitreCmd {
+    /// Parse an upstream STIX 2.x bundle
+    /// into the unified `Vec<MitreEntry>`
+    /// shape. Writes the unified JSON to
+    /// `--output`.
+    Refresh {
+        /// Optional path to a pre-staged
+        /// STIX bundle. When omitted, the
+        /// CLI downloads the upstream
+        /// bundle from `--url` (or
+        /// `DEFAULT_MITRE_URL`).
+        #[arg(long)]
+        input: Option<PathBuf>,
+        /// Optional URL to download the
+        /// STIX bundle from when `--input`
+        /// is absent. Default:
+        /// `https://raw.githubusercontent.com/
+        ///  mitre/cti/master/enterprise-attack/
+        ///  enterprise-attack.json`.
+        #[arg(long)]
+        url: Option<String>,
+        /// Path to write the unified
+        /// `Vec<MitreEntry>` JSON. The
+        /// parent directory is created if
+        /// it doesn't exist. Default:
+        /// `datasets/cve-feeds/mitre.json`.
+        #[arg(long, default_value = "datasets/cve-feeds/mitre.json")]
+        output: PathBuf,
+    },
+    /// Compare two MITRE corpus JSONs
+    /// (typically the old + new refresh
+    /// output) and report the symmetric
+    /// difference in techniques. Sync
+    /// (no DB required).
+    Diff {
+        /// Path to the previous MITRE
+        /// corpus (the "local" / baseline).
+        #[arg(long)]
+        left: PathBuf,
+        /// Path to the new MITRE corpus
+        /// (the "right" / candidate).
+        #[arg(long)]
+        right: PathBuf,
     },
 }
 
@@ -533,7 +612,7 @@ fn main() -> Result<()> {
             println!("  checkpoint      : {}", out.checkpoint_path.display());
             println!("  mean return (last): {:.3}", out.stats.last().map(|s| s.mean_return).unwrap_or(0.0));
         }
-        Cmd::Serve { bind, model_dir, ui_dir } => {
+        Cmd::Serve { bind, model_dir, ui_dir, worker_pool_size } => {
             // bicera-server has its own binary too; this is a
             // convenience subcommand that re-exports it.
             println!("starting bicera-server on {bind}");
@@ -543,19 +622,20 @@ fn main() -> Result<()> {
             } else {
                 println!("ui dir   : (none — API only)");
             }
+            if let Some(n) = worker_pool_size {
+                println!("worker pool size: {n}");
+            }
             let _addr: std::net::SocketAddr = bind.parse()?;
             let model_dir = model_dir.canonicalize().unwrap_or(model_dir);
             std::fs::create_dir_all(&model_dir)?;
-            // Spawn the server. The server binary is in
-            // bicera-server; we re-enter through a child process
-            // so the cli and the server stay independently
-            // versioned. If you want the server in-process, use
-            // `bicera-server` directly.
             let mut cmd = std::process::Command::new(env!("CARGO"));
             cmd.arg("run").arg("-q").arg("-p").arg("bicera-server").arg("--bin").arg("bicera-server")
                 .arg("--").arg("--bind").arg(&bind).arg("--model-dir").arg(&model_dir);
             if let Some(ui) = &ui_dir {
                 cmd.arg("--ui-dir").arg(ui);
+            }
+            if let Some(n) = worker_pool_size {
+                cmd.arg("--worker-pool-size").arg(n.to_string());
             }
             let status = cmd.status().with_context(|| "spawn bicera-server")?;
             std::process::exit(status.code().unwrap_or(1));
@@ -712,6 +792,7 @@ fn main() -> Result<()> {
             CveFeedsCmd::List { min_cvss } => cve_feeds_list(min_cvss)?,
             CveFeedsCmd::Stats => cve_feeds_stats()?,
             CveFeedsCmd::Refresh { input, output } => cve_feeds_refresh(input, output)?,
+            CveFeedsCmd::Mitre { cmd } => cve_feeds_mitre(cmd)?,
         },
         Cmd::Storage { cmd } => {
             // sqlx is async-only; wrap the
@@ -743,22 +824,24 @@ fn main() -> Result<()> {
 fn runtime_config() {
     let cfg = bicera_runtime::RuntimeConfig::default();
     println!("runtime config (Phase 3.6+: per-Plan execution live):");
-    println!("  network                 : {:?}", cfg.network);
-    println!("  storage                 : {:?}", cfg.storage);
-    println!("  bind_mount              : {:?}", cfg.bind_mount);
-    println!("  cpu_millicores          : {}", cfg.limits.cpu_millicores);
-    println!("  memory_mb               : {}", cfg.limits.memory_mb);
-    println!("  wall_clock_sec          : {}", cfg.limits.wall_clock_seconds);
-    println!("  pids_max                : {}", cfg.limits.pids_max);
-    println!("  fd_max                  : {}", cfg.limits.fd_max);
-    println!("  audit_log               : {}", cfg.audit_log);
-    println!("  audit_log_dir           : {}", cfg.audit_log_dir.display());
-    println!("  assets_dir              : {:?}", cfg.assets_dir);
+    println!("  network                  : {:?}", cfg.network);
+    println!("  storage                  : {:?}", cfg.storage);
+    println!("  bind_mount               : {:?}", cfg.bind_mount);
+    println!("  cpu_millicores           : {}", cfg.limits.cpu_millicores);
+    println!("  memory_mb                : {}", cfg.limits.memory_mb);
+    println!("  wall_clock_sec           : {}", cfg.limits.wall_clock_seconds);
+    println!("  pids_max                 : {}", cfg.limits.pids_max);
+    println!("  fd_max                   : {}", cfg.limits.fd_max);
+    println!("  audit_log                : {}", cfg.audit_log);
+    println!("  audit_log_dir            : {}", cfg.audit_log_dir.display());
+    println!("  assets_dir               : {:?}", cfg.assets_dir);
+    println!("  max_concurrent           : {}", cfg.max_concurrent);
+    println!("  worker_pool_size         : {:?}", cfg.worker_pool_size);
     println!(
         "  quarantine_on_runtime_cap: {}",
         cfg.quarantine_on_runtime_cap
     );
-    println!("  safety_floor            : {}", cfg.meets_safety_floor());
+    println!("  safety_floor             : {}", cfg.meets_safety_floor());
 }
 
 /// Replay a runtime audit-log directory and print the
@@ -832,17 +915,16 @@ fn sandbox_train_ml(
 }
 
 fn runtime_check() {
-    println!("runtime backend detection (Linux + x86_64 only):");
-    let b = bicera_runtime::FirecrackerBackend::new();
-    let res = b.check_available(&bicera_runtime::RuntimeConfig::default());
-    let status = match &res {
-        Ok(()) => "ok",
-        Err(_) => "not installed",
-    };
-    println!("  {:<16}  {}", b.kind().name(), status);
-    println!("  ---");
-    let selected = bicera_runtime::detect_backend();
-    println!("  selected         : {}", selected.kind().name());
+    match bicera_runtime::detect_backend() {
+        Ok(backend) => {
+            println!("runtime backend: {} (ok)", backend.kind().name());
+            println!("  firecracker    : ok");
+        }
+        Err(e) => {
+            println!("runtime backend: not available");
+            println!("  firecracker    : {e}");
+        }
+    }
 }
 
 fn runtime_emit(in_path: PathBuf, out_dir: PathBuf) -> Result<()> {
@@ -911,10 +993,10 @@ fn runtime_run(
     // Args are `Vec<String>`; the trait wants `&[&str]`.
     // Borrow them in place.
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let backend = bicera_runtime::detect_backend();
-    let kind = backend.kind();
+    let backend = bicera_runtime::detect_backend()
+        .map_err(|e| anyhow::anyhow!("detect_backend: {e}"))?;
     println!("runtime run (Phase 3.3 v0.1):");
-    println!("  backend          : {} ({:?})", kind.name(), kind);
+    println!("  backend          : {}", backend.kind().name());
     println!("  program          : {}", program);
     println!("  args             : {:?}", args);
     println!("  safety_floor     : {}", cfg.meets_safety_floor());
@@ -1032,6 +1114,185 @@ fn cve_feeds_refresh(input: PathBuf, output: PathBuf) -> Result<()> {
     println!("  output     : {}", report.output_path);
     println!("  entries    : {}", report.entries);
     println!("  timestamp  : {}", report.timestamp);
+    Ok(())
+}
+
+/// Chapter 6: dispatch the `cve-feeds
+/// mitre` subcommand. The `refresh`
+/// subcommand is sync (the parser is pure
+/// data-shaping; the bundle download is
+/// the script's job). The `diff`
+/// subcommand is also sync.
+fn cve_feeds_mitre(cmd: MitreCmd) -> Result<()> {
+    match cmd {
+        MitreCmd::Refresh { input, url, output } => {
+            cve_feeds_mitre_refresh(input, url, output)
+        }
+        MitreCmd::Diff { left, right } => cve_feeds_mitre_diff(left, right),
+    }
+}
+
+/// Chapter 6: parse an upstream STIX 2.x
+/// bundle into the unified
+/// `Vec<MitreEntry>` JSON. When `--input`
+/// is set, the bundle is read from the
+/// file (offline / air-gapped path);
+/// otherwise the bundle is downloaded
+/// from `--url` (or `DEFAULT_MITRE_URL`).
+/// The download is sync (ureq is sync);
+/// large bundles (~50 MB) are tolerable
+/// in a CLI context.
+fn cve_feeds_mitre_refresh(
+    input: Option<PathBuf>,
+    url: Option<String>,
+    output: PathBuf,
+) -> Result<()> {
+    // Resolve the bundle source: an
+    // explicit --input (offline), or a
+    // --url / DEFAULT_MITRE_URL download.
+    let text = if let Some(input_path) = input {
+        std::fs::read_to_string(&input_path)
+            .with_context(|| format!("read STIX bundle from {}", input_path.display()))?
+    } else {
+        // Download to a temp file
+        // first (so a parse error
+        // doesn't leave us with a
+        // partial download), then
+        // re-read.
+        let url = url
+            .as_deref()
+            .unwrap_or(bicera_cve_feeds::stix::DEFAULT_MITRE_URL);
+        let tmp = std::env::temp_dir().join(format!(
+            "bicera-mitre-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let n = bicera_cve_feeds::stix::download_stix_bundle(url, &tmp)
+            .with_context(|| format!("download STIX bundle from {url}"))?;
+        eprintln!("mitre: downloaded {n} bytes to {}", tmp.display());
+        let text = std::fs::read_to_string(&tmp)
+            .with_context(|| format!("read temp bundle {}", tmp.display()))?;
+        let _ = std::fs::remove_file(&tmp);
+        text
+    };
+    // Parse into the unified shape.
+    // The keyword mapper is the
+    // crate-level one (re-uses the CVE
+    // keyword set).
+    let entries = bicera_cve_feeds::stix::parse_stix_bundle(
+        &text,
+        &bicera_cve_feeds::keyword_mapping,
+    )
+    .context("parse STIX bundle")?;
+    // Write the unified JSON. We
+    // wrap the entries in a struct so
+    // the file has a stable top-level
+    // shape (matches the KEV refresh's
+    // Vec<CveEntry> at the top level;
+    // the MITRE refresh has the same
+    // convention for consistency).
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let json = serde_json::to_string_pretty(&entries)
+        .context("serialise MitreEntry list")?;
+    std::fs::write(&output, json)
+        .with_context(|| format!("write {}", output.display()))?;
+    let n_actionable = entries.iter().filter(|e| e.is_actionable()).count();
+    println!("cve-feeds mitre refresh (Chapter 6):");
+    println!("  output         : {}", output.display());
+    println!("  entries        : {}", entries.len());
+    println!("  actionable     : {n_actionable}");
+    println!("  tactics        : {}", count_tactics(&entries));
+    Ok(())
+}
+
+/// Count the unique tactics present in
+/// a `Vec<MitreEntry>`. The count is
+/// printed in the refresh summary so the
+/// operator can see the corpus's
+/// distribution at a glance.
+fn count_tactics(entries: &[bicera_cve_feeds::MitreEntry]) -> String {
+    use std::collections::BTreeMap;
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for e in entries {
+        for t in &e.tactics {
+            *counts.entry(t.clone()).or_insert(0) += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Chapter 6: compare two MITRE corpus
+/// JSONs and report the symmetric
+/// difference. Sync (pure data-shaping).
+fn cve_feeds_mitre_diff(left: PathBuf, right: PathBuf) -> Result<()> {
+    let left_text = std::fs::read_to_string(&left)
+        .with_context(|| format!("read {}", left.display()))?;
+    let right_text = std::fs::read_to_string(&right)
+        .with_context(|| format!("read {}", right.display()))?;
+    let left_entries: Vec<bicera_cve_feeds::MitreEntry> =
+        serde_json::from_str(&left_text)
+            .with_context(|| format!("parse {} as Vec<MitreEntry>", left.display()))?;
+    let right_entries: Vec<bicera_cve_feeds::MitreEntry> =
+        serde_json::from_str(&right_text)
+            .with_context(|| format!("parse {} as Vec<MitreEntry>", right.display()))?;
+    let d = bicera_cve_feeds::stix::diff_mitre(&left_entries, &right_entries);
+    println!("cve-feeds mitre diff (Chapter 6):");
+    println!("  left         : {}", left.display());
+    println!("  right        : {}", right.display());
+    println!(
+        "  techniques   : left={} right={} unchanged={} added={} removed={} changed={}",
+        left_entries.len(),
+        right_entries.len(),
+        d.unchanged,
+        d.added.len(),
+        d.removed.len(),
+        d.changed.len()
+    );
+    // Show the first few of each
+    // category so the operator can
+    // spot-check the diff. The full
+    // list is in the unified JSONs.
+    for (label, list) in [
+        ("added", &d.added),
+        ("removed", &d.removed),
+    ] {
+        if list.is_empty() {
+            continue;
+        }
+        println!("  {} ({}):", label, list.len());
+        for e in list.iter().take(5) {
+            println!("    {} {}", e.technique_id, e.summary());
+        }
+        if list.len() > 5 {
+            println!("    ... ({} more)", list.len() - 5);
+        }
+    }
+    if !d.changed.is_empty() {
+        println!("  changed ({}):", d.changed.len());
+        for (l, r) in d.changed.iter().take(5) {
+            println!(
+                "    {} {} (description: {} chars -> {} chars)",
+                l.technique_id,
+                l.summary(),
+                l.description.len(),
+                r.description.len()
+            );
+        }
+        if d.changed.len() > 5 {
+            println!("    ... ({} more)", d.changed.len() - 5);
+        }
+    }
     Ok(())
 }
 
@@ -1322,9 +1583,17 @@ fn _suppress(_: PathogenConfig, _: DefenderConfig, _: PathogenAgent, _: Defender
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use bicera_core::{Generation, GenomeId, Lineage, Trait};
     use std::fs;
+
+    /// `BICERA_WSL_PROJECT_PATH` /
+    /// `BICERA_WSL_MAX_CONCURRENT` are
+    /// process-global, so tests that read them
+    /// via clap's `env =` need to hold this
+    /// lock for the entire test. Mirrors the
+    /// same pattern in `wsl_bridge.rs`'s test
+    /// module.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn clean_genome() -> bicera_core::Genome {
         bicera_core::Genome::new(
@@ -1435,19 +1704,66 @@ mod tests {
     }
 
     #[test]
-    fn runtime_run_handler_refuses_default_when_firecracker_absent() {
-        // With no firecracker binary on PATH (the test
-        // environment has none in scope) and no WSL
-        // bridge (Linux/WSL), `detect_backend()`
-        // returns the NoopBackend. The handler will
-        // then fail because NoopBackend::run returns
-        // `NotImplemented`. We don't run the handler
-        // directly here (it's wrapped in Result-handling
-        // I/O); we just assert the building blocks.
-        let backend = bicera_runtime::detect_backend();
-        let cfg = bicera_runtime::RuntimeConfig::default();
-        // Calling run on whatever we got should not
-        // panic and should return some BackendError.
-        let _ = backend.run(&cfg, "true", &[]);
+    fn runtime_run_handler_handles_firecracker_absence() {
+        // Without firecracker on PATH, detect_backend
+        // returns an error. We assert the error type.
+        match bicera_runtime::detect_backend() {
+            Ok(backend) => {
+                let cfg = bicera_runtime::RuntimeConfig::default();
+                let _ = backend.run(&cfg, "true", &[]);
+            }
+            Err(e) => {
+                assert!(format!("{e:?}").contains("NotInstalled"));
+            }
+        }
+    }
+
+    // -- CLI flag parsing for `serve` ------------
+
+    use crate::{Cli, Cmd};
+    use clap::Parser;
+
+    #[test]
+    fn serve_subcommand_parses_worker_pool_size_flag() {
+        // v0.3: `--worker-pool-size <N>`
+        // activates the long-lived
+        // `WorkerPool`. The CLI must
+        // parse the flag into the
+        // expected `Option<usize>` slot
+        // and forward it to the spawned
+        // `bicera-server` child.
+        let cli = Cli::parse_from([
+            "bicera",
+            "serve",
+            "--worker-pool-size", "4",
+        ]);
+        match cli.cmd {
+            Cmd::Serve { worker_pool_size, .. } => {
+                assert_eq!(worker_pool_size, Some(4));
+            }
+            other => panic!("expected Serve subcommand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn serve_subcommand_worker_pool_size_has_env_fallback() {
+        let _g = ENV_LOCK.lock().unwrap();
+        std::env::remove_var("BICERA_WORKER_POOL_SIZE");
+        let cli = Cli::parse_from(["bicera", "serve"]);
+        match cli.cmd {
+            Cmd::Serve { worker_pool_size, .. } => {
+                assert_eq!(worker_pool_size, None);
+            }
+            other => panic!("expected Serve subcommand, got {other:?}"),
+        }
+        std::env::set_var("BICERA_WORKER_POOL_SIZE", "8");
+        let cli = Cli::parse_from(["bicera", "serve"]);
+        std::env::remove_var("BICERA_WORKER_POOL_SIZE");
+        match cli.cmd {
+            Cmd::Serve { worker_pool_size, .. } => {
+                assert_eq!(worker_pool_size, Some(8));
+            }
+            other => panic!("expected Serve subcommand, got {other:?}"),
+        }
     }
 }
