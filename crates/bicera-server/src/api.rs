@@ -439,22 +439,18 @@ pub mod swarm {
         // happens inside `SwarmCoordinator::new` so a
         // `max_concurrent = 0` request is rejected
         // there.
-        let runtime_cfg = {
-            let mut cfg = req
-                .runtime
+        // v0.3.1: the server-level `--worker-pool-size` flag
+        // selects the long-lived worker pool. Merge it in when the
+        // request didn't set one, so the operator flag actually
+        // reaches the coordinator — without this the flag reached
+        // `AppState` and stopped there.
+        let runtime_cfg = with_worker_pool_default(
+            req.runtime
                 .clone()
                 .map(|o| o.apply())
-                .unwrap_or_else(bicera_runtime::RuntimeConfig::default);
-            // v0.3.1: the server-level `--worker-pool-size` flag
-            // selects the long-lived worker pool. Apply it when
-            // the request didn't set one, so the operator flag
-            // actually reaches the coordinator — without this the
-            // flag reached `AppState` and stopped there.
-            if cfg.worker_pool_size.is_none() {
-                cfg.worker_pool_size = state.worker_pool_size;
-            }
-            cfg
-        };
+                .unwrap_or_else(bicera_runtime::RuntimeConfig::default),
+            state.worker_pool_size,
+        );
         let job_id = state.insert_job(Job::Swarm(SwarmJob {
             id: id.clone(),
             n_attackers: req.n_attackers,
@@ -1253,6 +1249,21 @@ pub mod runtime {
     }
 }
 
+/// Merge the server-level `--worker-pool-size` value into a swarm
+/// job's runtime config. A per-request override wins; otherwise the
+/// operator flag applies. Extracted from the `/api/swarm/start`
+/// handler so the merge is unit-testable without standing up the
+/// whole application state.
+fn with_worker_pool_default(
+    mut cfg: bicera_runtime::RuntimeConfig,
+    server_default: Option<usize>,
+) -> bicera_runtime::RuntimeConfig {
+    if cfg.worker_pool_size.is_none() {
+        cfg.worker_pool_size = server_default;
+    }
+    cfg
+}
+
 // -- Tests ----------------------------------------------------------------
 
 #[cfg(test)]
@@ -1656,6 +1667,25 @@ mod tests {
     }
 
     // WSL-related tests removed — BICERA is Linux-only with Firecracker.
+
+    #[test]
+    fn worker_pool_default_merges_the_server_flag() {
+        // No request override -> the server flag applies.
+        let cfg = with_worker_pool_default(bicera_runtime::RuntimeConfig::default(), Some(4));
+        assert_eq!(cfg.worker_pool_size, Some(4));
+
+        // A per-request override wins over the server flag.
+        let request = bicera_runtime::RuntimeConfig {
+            worker_pool_size: Some(2),
+            ..bicera_runtime::RuntimeConfig::default()
+        };
+        let cfg = with_worker_pool_default(request, Some(4));
+        assert_eq!(cfg.worker_pool_size, Some(2));
+
+        // No server flag -> left alone (the v0.2 oneshot path).
+        let cfg = with_worker_pool_default(bicera_runtime::RuntimeConfig::default(), None);
+        assert_eq!(cfg.worker_pool_size, None);
+    }
 }
 
 /// API error type. Maps to a status code + JSON body.
