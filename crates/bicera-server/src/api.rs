@@ -1136,6 +1136,14 @@ pub mod host {
     pub struct Response {
         /// Full [`HostInfo`] from `host::detect()`.
         pub host: bicera_runtime::HostInfo,
+        /// Whether a runtime backend is installed. This is the
+        /// field to branch on: `detected_backend_kind` is always
+        /// `"firecracker"` when a kind is selected, and the only
+        /// `BackendKind` variant *is* Firecracker, so the kind
+        /// alone cannot distinguish installed from not
+        /// installed (the name degrades to `"not available"`
+        /// instead).
+        pub is_available: bool,
         /// Backend `kind` the runtime's
         /// `detect_backend()` selected.
         pub detected_backend_kind: String,
@@ -1148,6 +1156,7 @@ pub mod host {
     pub async fn get(State(state): State<AppState>) -> Json<Response> {
         let host = state.host_info.clone();
         let (res_backend, kind) = detect_backend_with_kind();
+        let is_available = res_backend.is_ok();
         let name = res_backend.as_ref().map(|b| b.kind().name().to_string())
             .unwrap_or_else(|_| "not available".to_string());
         let kind_str = match kind {
@@ -1155,6 +1164,7 @@ pub mod host {
         };
         Json(Response {
             host,
+            is_available,
             detected_backend_kind: kind_str,
             detected_backend_name: name,
         })
@@ -1185,6 +1195,12 @@ pub mod runtime {
         /// Whether the config satisfies the safety floor in
         /// `SAFETY.md`.
         pub meets_safety_floor: bool,
+        /// Whether a runtime backend is actually installed and
+        /// usable. The UI should branch on this rather than
+        /// string-matching `detected_backend_kind`: `BackendKind`
+        /// has a single variant (Firecracker), so the kind alone
+        /// cannot express installed-vs-not.
+        pub is_available: bool,
         /// The first backend whose `check_available`
         /// succeeds; the wire value is the human-readable
         /// `BackendKind::name()`.
@@ -1230,7 +1246,9 @@ pub mod runtime {
         State(state): State<AppState>,
     ) -> Result<Json<StatusResponse>, ApiError> {
         let cfg: &RuntimeConfig = &state.runtime_config;
-        let (backend_name, backend_kind) = match detect_backend() {
+        let detected = detect_backend();
+        let is_available = detected.is_ok();
+        let (backend_name, backend_kind) = match detected {
             Ok(ref b) => (b.kind().name().to_string(), format_kind(b.kind()).to_string()),
             Err(_) => ("not available".to_string(), "none".to_string()),
         };
@@ -1239,6 +1257,7 @@ pub mod runtime {
             storage: format_storage(cfg),
             audit_log: cfg.audit_log,
             meets_safety_floor: cfg.meets_safety_floor(),
+            is_available,
             detected_backend: backend_name,
             detected_backend_kind: backend_kind,
             audit_log_dir: cfg.audit_log_dir.display().to_string(),
@@ -1507,6 +1526,12 @@ mod tests {
             matches!(kind, "firecracker" | "none"),
             "unexpected backend kind: {kind}"
         );
+        // `is_available` is the unambiguous installed-vs-not
+        // signal, and it agrees with the kind field.
+        let available = parsed["is_available"]
+            .as_bool()
+            .expect("is_available bool");
+        assert_eq!(available, kind != "none");
     }
 
     #[tokio::test]
@@ -1662,6 +1687,17 @@ mod tests {
             matches!(bk, "firecracker" | "none"),
             "unexpected detected_backend_kind: {bk}"
         );
+        // `is_available` carries the installed-vs-not signal
+        // that the kind cannot (it is always "firecracker"
+        // once a kind is selected); it agrees with the name
+        // degrading to "not available".
+        let available = parsed["is_available"]
+            .as_bool()
+            .expect("is_available bool");
+        let name = parsed["detected_backend_name"]
+            .as_str()
+            .expect("detected_backend_name");
+        assert_eq!(available, name != "not available");
         // `ncpu` and `mem_mib` are populated.
         assert!(parsed["host"]["ncpu"].as_u64().unwrap() >= 1);
     }

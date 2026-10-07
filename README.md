@@ -824,12 +824,16 @@ The SPA has six views, each in its own file under `ui/src/views/`:
 * **Runtime** — the `GET /api/runtime/status` payload: active
   network / storage / audit-log policy, auto-detected backend
   (always `firecracker`; the runtime is Firecracker-only), and
-  the CPU / mem / wall-clock caps. v0.2.1 adds the
+  the CPU / mem / wall-clock caps. Because
+  `detected_backend_kind` is always `firecracker` whenever a
+  kind is selected, the payload also carries
+  **`is_available`** — the unambiguous installed-vs-not flag
+  the UI should branch on. v0.2.1 adds the
   **Host (v0.2.1)** panel
   (`GET /api/host/status`): kind badge, online CPUs,
   total RAM, KVM state, in-container flag,
-  auto-detected backend, and suggested backend +
-  reason. (The v0.2.1 `wsl.exe` status read and the
+  auto-detected backend + `is_available`, and suggested
+  backend + reason. (The v0.2.1 `wsl.exe` status read and the
   `wsl_max_concurrent` control were removed in v0.5.1.)
 
 The server's REST surface includes the swarm read-back endpoints
