@@ -295,11 +295,13 @@ per-command audit trail from the real sandbox.
   backends for any worker that
   returned an `Err`. The pool's
   `peak_concurrency` in `PoolStats`
-  is `1` in v0.3 (the outer
-  dispatch lock serialises
-  decisions; v0.3.1 will move the
-  lock per-worker and report the
-  real peak).
+  is the real high-water mark of live
+  capacity: v0.3 serialised dispatch
+  under one outer lock (pinning the
+  peak at `1`); v0.3.1 gives each
+  worker its own thread and a shared
+  work-stealing cursor, so `N` workers
+  run up to `N` plans in parallel.
 * ✅ **`worker_pool_size: Option<usize>`** on `RuntimeConfig` and
   `AppState`. `None` keeps the v0.2
   oneshot path; `Some(n)` activates
@@ -312,23 +314,20 @@ per-command audit trail from the real sandbox.
   process before the swarm coordinator
   constructs the pool, and the value is
   stored on `AppState`.
-* **v0.3 caveat:** the dispatch is
-  serialised under the outer
-  `dispatch_lock` in v0.3, so the
-  pool's *structural* deliverable
-  (long-lived workers,
-  prepare/shutdown lifecycle,
-  dead-worker replacement,
-  per-call stats) is in, but the
-  *real* VM-boot concurrency is
-  pending v0.3.1 (per-worker
-  locks + a work-stealing channel).
-  `FirecrackerBackend` gained the
-  v0.5 `prepare` / `shutdown`
-  (`VmSession`) impl; composing the
-  `WorkerPool` with the v0.4
-  `run_plans_parallel` fan-out is
-  still open work.
+* **v0.3.1 caveat:** dispatch is now
+  genuinely concurrent (per-worker
+  threads + a work-stealing cursor) and
+  `peak_concurrency` is real. The
+  remaining gap is **wiring**: the swarm
+  coordinator still builds only the v0.2
+  `RuntimePool`. `worker_pool_size` is
+  threaded through the CLI / server and
+  the safety floor checks it, but nothing
+  constructs a `WorkerPool` yet, so
+  `Some(n)` currently has no effect on
+  execution. Composing the `WorkerPool`
+  with the v0.4 `run_plans_parallel`
+  fan-out is still open work.
 
 ## Project status (Chapter 10 — "v0.4 concurrent microVM boots")
 

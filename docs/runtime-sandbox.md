@@ -993,11 +993,15 @@ falls back to the one-shot path.
   candidates — were removed in v0.5.1, so
   `FirecrackerBackend` is the sole
   implementor.
-* **Not a `ReusableBackend` impl in the
-  runtime fan-out.** The v0.4.1 fan-out
-  helper (`run_plans_parallel_fanout`) is
-  the runtime's path. The `WorkerPool` is
-  the v0.5 path. The two are independent.
+* **Not the same path as the backend
+  fan-out.** v0.3.1 gives the `WorkerPool`
+  its own dispatch (per-worker threads +
+  a work-stealing cursor, in `pool.rs`),
+  independent of `FirecrackerBackend::
+  run_plans_parallel`. The v0.4.1
+  `run_plans_parallel_fanout` helper was
+  deleted in v0.5.1 with the backends that
+  used it.
 
 ### What v0.5 enables
 
